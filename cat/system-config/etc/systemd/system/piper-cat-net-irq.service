@@ -1,0 +1,12 @@
+[Unit]
+Description=Pin PiPER USB control-link interrupt away from eMMC block dispatch
+After=systemd-udev-trigger.service
+Before=piper-cat-node.service piper-cat-video.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/piper-cat-net-irq
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

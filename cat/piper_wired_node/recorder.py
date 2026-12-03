@@ -90,7 +90,30 @@ def _pause_automatic_gc_during_capture():
         with _recording_gc_lock:
             _active_cat_recordings -= 1
             if _active_cat_recordings == 0 and _restore_automatic_gc:
+                # Reclaim the episode's cyclic garbage here, at a known moment after the
+                # file is closed, instead of letting the first automatic full collection
+                # land on the next START command while frames are being recorded.
+                gc.collect()
                 gc.enable()
+
+
+def _sync_episode_file(f, cfg):
+    """Make the episode durable, then drop its already-written pages from the page cache.
+
+    On LubanCat a 720p recording streams ~25 MB/s of JPEG into the file.  Leaving those
+    clean pages cached pushes the executable/library pages of the capture processes
+    (python, libjpeg, libc) out of memory; the next frame then major-faults behind the
+    eMMC write queue and every camera stalls for 40-90 ms at once.  The recorder never
+    reads these pages back while recording, so evicting them right after fsync is free.
+    """
+    f.flush()
+    handle = f.id.get_vfd_handle()
+    os.fsync(handle)
+    if cfg.get('recording_host') == 'cat':
+        try:
+            os.posix_fadvise(handle, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
 
 
 class CameraPairer:
@@ -450,8 +473,7 @@ class Episode:
                         self.drain_raw(f)
                         self.flush_frame_batch(root, f, batch)
                         if time.monotonic() - last_sync >= 1:
-                            f.flush()
-                            os.fsync(f.id.get_vfd_handle())
+                            _sync_episode_file(f, self.cfg)
                             last_sync = time.monotonic()
                 # Keep the final one/two rows on Space, stop, or short diagnostics.
                 require_storage(self.cfg)
@@ -475,8 +497,7 @@ class Episode:
                 f.attrs['cam1_reused_frames'] = duplicates
                 f.attrs['max_camera_frame_skew_s'] = largest_skew
                 f.attrs['complete'] = not self.discard_requested
-                f.flush()
-                os.fsync(f.id.get_vfd_handle())
+                _sync_episode_file(f, self.cfg)
             target = root / (name + ('.hdf5' if self.diagnostic else '.pending.hdf5'))
             partial.rename(target)
             self.path = str(target)

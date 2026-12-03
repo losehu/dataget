@@ -57,7 +57,9 @@ class App:
         # Avoid large OpenCV worker pools and long Python hand-off intervals
         # competing with the 8.33 ms CAN loop on the same host.
         cv2.setNumThreads(1)
-        sys.setswitchinterval(.001)
+        # 0.1 ms: with 1 ms, a 1 ms-CPU control step was stretched to 13-17 ms
+        # waiting for the GIL behind UI/preview threads (GIL convoy).
+        sys.setswitchinterval(.0001)
         self.library = None if diagnostic_seconds else Library(cfg['data_root'])
         self.cameras = Cameras(cfg)
         self.leader, self.follower = CanReader(cfg['leader']), CanReader(cfg['follower'])

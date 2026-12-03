@@ -1,0 +1,14 @@
+[Unit]
+Description=Pin the PiPER camera USB controller interrupt away from storage and RNDIS
+After=systemd-udev-trigger.service
+Before=piper-cat-video.service
+ConditionPathExists=/sys/devices/platform/usbdrd3_1/fc400000.usb
+ConditionPathExists=/sys/devices/system/cpu/cpu6
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/piper-cat-camera-irq
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

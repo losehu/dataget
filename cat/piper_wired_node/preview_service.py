@@ -1,4 +1,5 @@
 """NVIDIA-local capture/record; bounded latest-frame preview is disposable."""
+import gc
 import hmac
 import io
 from itertools import product
@@ -183,6 +184,45 @@ def session(conn,address,profiles,key,shutdown):
         except OSError:pass
 
 
+_LOCKED_FILES=[]
+
+
+def lock_process_memory():
+    """Keep this process's code and heap resident (pages are locked as they are touched).
+
+    Recording churns the page cache; without this, interpreter/library pages get evicted and
+    a later major fault, taken while holding the GIL, waits behind eMMC writes and stalls
+    every camera reader.  Needs LimitMEMLOCK=infinity on the service; failure is non-fatal.
+    """
+    import ctypes,os,subprocess
+    MCL_CURRENT,MCL_FUTURE,MCL_ONFAULT=1,2,4
+    libc=ctypes.CDLL(None,use_errno=True)
+    if libc.mlockall(MCL_CURRENT|MCL_FUTURE|MCL_ONFAULT)!=0:
+        print('mlockall unavailable: '+os.strerror(ctypes.get_errno()),flush=True)
+        return
+    # The three v4l2_capture encoders share these file pages through the page cache;
+    # locking one mapping here keeps their code (libjpeg, libc, loader) resident for all.
+    libc.mmap.restype=ctypes.c_void_p
+    libc.mmap.argtypes=[ctypes.c_void_p,ctypes.c_size_t,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_long]
+    libc.mlock.argtypes=[ctypes.c_void_p,ctypes.c_size_t]
+    binary=str(ROOT/'v4l2_capture');paths=[binary]
+    try:
+        for row in subprocess.run(['ldd',binary],capture_output=True,text=True,timeout=5).stdout.splitlines():
+            path=next((x for x in row.split() if x.startswith('/')),None)
+            if path:paths.append(path)
+    except (OSError,subprocess.SubprocessError):pass
+    locked=0
+    for path in paths:
+        try:
+            size=os.path.getsize(path);fd=os.open(path,os.O_RDONLY)
+            try:address=libc.mmap(None,size,1,1,fd,0)   # PROT_READ, MAP_SHARED
+            finally:os.close(fd)
+            if address not in (None,ctypes.c_void_p(-1).value) and libc.mlock(address,size)==0:
+                _LOCKED_FILES.append((address,size));locked+=size
+        except OSError:pass
+    print('Process memory locked; capture code pages locked: %d files, %d KiB'%(len(_LOCKED_FILES),locked>>10),flush=True)
+
+
 def run():
     cfg=config();key=key_bytes(cfg);profiles=endpoint_profiles(cfg)
     server=socket.socket(socket.AF_INET,socket.SOCK_STREAM);server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
@@ -194,7 +234,16 @@ def run():
             try:current[0].shutdown(socket.SHUT_RDWR)
             except OSError:pass
     signal.signal(signal.SIGTERM,terminate);signal.signal(signal.SIGINT,terminate)
-    print('Local recording endpoint ready; preview consumes only latest frames',flush=True)
+    # A full cyclic GC walks every tracked object while holding the GIL; with the
+    # ~26k module/import objects that took ~43 ms on an A55 core and stalled all three
+    # camera pipe readers at once (arrival gaps at episode start).  Freeze the
+    # long-lived startup objects so later collections only walk session objects (~3 ms).
+    # Load the modules the session imports lazily first, so they are frozen too.
+    from PIL import Image;Image.init()
+    import wired_video_node  # noqa: F401 (local_capture imports it per session)
+    gc.collect();gc.freeze()
+    lock_process_memory()
+    print('Local recording endpoint ready; preview consumes only latest frames (gc frozen %d)'%gc.get_freeze_count(),flush=True)
     try:
         while not shutdown.is_set():
             try:conn,address=server.accept()

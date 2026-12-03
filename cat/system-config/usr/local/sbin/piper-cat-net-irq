@@ -1,0 +1,17 @@
+#!/bin/sh
+# Keep the USB-RNDIS control link (dwc3 gadget) away from eMMC block dispatch.
+# The kernel is PREEMPT_VOLUNTARY: a kworker issuing eMMC writes on the same
+# CPU delayed control packets 10-27 ms during recording.
+set -eu
+irq_of() { awk -v n="$1" '$NF == n {sub(/:$/, "", $1); print $1}' /proc/interrupts; }
+dwc=$(irq_of dwc3); mmc=$(irq_of mmc0)
+[ -n "$dwc" ] && [ -n "$mmc" ] || { echo "dwc3/mmc0 IRQ not found" >&2; exit 1; }
+echo 3 > /proc/irq/$dwc/smp_affinity_list
+echo 1 > /proc/irq/$mmc/smp_affinity_list
+echo f3 > /sys/devices/virtual/workqueue/cpumask
+echo "dwc3 IRQ $dwc -> CPU$(cat /proc/irq/$dwc/effective_affinity_list); mmc0 IRQ $mmc -> CPU$(cat /proc/irq/$mmc/effective_affinity_list); unbound workqueues $(cat /sys/devices/virtual/workqueue/cpumask)"
+# CPU2 is reserved for the control endpoint (piper-cat-node, SCHED_FIFO).
+for p in $(ps -eo pid=); do
+    [ -r /proc/$p/exe ] && continue
+    [ "$(LC_ALL=C taskset -pc $p 2>/dev/null | awk -F': ' '{print $2}')" = "0-7" ] && taskset -pc 0,1,3-7 $p >/dev/null 2>&1 || true
+done

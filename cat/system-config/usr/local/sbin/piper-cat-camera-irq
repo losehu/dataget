@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+base=/sys/devices/platform/usbdrd3_1/fc400000.usb
+cpu=6
+for root in "$base"/xhci-hcd.*/usb[0-9]*; do
+    [ -r "$root/busnum" ] || continue
+    label="xhci-hcd:${root##*/}"
+    irq=$(awk -v label="$label" '$NF == label {sub(/:$/, "", $1); print $1}' /proc/interrupts)
+    [ -n "$irq" ] || continue
+    case "$irq" in
+        *[!0-9]*) echo "Ambiguous xHCI IRQ for $label" >&2; exit 1 ;;
+    esac
+    # Keep camera completion interrupts off the core handling USB gadget and eMMC interrupts.
+    printf '%s\n' "$cpu" > "/proc/irq/$irq/smp_affinity_list"
+    effective=$(cat "/proc/irq/$irq/effective_affinity_list")
+    [ "$effective" = "$cpu" ] || exit 1
+    printf 'Camera controller %s IRQ %s is on CPU %s\n' "$label" "$irq" "$cpu"
+    exit 0
+done
+echo "Camera xHCI interrupt was not found under $base" >&2
+exit 1
