@@ -1,0 +1,13 @@
+{
+  "control_port": 45440,
+  "video_port": 45441,
+  "key_file": "link.key",
+  "can_serial": "002E00474648570C20303731",
+  "can_channel": "piper_can",
+  "lock_file": "/home/cat/piper_wired_node/.can.lock",
+  "interface": "piperusb0",
+  "local_ip": "192.168.56.100",
+  "peer_ip": "192.168.56.1",
+  "connection_profile": "usb_rndis",
+  "transport_role": "arm"
+}

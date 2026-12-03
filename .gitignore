@@ -1,0 +1,22 @@
+# 链路 HMAC 密钥：每套设备各自生成，绝不入库
+link.key
+*.key
+
+# 运行数据与日志
+logs/
+backups/
+operations.jsonl
+*.hdf5
+*.status.json
+*.quality.json
+*.lock
+*.sock
+
+# 构建产物与第三方二进制
+__pycache__/
+*.pyc
+cat/piper_wired_node/v4l2_capture
+cat/piper_wired_node/tools/realsense_sdk/
+*.whl
+*.so
+*.so.debug

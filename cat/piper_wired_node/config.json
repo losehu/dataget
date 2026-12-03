@@ -1,0 +1,214 @@
+{
+  "leader": "can0",
+  "follower": "netcan0",
+  "adapter_serials": {
+    "can0": "bytewerk_candleLight_USB_to_CAN_adapter_0034001C4648570C20303731",
+    "netcan0": "bytewerk_candleLight_USB_to_CAN_adapter_002E00474648570C20303731"
+  },
+  "cameras": [
+    {
+      "name": "cam0",
+      "serial": "262923064695",
+      "role": "wrist",
+      "label": "腕部相机",
+      "display_order": 1,
+      "preview_rotation_cw": 0,
+      "stored_rotation_cw": 0,
+      "factory_serial": "262722072979",
+      "identity_method": "realsense_factory_serial",
+      "rgb_profiles": {
+        "640x480_30": {
+          "width": 640,
+          "height": 480,
+          "fps": 30,
+          "format": "format.yuyv",
+          "fx": 606.3184814453125,
+          "fy": 605.06689453125,
+          "ppx": 327.6829528808594,
+          "ppy": 247.9154510498047,
+          "fov": [
+            55.6412467956543,
+            43.26498031616211
+          ],
+          "model": "distortion.inverse_brown_conrady",
+          "coeffs": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "1280x720_30": {
+          "width": 1280,
+          "height": 720,
+          "fps": 30,
+          "format": "format.yuyv",
+          "fx": 909.477783203125,
+          "fy": 907.6002807617188,
+          "ppx": 651.5244140625,
+          "ppy": 371.8731689453125,
+          "fov": [
+            70.2618408203125,
+            43.26523971557617
+          ],
+          "model": "distortion.inverse_brown_conrady",
+          "coeffs": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      }
+    },
+    {
+      "name": "cam1",
+      "serial": "263723062816",
+      "role": "top_left",
+      "label": "top left",
+      "display_order": 0,
+      "preview_rotation_cw": 0,
+      "stored_rotation_cw": 0,
+      "factory_serial": "263622075519",
+      "identity_method": "realsense_factory_serial",
+      "rgb_profiles": {
+        "640x480_30": {
+          "width": 640,
+          "height": 480,
+          "fps": 30,
+          "format": "format.yuyv",
+          "fx": 611.5045776367188,
+          "fy": 610.5093383789062,
+          "ppx": 325.6673889160156,
+          "ppy": 252.92178344726562,
+          "fov": [
+            55.242313385009766,
+            42.90467834472656
+          ],
+          "model": "distortion.inverse_brown_conrady",
+          "coeffs": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "1280x720_30": {
+          "width": 1280,
+          "height": 720,
+          "fps": 30,
+          "format": "format.yuyv",
+          "fx": 917.2568359375,
+          "fy": 915.7640380859375,
+          "ppx": 648.5010375976562,
+          "ppy": 379.3826599121094,
+          "fov": [
+            69.80599212646484,
+            42.90507507324219
+          ],
+          "model": "distortion.inverse_brown_conrady",
+          "coeffs": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      }
+    },
+    {
+      "name": "cam2",
+      "serial": "261443063578",
+      "identity_method": "realsense_factory_serial",
+      "role": "top_right",
+      "label": "top right",
+      "display_order": 2,
+      "preview_rotation_cw": 90,
+      "stored_rotation_cw": 0,
+      "factory_serial": "261722070729",
+      "rgb_profiles": {
+        "640x480_30": {
+          "width": 640,
+          "height": 480,
+          "fps": 30,
+          "format": "format.yuyv",
+          "fx": 607.346435546875,
+          "fy": 607.3622436523438,
+          "ppx": 331.3791198730469,
+          "ppy": 254.44129943847656,
+          "fov": [
+            55.553741455078125,
+            43.10254669189453
+          ],
+          "model": "distortion.inverse_brown_conrady",
+          "coeffs": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        },
+        "1280x720_30": {
+          "width": 1280,
+          "height": 720,
+          "fps": 30,
+          "format": "format.yuyv",
+          "fx": 911.0196533203125,
+          "fy": 911.0433959960938,
+          "ppx": 657.0687255859375,
+          "ppy": 381.6619567871094,
+          "fov": [
+            70.16339111328125,
+            43.10300064086914
+          ],
+          "model": "distortion.inverse_brown_conrady",
+          "coeffs": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      }
+    }
+  ],
+  "width": 640,
+  "height": 480,
+  "fps": 30,
+  "control_hz": 120,
+  "dh_is_offset": 1,
+  "max_camera_skew_ms": 25,
+  "max_image_action_skew_ms": 20,
+  "max_joint_speed_deg_s": [
+    180.0,
+    195.0,
+    180.0,
+    225.0,
+    225.0,
+    225.0
+  ],
+  "max_gripper_speed_m_s": 0.2,
+  "max_initial_difference_deg": 5.0,
+  "max_tracking_error_deg": 15.0,
+  "leader_gripper_closed_raw": -13500,
+  "gripper_max_m": 0.1,
+  "gripper_effort": 500,
+  "data_root": "/home/cat/Piper网线遥操数据",
+  "lock_root": "/home/cat/piper_calibration",
+  "joint_speed_limit_source": "AgileX PiPER Product User Manual V1.0 2025.06, Maximum joint speed: https://cdn.shopify.com/s/files/1/0551/0630/6141/files/PIPER_Product_User_Manual_EN_1.pdf?v=1794214904",
+  "tracking_response_window_s": 0.12,
+  "gripper_scale": 1.8,
+  "default_task": "Pick up all the objects on the table and place them in the box.",
+  "remote_adapter_serial": "002E00474648570C20303731",
+  "transport": "wired_udp_authenticated_v1",
+  "camera_backend": "remote_v4l2_jpeg95_single_encode",
+  "clock_uncertainty_limit_ms": 2.5,
+  "require_usb3": true,
+  "remote_data_root": "/home/cat/Piper网线遥操数据"
+}

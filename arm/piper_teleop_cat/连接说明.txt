@@ -1,0 +1,7 @@
+这是独立的 LubanCat 版；原 /home/arm/piper_teleop_wired 与 NVIDIA 桌面入口均保留。
+网线：ARM 192.168.1.1 ↔ Cat eth1 192.168.1.3
+USB RNDIS：ARM piperusb0 192.168.56.100 ↔ Cat usb0 192.168.56.1
+数据实际保存在 Cat /home/cat/Piper网线遥操数据；ARM 只通过 /mnt/piper_cat 查看。
+原 NVIDIA 使用的 192.168.1.2、192.168.55.0/24、/mnt/piper_nvidia 均保留。
+每次启动、切换和重连都保持停止；需要操作员手动开始跟随。
+主臂 CAN 排他锁仍共享，以防两个版本同时控制同一主臂。

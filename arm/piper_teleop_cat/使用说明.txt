@@ -1,0 +1,116 @@
+Piper 主从遥操与数据采集
+
+启动入口
+  arm 桌面：Piper数据采集（网线或USB）
+  arm 程序：/home/arm/piper_teleop_cat
+  NVIDIA 后台：/home/nvidia/piper_wired_node
+  新采集数据：NVIDIA /home/nvidia/Piper网线遥操数据
+  NVIDIA 本地写入 HDF5。ARM 通过所选连接挂载 /mnt/piper_cat，浏览数据、维护清单和审查结果。
+  挂载中断时拒绝写入，底层目录对 arm 用户不可写，不回退为 ARM 本地保存。
+  原版及 URDF 程序保留在各自原来的目录。
+
+连接
+  用网线连接 arm 的 eno1 与 NVIDIA 的 enP8p1s0。
+  arm 固定 IP：192.168.1.1/24；NVIDIA 固定 IP：192.168.1.3/24。
+  USB RNDIS 直连地址为 ARM 192.168.56.100/24、NVIDIA 192.168.56.1/24。
+  窗口左上角「连接」可选千兆网线或 USB RNDIS。先停止跟随并完成保存和审查，切换后手动启动跟随。
+  上次连接会保留。启动时原连接不可用，窗口会提示选择连接。
+  ARM 的直连网卡配置为自动连接，不设置默认网关。
+  NVIDIA 的 losehu 热点连接为高优先级自动连接；未连接时约每 3 秒主动检查。
+  控制 UDP 绑定所选直连地址，发送时指定物理网口，接收时核对实际入站网口。
+  不通过热点、默认路由或代理转发机械臂控制；热点用于日常联网和 SSH 管理。
+
+机械臂与相机
+  主臂：arm can0，USB-CAN 序列号 0034001C4648570C20303731。
+  从臂：NVIDIA piper_can，USB-CAN 序列号 002E00474648570C20303731。
+  NVIDIA 原有板载 can0 不用于本程序。
+  两只机械臂的 CAN 总线保持独立，跨机器走所选直连方式。
+  上排从左到右：cam1 top left；cam0 腕部相机；cam2 top right。
+  下排中间：机械臂角度/姿态。放大窗口时三个预览图像本身随窗口放大。
+  cam2 仅在预览中顺时针转 90°；保存保持传感器原始方向与选定分辨率。
+  出厂序列号（用于稳定绑定，不依赖插口顺序）：
+    cam0 / wrist：262722072979；当前 UVC 序列号 262923064695。
+    cam1 / top_left：263622075519；当前 UVC 序列号 263723062816。
+    cam2 / top_right：261722070729；当前 UVC 序列号 261443063578。
+  当前三台均实际协商为 USB 3、5000 Mbps。
+  每个相机标题显示实际 USB 速度；USB 2.0 名称标红，未知速度也标红。
+  任意相机未达到 5000 Mbps 时禁止开始录制，录制中同样检查，不允许 USB 2 数据混入。
+  窗口下拉框可切换 640×480@30（FOV 约 55°×43°）与 1280×720@30（约 70°×43°）。
+  必须停止录制、完成保存并停止跟随后才能切换；切换不向机械臂发送运动指令。
+  相机使用 Linux V4L2 捕获原生 YUYV，在 NVIDIA 以 JPEG 质量 95 编码一次；
+  原始 JPEG 直接从 NVIDIA 采集缓冲写到本机硬盘。ARM 通过 TCP 接收可跳帧的预览。
+  USB 预览约 10 FPS，720p 模式下预览为 480×270。HDF5 保存原生尺寸和 JPEG95。
+  NVIDIA 启动相机服务时用 piper-camera-usb-irq 将 USB 相机和 USB 网络中断分配到不同 CPU。
+  模式请求包含会话随机数并校验 HMAC；每帧元数据/图像也校验 HMAC。
+  HDF5 每路记录固定 camera_id、role、label、出厂/UVC 序列号、实际捕获 USB 路径与速度、
+  原生分辨率/FPS、相机标定参数及 FOV、预览/存储方向。LeRobot 导出附带 camera_roles.json。
+  相机时间来自 NVIDIA 的 V4L2 内核单调时钟，ARM 控制样本映射到同一时间轴后配对。
+  三台相机按时间戳配对，可在质量报告中核对相机帧号与时间差。
+
+操作（沿用原版）
+  打开窗口仅预览，不解除急停、不使能、不移动机械臂。
+  清空工作区、支撑好两臂、闭合主夹爪后，手动点“回位并启动跟随”。
+  沿用原版启动姿态：两臂 J1=-90°，J2–J6=0°，5% 速度准备，再切到 120 Hz 跟随。
+  Enter：开始一条；Space：保存；Backspace：作废；Esc：停止保护。
+  保留原版任务描述、样本审核、质量检查、夹爪映射、速度与跟踪保护、LeRobot 导出。
+  数据保存在 NVIDIA 硬盘；后台启动不会自行开始跟随或录制。
+
+断连与阻尼
+  使用厂商的 0x150 / 01 00 00 00 00 00 00 00 急停，即 SDK MotionCtrl_1(0x01,0,0)。
+  不用 DisableArm/失能指令代替断线保护，不自动复位急停。
+  厂商说明此指令进入阻尼缓降：会缓慢下沉，并非悬空保持位置。
+  官方说明：https://github.com/agilexrobotics/piper_sdk/issues/20
+  arm 与 NVIDIA 均有独立看门狗进程，分别直接保护本机机械臂。
+  所选连接心跳有效期 120 ms；控制循环有效期 200 ms；界面心跳有效期 600 ms。
+  NVIDIA 主服务卡住 150 ms 或主进程退出时，独立子进程发送本机阻尼急停。
+  延迟命令、重放、残缺关节目标和失效租约被拒绝；关节与夹爪目标整批发送。
+  已发到 NVIDIA SocketCAN 的目标经确认后，才按远端发送时间记录动作标签。
+  40 ms 内没有收到指令确认则中止；网络时钟误差界超过 2.5 ms 时拒绝控制。
+  插回网线或 USB都不会自动复位或恢复跟随；须保持支撑并手动重新开始。
+  这些是软件网络故障保护；整机断电、CAN 线断开或驱动无法发送时，软件无法保证电机阻尼。
+
+后台与检查
+  NVIDIA 两个后台均已设置开机启动，默认只读等待：
+    systemctl status piper-wired-node.service piper-wired-video.service
+  ARM 数据目录挂载服务（开机自动启动，自动重试）：
+    systemctl status piper-cat-storage.service
+  网络服务保存于 NetworkManager，热点扫描任务：
+    systemctl status losehu-hotspot-autoconnect.timer
+  arm 只读 CAN/相机检查：
+    cd /home/arm/piper_teleop_cat
+    /home/arm/piper_teleop/.venv-py310/bin/python teleop.py --check
+  退出已打开的采集窗口后，可用以下命令做只读试录：
+    ./start.sh --diagnostic 15
+  试录使用真实相机和被动关节反馈，保存到数据目录的 diagnostics 子目录。
+  离线测试不打开真实机械臂：
+    /home/arm/piper_teleop/.venv-py310/bin/python -m unittest test_offline test_wired test_can_faults test_three_cameras test_storage_usb test_camera_roles
+  虚拟 CAN 集成测试仅允许两个已验证为 vcan 的专用测试接口，不能指向物理 CAN。
+
+验收范围
+  已检查：原版离线测试、网络保护测试、虚拟 CAN 完整 120 Hz 控制与双端断线保护、
+          实机只读 CAN/固件、三相机保存试录及质量检查、losehu 自动重连。
+  网线 RTT、时钟误差和试录记录：/mnt/piper_cat/validation/read_only_validation.json。
+  虚拟 CAN 故障注入记录：logs/virtual_can_validation.json。
+  虚拟 CAN 的响应时间不能代替真实电机延迟；真实回位和跟随已由操作员现场确认通过；实机拔线阻尼效果仍待现场验收。
+
+CAN 故障处理更新
+  真实 CAN 故障仍立即锁住控制，但接收线程继续记录诊断，不会因正常报文或重连而自动恢复运动。
+  仅 CAN_ERR_CRTL_ACTIVE（明确表示恢复健康且无其他错误位）作为状态通知处理，不误判为通信故障。
+  停止后再次手动点击启动时，会验证接口健康、重新查询固件并确认至少 500 ms 没有新错误，然后清除旧接收错误。Esc 可取消。
+  新故障详情保存在 logs/can_errors.jsonl，含错误类型、mask、原始字节及时间戳；不再只有泛化的“CAN 错误帧”。
+  上次 CAN 错误的原始字节没有被旧版记录，初次错误的具体底层原因尚不能仅由旧日志确认。
+  重新获得控制后先观察 300 ms，避免把上个会话的阻尼急停帧误识别成另一个运动控制器。
+
+存储与相机模式说明
+  现有正式数据编号保留，分辨率切换不会复用编号。每条数据内部保持一个固定分辨率。
+  不同分辨率的数据导出为不同 LeRobot 数据集；现有导出器会拒绝混合尺寸。
+  导出输出应设到 /mnt/piper_cat 下；新录制数据的导出/修复也检查 NVIDIA 保存位置。
+  当前 ARM 采集运行环境不含 av/pyarrow；本次未安装这两个导出编码依赖，未执行完整 MP4/Parquet 导出。
+  NVIDIA 采用隔离目录 tools/realsense_sdk 中的官方 pyrealsense2 2.59.2 ARM64 wheel，只查询身份和标定，不升级固件。
+  如需重新编译捕获器：gcc -O3 -Wall -Wextra -Werror v4l2_capture.c -o v4l2_capture -ljpeg
+
+时序修复后的录制行为
+  回车后先显示“正在准备录制”，准备完成后显示“记录中”；Space/Backspace/Esc 沿用原功能。
+  NVIDIA 本地采集、录制与预览各自独立运行。ARM 只发送控制样本和录制指令。录制故障会停止跟随。
+  三帧（约 100ms）合并落盘，每秒 fsync，并在完成时再次同步。所有正式和诊断数据仍仅在 NVIDIA 保存。
+  网口检查、预览解码和垃圾回收不再周期性阻塞 CAN 接收；原来的时序质量门槛与阻尼保护保持不变。

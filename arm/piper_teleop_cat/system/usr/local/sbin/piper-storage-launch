@@ -1,0 +1,25 @@
+#!/usr/bin/python3
+"""Installed root-owned; fixed destinations only, no user supplied SSH options."""
+import os
+from pathlib import Path
+import sys
+
+PROFILES = {'ethernet': ('192.168.1.1', '192.168.1.3'),
+            'usb_rndis': ('192.168.56.100', '192.168.56.1')}
+MODE = Path('/etc/piper-cat/storage_transport')
+
+
+def main():
+    profile = MODE.read_text().strip() if MODE.exists() else 'ethernet'
+    local, peer = PROFILES[profile]
+    options = ('allow_other,default_permissions,uid=1000,gid=1000,'
+               'IdentityFile=/etc/piper-cat/storage_key,'
+               'UserKnownHostsFile=/etc/piper-cat/storage_known_hosts,'
+               'StrictHostKeyChecking=yes,BatchMode=yes,BindAddress='+local+','
+               'ConnectTimeout=3,ServerAliveInterval=1,ServerAliveCountMax=3')
+    os.execv('/usr/bin/sshfs', ['/usr/bin/sshfs','-f',
+             'cat@'+peer+':/home/cat/Piper网线遥操数据','/mnt/piper_cat','-o',options])
+
+
+if __name__ == '__main__':
+    main()

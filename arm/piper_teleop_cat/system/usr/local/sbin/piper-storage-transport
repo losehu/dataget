@@ -1,0 +1,24 @@
+#!/usr/bin/python3
+"""Root-owned helper: the only elevated UI action is selecting the data mount."""
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+def main():
+    if os.geteuid() != 0 or len(sys.argv) != 2 or sys.argv[1] not in ('ethernet','usb_rndis'):
+        raise SystemExit('Expected exactly ethernet or usb_rndis, as root')
+    with open('/run/lock/piper-cat-storage-transport.lock','a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        mode=Path('/etc/piper-cat/storage_transport')
+        temp=mode.with_suffix('.tmp')
+        temp.write_text(sys.argv[1]+'\n')
+        temp.chmod(0o600)
+        temp.replace(mode)
+        subprocess.run(['/usr/bin/systemctl','restart','piper-cat-storage.service'],check=True,timeout=12)
+
+
+if __name__ == '__main__':
+    main()

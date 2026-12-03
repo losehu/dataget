@@ -1,0 +1,19 @@
+[Unit]
+Description=PiPER wired follower endpoint and independent damping watchdog
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+User=cat
+WorkingDirectory=/home/cat/piper_wired_node
+ExecStartPre=+/usr/local/sbin/piper-wired-can-up.py
+ExecStart=/usr/bin/python3 -u /home/cat/piper_wired_node/wired_node.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=5
+KillMode=mixed
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

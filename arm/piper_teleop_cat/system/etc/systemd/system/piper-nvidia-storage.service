@@ -1,0 +1,16 @@
+[Unit]
+Description=PiPER NVIDIA data disk over explicitly selected direct link
+After=NetworkManager.service network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/piper-cat-storage-launch
+ExecStop=/usr/bin/fusermount3 -u /mnt/piper_cat
+ExecStopPost=-/usr/bin/fusermount3 -uz /mnt/piper_cat
+Restart=always
+RestartSec=2
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

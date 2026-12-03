@@ -1,0 +1,19 @@
+[Unit]
+Description=PiPER wired single-encode JPEG95 camera endpoint (passive until viewed)
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+User=cat
+WorkingDirectory=/home/cat/piper_wired_node
+ExecStart=/usr/bin/python3 -u /home/cat/piper_wired_node/wired_video_node.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=12
+KillMode=control-group
+Nice=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,27 @@
+{
+  "control_port": 45440,
+  "video_port": 45441,
+  "key_file": "link.key",
+  "can_serial": "002E00474648570C20303731",
+  "can_channel": "piper_can",
+  "lock_file": "/home/cat/piper_wired_node/.can.lock",
+  "interface": "eth1",
+  "local_ip": "192.168.1.3",
+  "peer_ip": "192.168.1.1",
+  "connection_profile": "ethernet",
+  "transport_role": "nvidia",
+  "listen_profiles": [
+    {
+      "connection_profile": "ethernet",
+      "interface": "eth1",
+      "local_ip": "192.168.1.3",
+      "peer_ip": "192.168.1.1"
+    },
+    {
+      "connection_profile": "usb_rndis",
+      "interface": "usb0",
+      "local_ip": "192.168.56.1",
+      "peer_ip": "192.168.56.100"
+    }
+  ]
+}
