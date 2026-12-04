@@ -1,0 +1,10 @@
+[Unit]
+Description=PiPER teleop: SCHED_FIFO for the control and ACK threads
+
+[Service]
+ExecStart=/usr/local/sbin/piper-arm-rt
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

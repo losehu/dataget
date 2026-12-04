@@ -8,7 +8,7 @@ import types
 
 import can
 import numpy as np
-from control_timing import ControlTiming, current_cycle
+from control_timing import ControlTiming, current_cycle, request_realtime
 from wired_client import open_bus, get_link, RemoteBus
 
 from hardware import (arm_locks, bounded_target, check_interfaces, command_target, emergency,
@@ -487,6 +487,7 @@ class Controller:
         return desired, ts, state
 
     def run(self):
+        request_realtime('control')
         probe = None
         timing = None
         try:

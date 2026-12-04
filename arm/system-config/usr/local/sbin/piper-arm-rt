@@ -1,0 +1,32 @@
+#!/bin/sh
+# PiPER teleop on ARM: real-time priority for the control thread and its ACK reader.
+# teleop registers them (control_timing.request_realtime) as /dev/shm/piper-rt-threads/<tid>
+# containing "<pid> <role>": control -> SCHED_FIFO 20, ack -> SCHED_FIFO 19, reset-on-fork
+# so threads they start stay SCHED_OTHER.  Linux wakes RT waiters first when another thread
+# releases the Python GIL, so UI and preview work at recording start can no longer stretch
+# a control step (one 16 ms cycle in 20 episodes before).  Only threads of the arm user's
+# teleop.py are touched.  Each follow start registers a new control thread, hence the poll.
+set -u
+export LC_ALL=C
+DIR=/dev/shm/piper-rt-threads
+while :; do
+    for f in "$DIR"/*; do
+        [ -e "$f" ] || continue
+        tid=${f##*/}
+        if [ -L "$f" ] || [ ! -f "$f" ]; then rm -f "$f"; continue; fi
+        read -r pid role < "$f" || { rm -f "$f"; continue; }
+        case "$tid:$pid" in *[!0-9:]*|:*|*:) rm -f "$f"; continue ;; esac
+        if [ ! -d "/proc/$pid/task/$tid" ] || [ "$(stat -c %U "/proc/$pid" 2>/dev/null)" != arm ] ||
+           ! tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -Eq 'python3? -u teleop\.py'; then
+            rm -f "$f"; continue
+        fi
+        case "$role" in
+            control) prio=20 ;;
+            ack) prio=19 ;;
+            *) rm -f "$f"; continue ;;
+        esac
+        case "$(chrt -p "$tid" 2>/dev/null)" in *SCHED_FIFO*) continue ;; esac
+        chrt -f -R -p "$prio" "$tid" && echo "$role thread $tid of $pid -> SCHED_FIFO $prio (reset-on-fork)"
+    done
+    sleep 1
+done

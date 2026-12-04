@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-from control_timing import current_cycle
+from control_timing import current_cycle, request_realtime
 from wired_common import (ClockMap, MAX_CLOCK_UNCERTAINTY, CLOCK_RECOVERY_WINDOW,
                           CLOCK_RECOVERY_PING_INTERVAL, CLOCK_STABLE_SAMPLES,
                           assert_wired, config, decode, encode, key_bytes,
@@ -214,6 +214,7 @@ class Link:
             recovery.clock.observe(message['t0'], message['t1'], message['t2'], arrived)
 
     def run(self):
+        request_realtime('ack')
         hello_at = ping_at = heartbeat_at = 0.0
         while not self.closed.is_set():
             now = time.monotonic()

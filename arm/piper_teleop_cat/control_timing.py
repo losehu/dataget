@@ -10,6 +10,25 @@ import time
 
 
 _active = threading.local()
+RT_REGISTRY = '/dev/shm/piper-rt-threads'
+
+
+def request_realtime(role):
+    """Ask piper-arm-rt (root, systemd) to make the calling thread SCHED_FIFO.
+
+    role 'control' -> priority 20, 'ack' -> 19, both with reset-on-fork so threads they
+    start stay SCHED_OTHER.  Linux wakes RT waiters first when the GIL is released;
+    without it, at recording start the UI thread, the preview receiver and these two
+    shared the GIL in 0.1 ms turns and one 2 ms control step took 9 ms (16 ms cycle).
+    The thread is registered by its native id: thread names are inherited by children.
+    """
+    try:
+        os.makedirs(RT_REGISTRY, exist_ok=True)
+        path = os.path.join(RT_REGISTRY, str(threading.get_native_id()))
+        with open(path, 'w') as f:
+            f.write('%d %s\n' % (os.getpid(), role))
+    except OSError:
+        pass
 
 
 def current_cycle():

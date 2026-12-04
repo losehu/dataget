@@ -15,6 +15,7 @@ ARM 主机 (x86, RTX 5090)                LubanCat (RK3588, Ubuntu 22.04, 6.1.84
 | `arm/piper_teleop_cat/` | ARM `~/piper_teleop_cat/` |
 | `cat/piper_wired_node/` | LubanCat `/home/cat/piper_wired_node/` |
 | `cat/system-config/` | LubanCat 根目录 `/`（systemd、sysctl、`/usr/local/sbin` 脚本） |
+| `arm/system-config/` | ARM 根目录 `/`（`piper-arm-rt`、`piper-arm-preempt` 服务） |
 
 `link.key`（ARM↔LubanCat 链路 HMAC 密钥）不入库，每套设备各自保存。
 
@@ -113,6 +114,26 @@ ARM 主机 (x86, RTX 5090)                LubanCat (RK3588, Ubuntu 22.04, 6.1.84
 - **画质**：量化表与原流程相同（q95），色度采样都是 4:2:0。解码后与原流程平均相差 0.5 个灰阶，99.9% 的像素相差 ≤3，没有色偏。相对源图的 PSNR 为 48.3–49.0 dB（原流程 49.0–49.9 dB），文件大 1.3%。
 - **硬件频率上限**：设备树要求 594 MHz，但时钟链路是 `aclk_jpeg_encoderN ← aclk_vdpu_low_root`（只能在 400M/200M/100M/24M 之间选择）`← clk_400m_src = GPLL/3 = 396 MHz`。`clk_400m_src` 同时给中心/顶层总线、PMU、NPU、VOP、CSI 供时钟，不能为编码器单独提频。
 - **构建**：在 LubanCat 上运行 `cat/piper_wired_node/build_v4l2_capture.sh`（说明见脚本开头），然后在 ARM 界面关闭时重启 `piper-cat-video`。
+- **结果**（真实界面连录 20×60 秒）：0 到达间隔，帧延迟最大 41–47 ms。拍摄到写完的总延迟 p50 / p99.9 / 最大为 39.5 / 41.1 / 43.9 ms，硬件编码前是 41.3 / 48.4 / 57.9 ms。
+
+### 7. ARM 控制周期偶发 15–16 ms：GIL 交接顺序；内核态任务压住实时线程
+
+- **A. 开始录制那一刻抢 GIL**
+  - **现象**：按 Return 开始录制时，有一次控制周期达到 16.3 ms。
+  - **原因**：界面主线程、预览接收线程、ACK 线程和控制线程按 0.1 ms 的间隔轮流持有 GIL，控制线程 1.9 ms 的计算被拉长到 9 ms。
+  - **修复**：控制线程和 ACK 线程启动时调用 `control_timing.request_realtime()`，把自己的线程号登记到 `/dev/shm/piper-rt-threads/`。root 服务 `piper-arm-rt` 把它们设为 SCHED_FIFO 20 / 19，并加上 reset-on-fork，让它们创建的子线程保持普通优先级。只处理 arm 用户 `teleop.py` 进程中登记过的线程。Linux 释放 GIL 时会优先唤醒实时线程。
+  - **基准**：模拟开始录制时的负载，控制一步的 p99 从 11.7 ms 降到 6.8 ms，超过 10 ms 的次数从 64–79 次降到 0–1 次。
+  - 线程名会被子线程继承，所以按线程号登记，不靠线程名识别。
+- **B. 实时线程被唤醒后上不了 CPU**
+  - **现象**：录制中有一次控制周期 15.5 ms，质检报"控制样本间隔异常"。
+  - **原因**：控制线程被准时唤醒，但所在 CPU 上正在运行诊断监控 `monitor.py` 调用的 `ss -Htin`，它在内核里遍历 TCP 表。内核处于 voluntary 抢占模式，实时线程只能等它让出 CPU，累计晚了约 7 ms。
+  - **修复**：ARM 内核（Ubuntu 6.8）带有 `PREEMPT_DYNAMIC`，由 `piper-arm-preempt.service` 开机时切到 `full` 抢占模式。
+  - **实测**（同一 CPU 上 nice 10 的 `ss` 连续运行，测 SCHED_FIFO 线程每 1 ms 唤醒一次的延迟）：voluntary 下 p99 1.8 ms、最大 2.6 ms；full 下 p99 16 µs、最大 43 µs。
+  - LubanCat 的内核没有 `PREEMPT_DYNAMIC`，所以那边用独占 CPU 的方式解决（见第 4 节）。
+
+### 2026-12-04 最终验证（真实界面，跟随中，连录 20×60 秒，ep608–627）
+
+全部配置生效后：20 条质检全部无问题；三路相机 0 到达间隔、0 漏帧，帧延迟最大 41.9–46.1 ms；控制间隔最大 8.8–10.5 ms（阈值 15 ms）；ACK 往返最大 2.5–4.8 ms；ARM 慢周期触发跟踪（>15 ms）全程 0 次。
 
 ---
 
@@ -134,4 +155,20 @@ sudo reboot   # system.conf.d 的 CPUAffinity 需要重启后才对所有进程�
 grep -E "dwc3|mmc0|xhci" /proc/interrupts      # 计数应分别落在 CPU3 / CPU1 / CPU6
 chrt -p $(systemctl show -p MainPID --value piper-cat-node)    # 应为 SCHED_FIFO 40
 journalctl -u piper-cat-video -b | grep "memory locked"
+```
+
+## 部署 `arm/system-config/` 到 ARM
+
+```sh
+sudo install -m 755 arm/system-config/usr/local/sbin/piper-arm-rt /usr/local/sbin/
+sudo install -m 644 arm/system-config/etc/systemd/system/piper-arm-*.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now piper-arm-rt piper-arm-preempt
+```
+
+检查是否生效（采集界面启动跟随后）：
+
+```sh
+sudo cat /sys/kernel/debug/sched/preempt     # 应为 "none voluntary (full)"
+journalctl -u piper-arm-rt -n 2              # control / ack 线程 -> SCHED_FIFO 20 / 19
 ```

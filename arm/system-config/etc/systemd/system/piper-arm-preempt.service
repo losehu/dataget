@@ -1,0 +1,15 @@
+[Unit]
+Description=PiPER: full kernel preemption so the RT control thread never waits behind kernel work
+# The Ubuntu 6.8 kernel is PREEMPT_DYNAMIC but boots "voluntary": a SCHED_FIFO thread woken on a
+# CPU where another task is inside a long kernel path (e.g. an ss socket dump) waited up to 7 ms.
+# Measured RT wake-up latency under that load: voluntary p99 1.8 ms / max 2.6 ms, full p99 16 us / max 43 us.
+After=sys-kernel-debug.mount
+Wants=sys-kernel-debug.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo full > /sys/kernel/debug/sched/preempt && cat /sys/kernel/debug/sched/preempt'
+
+[Install]
+WantedBy=multi-user.target
