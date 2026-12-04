@@ -1,5 +1,6 @@
 """LubanCat capture buffers are independent of the network preview consumer."""
 from collections import deque
+import fcntl
 import json
 from pathlib import Path
 import socket
@@ -9,6 +10,8 @@ import time
 
 from wired_common import ROOT
 from camera_usb import usb_status
+
+PIPE_BYTES = 1 << 20
 
 EVENT_SOCKET=str(ROOT/'local-events.sock')
 
@@ -36,6 +39,11 @@ class LocalCameras:
                     stdout=subprocess.PIPE, bufsize=64 * 1024,
                 )
                 self.processes.append(process)
+                # A 64 KiB pipe holds a quarter of a 720p JPEG, so every frame needed
+                # 4-5 reads (each re-taking the GIL) and the encoder blocked whenever
+                # the reader was late.  1 MiB holds 3+ frames: one write, one read.
+                try:fcntl.fcntl(process.stdout.fileno(),getattr(fcntl,'F_SETPIPE_SZ',1031),PIPE_BYTES)
+                except OSError:pass
                 def capture(camera=camera,process=process,usb=usb):
                     previous=None
                     try:

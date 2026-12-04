@@ -242,6 +242,11 @@ def run():
     from PIL import Image;Image.init()
     import wired_video_node  # noqa: F401 (local_capture imports it per session)
     gc.collect();gc.freeze()
+    # Three camera pipe readers, the recorder and the preview senders share one GIL.
+    # With the default 5 ms switch interval each re-acquisition after a pipe read
+    # could wait up to 5 ms, and a 720p frame took several reads: frames arrived
+    # 15-30 ms late and the encoder blocked on a full pipe (arrival gaps > 60 ms).
+    import sys;sys.setswitchinterval(.0005)
     lock_process_memory()
     print('Local recording endpoint ready; preview consumes only latest frames (gc frozen %d)'%gc.get_freeze_count(),flush=True)
     try:
