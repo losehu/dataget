@@ -85,6 +85,35 @@ ARM 主机 (x86, RTX 5090)                LubanCat (RK3588, Ubuntu 22.04, 6.1.84
 
 相机帧延迟的下限约 41 ms：UVC 时间戳取的是一帧的第一个包，这里包含整帧 USB 传输的约 32 ms，再加上约 9 ms 的 JPEG 编码。
 
+## 2026-12-04 相机读取 GIL 争用；JPEG 改用 RK3588 硬件编码器
+
+### 5. 偶发相机到达间隔（Python 读帧线程抢 GIL）
+
+- **现象**：连录 20 条中出现 1 次两路相机同时有到达间隔，帧延迟最大 79–84 ms。
+- **原因**：`preview_service` 里三个读管道线程、录制线程和预览线程共用一把 GIL，默认切换间隔是 5 ms。管道只有 64 KiB，只装得下 1/4 帧 720p JPEG，所以每帧要读 4–5 次，每次都要重新抢 GIL。读得慢时管道写满，编码进程就被堵住。
+- **修复**：`sys.setswitchinterval(.0005)`；用 `F_SETPIPE_SZ` 把编码输出管道加大到 1 MiB。
+- **结果**：真实界面连录 20×60 秒，0 到达间隔，帧延迟最大 44–64 ms。写管道阶段 p99.9 从 7.7 ms 降到 2.3 ms。
+
+### 6. JPEG：去掉 RGB 来回转换，改用硬件编码器（MPP）
+
+- **原流程**：YUYV（BT.601 有限范围）→ RGB → libjpeg 再转回 YCbCr，q95，每帧约 9.3 ms，三路合计约占 0.7 个 A76 核。
+- **新流程**（`v4l2_capture.c`）：
+  - 从驱动缓冲区拷出时，用 NEON 一步把有限范围扩展到 JFIF 全范围，直接写进硬件编码器的输入缓冲区。数值与原流程经 RGB 中转后得到的一致。
+  - 由 RK3588 JPEG 编码器（`jpege-core`，经 MPP）用 q95 编码，三路相机各占一个硬件核。
+  - 如果硬件不可用、出错或超时，自动改用 libjpeg，同样直接输入 YCbCr。设置 `PIPER_JPEG_ENCODER=software` 可以强制使用软件编码。
+  - 启动日志中 `output=jpeg95-rk3588-hardware` 表示正在使用硬件编码。
+- **实测**（720p，每帧）：
+
+  | | 拷贝＋范围扩展 | 编码 | CPU |
+  |---|---|---|---|
+  | 原 RGB + libjpeg | — | 约 9.3 ms | 约 9 ms |
+  | libjpeg 直接输入 YCbCr | 0.6 ms | 7.4–7.9 ms | 约 8 ms |
+  | 硬件 MPP | 0.6 ms | 6.9 ms（纯硬件 6.4 ms） | 约 0.6 ms |
+
+- **画质**：量化表与原流程相同（q95），色度采样都是 4:2:0。解码后与原流程平均相差 0.5 个灰阶，99.9% 的像素相差 ≤3，没有色偏。相对源图的 PSNR 为 48.3–49.0 dB（原流程 49.0–49.9 dB），文件大 1.3%。
+- **硬件频率上限**：设备树要求 594 MHz，但时钟链路是 `aclk_jpeg_encoderN ← aclk_vdpu_low_root`（只能在 400M/200M/100M/24M 之间选择）`← clk_400m_src = GPLL/3 = 396 MHz`。`clk_400m_src` 同时给中心/顶层总线、PMU、NPU、VOP、CSI 供时钟，不能为编码器单独提频。
+- **构建**：在 LubanCat 上运行 `cat/piper_wired_node/build_v4l2_capture.sh`（说明见脚本开头），然后在 ARM 界面关闭时重启 `piper-cat-video`。
+
 ---
 
 ## 部署 `cat/system-config/` 到 LubanCat

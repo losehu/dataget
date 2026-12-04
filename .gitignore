@@ -20,3 +20,6 @@ cat/piper_wired_node/tools/realsense_sdk/
 *.whl
 *.so
 *.so.debug
+
+# libjpeg headers unpacked for the LubanCat build
+cat/piper_wired_node/jpegdev/
