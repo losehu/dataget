@@ -1,9 +1,15 @@
 #!/bin/sh
-# Control endpoint: main process alone on CPU2 at SCHED_FIFO 40; its damping
-# guard child on CPU3 (shares state.lock; must not be starved by the RT main).
+# Control endpoint: main process alone on CPU2 at SCHED_FIFO 40 (reset-on-fork,
+# so children never inherit RT). Its damping guard (multiprocessing spawn child,
+# shares state.lock) and resource tracker go to CPU3 at normal priority.
 set -u
 M="$1"
-for i in $(seq 1 100); do [ -n "$(pgrep -P "$M")" ] && break; sleep 0.1; done
-for c in $(pgrep -P "$M"); do taskset -apc 3 "$c" >/dev/null; done
-taskset -pc 2 "$M" >/dev/null && chrt -f -p 40 "$M"
-echo "piper-cat-node main $M: CPU2 SCHED_FIFO 40; guard $(pgrep -P "$M" | tr '\n' ' ')-> CPU3"
+taskset -pc 2 "$M" >/dev/null && chrt -f -R -p 40 "$M"
+# The guard is spawned a few seconds after start; wait for it (up to 30 s).
+for i in $(seq 1 300); do
+    pgrep -P "$M" -f spawn_main >/dev/null && break
+    sleep 0.1
+done
+sleep 0.5
+for c in $(pgrep -P "$M"); do chrt -o -p 0 "$c"; taskset -apc 3 "$c" >/dev/null; done
+echo "piper-cat-node main $M: CPU2 SCHED_FIFO 40 reset-on-fork; children $(pgrep -P "$M" | tr '\n' ' ')-> CPU3 SCHED_OTHER"
