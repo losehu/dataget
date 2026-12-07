@@ -14,10 +14,66 @@ ARM 主机 (x86, RTX 5090)                LubanCat (RK3588, Ubuntu 22.04, 6.1.84
 |---|---|
 | `arm/piper_teleop_cat/` | ARM `~/piper_teleop_cat/` |
 | `cat/piper_wired_node/` | LubanCat `/home/cat/piper_wired_node/` |
-| `cat/system-config/` | LubanCat 根目录 `/`（systemd、sysctl、`/usr/local/sbin` 脚本） |
-| `arm/system-config/` | ARM 根目录 `/`（`piper-arm-rt`、`piper-arm-preempt` 服务） |
+| `cat/system-config/` | LubanCat 根目录 `/`（systemd 单元与 drop-in、sysctl、`/usr/local/sbin` 脚本） |
+| `arm/system-config/` | ARM 根目录 `/`（systemd 单元、`/usr/local/sbin` 脚本） |
 
-`link.key`（ARM↔LubanCat 链路 HMAC 密钥）不入库，每套设备各自保存。
+---
+
+## 不入库的部分：换机部署前必须准备
+
+仓库里是全部源码和系统配置。下面这些**不在仓库里**，新装一套时要另外准备。
+
+### 1. `link.key`：ARM↔LubanCat 链路 HMAC 密钥（必需）
+
+32 字节随机数，两端必须是同一份，分别放在各自的程序目录下。生成一次、两边拷同一份：
+
+```sh
+head -c 32 /dev/urandom > link.key
+chmod 600 link.key
+# 放到 ARM ~/piper_teleop_cat/link.key 和 LubanCat /home/cat/piper_wired_node/link.key
+```
+
+长度不是 32 字节会直接报 `Invalid link key`（`wired_common.key_bytes`）。
+
+### 2. `piper_uvc`：打过补丁的 UVC 内核模块（必需）
+
+`piper-cat-video.service.d/80-require-patched-uvc.conf` 设了 `PIPER_RGB_DRIVER=piper_uvc`，
+`wired_video_node.factory_identities()` 会等三台相机的 `:1.3`（RGB）接口都绑定到这个驱动才继续，
+否则报"等待 LubanCat 相机绑定修复驱动超时"。模块源码不在本仓库。
+
+从已经装好的 LubanCat 上可以这样找到它：
+
+```sh
+modinfo piper_uvc | sed -n '1,4p'              # filename / version / srcversion
+ls -l /sys/bus/usb/drivers/piper_uvc/          # 应能看到三个 *:1.3 绑定
+```
+
+不用它时，把那个 drop-in 删掉即可退回内核自带的 `uvcvideo`（相机识别会走通用路径）。
+
+### 3. ARM `/etc/piper-cat/`：数据盘挂载凭据（必需）
+
+`piper-cat-storage-launch` 读取这三个文件，都是每套设备各自生成，不入库：
+
+| 文件 | 内容 |
+|---|---|
+| `storage_key` | 挂载 LubanCat 数据目录用的 SSH 私钥 |
+| `storage_known_hosts` | 对应的 LubanCat 主机公钥 |
+| `storage_transport` | 当前链路（`ethernet` / `usb_rndis`），由 `piper-cat-storage-transport` 写入 |
+
+### 4. 构建产物（可重建，不入库）
+
+| 产物 | 重建方式 |
+|---|---|
+| LubanCat `v4l2_capture` | `cat/piper_wired_node/build_v4l2_capture.sh` |
+| `tools/realsense_sdk/` | 按 `tools/realsense_sdk_wheel.json` 的 URL 下载 wheel（校验 sha256），再跑 `tools/unpack_realsense_sdk.py` |
+| ARM Python 环境 | `/home/arm/piper_teleop/.venv-py310`，依赖清单尚未记录；至少需要 numpy、h5py、Pillow、python-can、tkinter |
+
+### 5. 诊断监控（可选，采集本身不依赖）
+
+排查掉帧和控制延迟时用的被动监控不在本仓库：LubanCat `/opt/piper-camera-monitor/`
+（`piper-cat-camera-monitor.service`），ARM `/usr/local/libexec/piper-camera-monitor/`
+（`piper-camera-monitor-arm`、`piper-control-wire`、`piper-arm-control-phases` 三个服务）。
+每条录制的质检 `*.quality.json` 由 `recorder.inspect_quality()` 生成，与这些工具无关。
 
 ---
 
@@ -142,10 +198,11 @@ ARM 主机 (x86, RTX 5090)                LubanCat (RK3588, Ubuntu 22.04, 6.1.84
 ```sh
 sudo cp -r cat/system-config/etc/* /etc/
 sudo cp cat/system-config/usr/local/sbin/* /usr/local/sbin/
-sudo chmod 755 /usr/local/sbin/piper-cat-*
+sudo chmod 755 /usr/local/sbin/piper-cat-* /usr/local/sbin/piper-wired-can-up.py
 sudo systemctl daemon-reload
 sudo sysctl --system
 sudo systemctl enable --now piper-cat-camera-irq piper-cat-net-irq
+sudo systemctl enable --now piper-cat-node piper-cat-video
 sudo reboot   # system.conf.d 的 CPUAffinity 需要重启后才对所有进程生效
 ```
 
@@ -160,11 +217,13 @@ journalctl -u piper-cat-video -b | grep "memory locked"
 ## 部署 `arm/system-config/` 到 ARM
 
 ```sh
-sudo install -m 755 arm/system-config/usr/local/sbin/piper-arm-rt /usr/local/sbin/
-sudo install -m 644 arm/system-config/etc/systemd/system/piper-arm-*.service /etc/systemd/system/
+sudo install -m 755 arm/system-config/usr/local/sbin/* /usr/local/sbin/
+sudo install -m 644 arm/system-config/etc/systemd/system/*.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now piper-arm-rt piper-arm-preempt
+sudo systemctl enable --now piper-arm-rt piper-arm-preempt piper-cat-storage
 ```
+
+`piper-cat-storage` 还需要先准备好 `/etc/piper-cat/`（见上文"不入库的部分"第 3 节）。
 
 检查是否生效（采集界面启动跟随后）：
 
