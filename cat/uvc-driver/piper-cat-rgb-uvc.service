@@ -1,0 +1,13 @@
+[Unit]
+Description=PiPER three-camera USB receive queue on LubanCat
+Before=piper-cat-video.service piper-cat-camera-monitor.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/piper-cat-rgb-uvc/camera_bindings.py watch /opt/piper-cat-rgb-uvc/cameras.json --across-boots --module /opt/piper-cat-rgb-uvc/piper_uvc.ko
+Restart=on-failure
+RestartSec=2
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target piper-cat-video.service

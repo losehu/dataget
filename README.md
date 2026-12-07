@@ -16,6 +16,7 @@ ARM 主机 (x86, RTX 5090)                LubanCat (RK3588, Ubuntu 22.04, 6.1.84
 | `cat/piper_wired_node/` | LubanCat `/home/cat/piper_wired_node/` |
 | `cat/system-config/` | LubanCat 根目录 `/`（systemd 单元与 drop-in、sysctl、`/usr/local/sbin` 脚本） |
 | `arm/system-config/` | ARM 根目录 `/`（systemd 单元、`/usr/local/sbin` 脚本） |
+| `cat/uvc-driver/` | LubanCat `piper_uvc` 内核模块：补丁、构建脚本、绑定服务 |
 
 ---
 
@@ -35,20 +36,35 @@ chmod 600 link.key
 
 长度不是 32 字节会直接报 `Invalid link key`（`wired_common.key_bytes`）。
 
-### 2. `piper_uvc`：打过补丁的 UVC 内核模块（必需）
+### 2. `piper_uvc`：加深 USB 接收队列的 UVC 驱动（必需，源码已入库）
 
 `piper-cat-video.service.d/80-require-patched-uvc.conf` 设了 `PIPER_RGB_DRIVER=piper_uvc`，
 `wired_video_node.factory_identities()` 会等三台相机的 `:1.3`（RGB）接口都绑定到这个驱动才继续，
-否则报"等待 LubanCat 相机绑定修复驱动超时"。模块源码不在本仓库。
+否则报"等待 LubanCat 相机绑定修复驱动超时"。
 
-从已经装好的 LubanCat 上可以这样找到它：
+**它是什么**：LubanCat 内核自带的 `uvcvideo` 驱动改名而来，只改了两处实质内容：
+
+- 720p30 的 USB 接收队列从默认 5 个 URB 加深到 17 个。三路 720p30 的 D435i RGB 流
+  挂在同一个 RK3588 xHCI 控制器上，URB 回收一旦晚一点就会丢帧；其余采集模式仍用默认深度。
+- 只绑定 D435i 的 RGB 控制接口（`8086:0b3a`，接口 3），并且不注册模块别名，
+  所以其他 UVC 设备照常由内核自带的 `uvcvideo` 驱动。
+
+**源码与构建**：`cat/uvc-driver/`。补丁是针对 LubanCat 内核某个固定 commit 的 12 个上游文件，
+构建脚本会按 sha256 校验后再打补丁，确保上游文件没有悄悄变动。
 
 ```sh
-modinfo piper_uvc | sed -n '1,4p'              # filename / version / srcversion
-ls -l /sys/bus/usb/drivers/piper_uvc/          # 应能看到三个 *:1.3 绑定
+cd cat/uvc-driver && ./build_piper_uvc.sh      # 产出 build/piper_uvc.ko
 ```
 
-不用它时，把那个 drop-in 删掉即可退回内核自带的 `uvcvideo`（相机识别会走通用路径）。
+下载上游源码需要外网，LubanCat 本机没有外网：可以在有外网的机器上先跑一次、
+把 `cat/uvc-driver/upstream/` 整个拷到 LubanCat，再在 LubanCat 上编译（需要对应内核头）。
+安装步骤写在脚本开头的注释里。
+
+`cameras.json` 是运行时状态不是配置：`camera_bindings.py` 自己探测端口、角色、序列号和
+设备号后写入，所以不入库。
+
+不想用它时，把那个 drop-in 删掉即可退回内核自带的 `uvcvideo`（相机识别会走通用路径，
+但 720p 三路同时采集可能重新出现丢帧）。
 
 ### 3. ARM `/etc/piper-cat/`：数据盘挂载凭据（必需）
 

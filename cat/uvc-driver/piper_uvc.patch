@@ -1,0 +1,177 @@
+--- a/Makefile
++++ b/Makefile
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+-uvcvideo-objs  := uvc_driver.o uvc_queue.o uvc_v4l2.o uvc_video.o uvc_ctrl.o \
++piper_uvc-objs := uvc_driver.o uvc_queue.o uvc_v4l2.o uvc_video.o uvc_ctrl.o \
+ 		  uvc_status.o uvc_isight.o uvc_debugfs.o uvc_metadata.o
+ ifeq ($(CONFIG_MEDIA_CONTROLLER),y)
+-uvcvideo-objs  += uvc_entity.o
++piper_uvc-objs += uvc_entity.o
+ endif
+-obj-$(CONFIG_USB_VIDEO_CLASS) += uvcvideo.o
++obj-m += piper_uvc.o
+--- a/uvc_driver.c
++++ b/uvc_driver.c
+@@ -2063,6 +2063,14 @@
+ 		(const struct uvc_device_info *)id->driver_info;
+ 	int function;
+ 	int ret;
++
++	/* Only the RGB control interface of a D435i is handled here. */
++	if (le16_to_cpu(udev->descriptor.idVendor) != 0x8086 ||
++	    le16_to_cpu(udev->descriptor.idProduct) != 0x0b3a ||
++	    intf->cur_altsetting->desc.bInterfaceNumber != 3 ||
++	    intf->cur_altsetting->desc.bInterfaceClass != USB_CLASS_VIDEO ||
++	    intf->cur_altsetting->desc.bInterfaceSubClass != UVC_SC_VIDEOCONTROL)
++		return -ENODEV;
+ 
+ 	/* Allocate memory for the device and initialize it. */
+ 	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
+@@ -2391,7 +2399,7 @@
+  * VENDOR_SPEC because they don't announce themselves as UVC devices, even
+  * though they are compliant.
+  */
+-static const struct usb_device_id uvc_ids[] = {
++static const struct usb_device_id __maybe_unused uvc_ids[] = {
+ 	/* Quanta USB2.0 HD UVC Webcam */
+ 	{ .match_flags		= USB_DEVICE_ID_MATCH_DEVICE
+ 				| USB_DEVICE_ID_MATCH_INT_INFO,
+@@ -2992,17 +3000,21 @@
+ 	{}
+ };
+ 
+-MODULE_DEVICE_TABLE(usb, uvc_ids);
++/* Register without a module alias. Binding is an explicit local operation. */
++static const struct usb_device_id piper_uvc_ids[] = {
++	{ USB_DEVICE_INTERFACE_NUMBER(0x8086, 0x0b3a, 3) },
++	{}
++};
+ 
+ struct uvc_driver uvc_driver = {
+ 	.driver = {
+-		.name		= "uvcvideo",
++		.name		= "piper_uvc",
+ 		.probe		= uvc_probe,
+ 		.disconnect	= uvc_disconnect,
+ 		.suspend	= uvc_suspend,
+ 		.resume		= uvc_resume,
+ 		.reset_resume	= uvc_reset_resume,
+-		.id_table	= uvc_ids,
++		.id_table	= piper_uvc_ids,
+ 		.supports_autosuspend = 1,
+ 	},
+ };
+--- a/uvc_video.c
++++ b/uvc_video.c
+@@ -970,6 +970,8 @@
+ 	else
+ 		scr_sof_freq = 0;
+ 
++	count += scnprintf(buf + count, size - count, "urbs: %u x %u bytes\n",
++			   READ_ONCE(stream->urb_count), READ_ONCE(stream->urb_size));
+ 	count += scnprintf(buf + count, size - count,
+ 			   "frames:  %u\npackets: %u\nempty:   %u\n"
+ 			   "errors:  %u\ninvalid: %u\n",
+@@ -1724,7 +1726,7 @@
+ 	for (; npackets > 1; npackets /= 2) {
+ 		stream->urb_size = psize * npackets;
+ 
+-		for (i = 0; i < UVC_URBS; ++i) {
++		for (i = 0; i < stream->urb_count; ++i) {
+ 			struct uvc_urb *uvc_urb = &stream->uvc_urb[i];
+ 
+ 			if (!uvc_alloc_urb_buffer(stream, uvc_urb, gfp_flags)) {
+@@ -1735,10 +1737,10 @@
+ 			uvc_urb->stream = stream;
+ 		}
+ 
+-		if (i == UVC_URBS) {
++		if (i == stream->urb_count) {
+ 			uvc_dbg(stream->dev, VIDEO,
+ 				"Allocated %u URB buffers of %ux%u bytes each\n",
+-				UVC_URBS, npackets, psize);
++				stream->urb_count, npackets, psize);
+ 			return npackets;
+ 		}
+ 	}
+@@ -2099,10 +2101,10 @@
+ 	struct uvc_streaming_control *probe = &stream->ctrl;
+ 	struct uvc_format *format = NULL;
+ 	struct uvc_frame *frame = NULL;
+-	struct uvc_urb *uvc_urb;
+ 	unsigned int i;
+ 	int ret;
+ 
++	stream->urb_count = UVC_URBS;
+ 	if (stream->nformats == 0) {
+ 		dev_info(&stream->intf->dev,
+ 			 "No supported video formats found.\n");
+@@ -2192,8 +2194,8 @@
+ 	}
+ 
+ 	/* Prepare asynchronous work items. */
+-	for_each_uvc_urb(uvc_urb, stream)
+-		INIT_WORK(&uvc_urb->work, uvc_video_copy_data_work);
++	for (i = 0; i < ARRAY_SIZE(stream->uvc_urb); ++i)
++		INIT_WORK(&stream->uvc_urb[i].work, uvc_video_copy_data_work);
+ 
+ 	return 0;
+ }
+@@ -2211,6 +2213,15 @@
+ 	if (ret < 0)
+ 		goto error_commit;
+ 
++	/* Preserve the stock transfer depth for every other capture mode. */
++	stream->urb_count = UVC_URBS;
++	if (stream->intfnum == 4 && stream->intf->num_altsetting == 1 &&
++	    stream->cur_format->fcc == V4L2_PIX_FMT_YUYV &&
++	    stream->cur_frame->wWidth == 1280 && stream->cur_frame->wHeight == 720 &&
++	    stream->ctrl.dwFrameInterval == 333333 &&
++	    stream->dev->udev->speed >= USB_SPEED_SUPER)
++		stream->urb_count = PIPER_UVC_720P_URBS;
++
+ 	rockchip_set_system_status(SYS_STATUS_PERFORMANCE);
+ 
+ 	ret = uvc_video_start_transfer(stream, GFP_KERNEL);
+--- a/uvc_debugfs.c
++++ b/uvc_debugfs.c
+@@ -96,7 +96,7 @@
+ 
+ void uvc_debugfs_init(void)
+ {
+-	uvc_debugfs_root_dir = debugfs_create_dir("uvcvideo", usb_debug_root);
++	uvc_debugfs_root_dir = debugfs_create_dir("piper_uvc", usb_debug_root);
+ }
+ 
+ void uvc_debugfs_cleanup(void)
+--- a/uvcvideo.h
++++ b/uvcvideo.h
+@@ -49,6 +49,8 @@
+ 
+ /* Number of isochronous URBs. */
+ #define UVC_URBS		5
++/* One extra request allows for the first D435i startup completion. */
++#define PIPER_UVC_720P_URBS	17
+ /* Maximum number of packets per URB. */
+ #define UVC_MAX_PACKETS		32
+ /* Maximum status buffer size in bytes of interrupt URB. */
+@@ -474,7 +476,8 @@
+ 		u32 max_payload_size;
+ 	} bulk;
+ 
+-	struct uvc_urb uvc_urb[UVC_URBS];
++	struct uvc_urb uvc_urb[PIPER_UVC_720P_URBS];
++	unsigned int urb_count;
+ 	unsigned int urb_size;
+ 
+ 	u32 sequence;
+@@ -511,7 +514,7 @@
+ 
+ #define for_each_uvc_urb(uvc_urb, uvc_streaming) \
+ 	for ((uvc_urb) = &(uvc_streaming)->uvc_urb[0]; \
+-	     (uvc_urb) < &(uvc_streaming)->uvc_urb[UVC_URBS]; \
++	     (uvc_urb) < &(uvc_streaming)->uvc_urb[(uvc_streaming)->urb_count]; \
+ 	     ++(uvc_urb))
+ 
+ static inline u32 uvc_urb_index(const struct uvc_urb *uvc_urb)
