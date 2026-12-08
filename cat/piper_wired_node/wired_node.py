@@ -21,6 +21,8 @@ from wired_common import (CAN_FRAME, age_rejection, assert_wired, can_socket, co
 from transport_profiles import endpoint_profiles
 
 FOLLOW_MODE_FRAME = (0x151, bytes([1, 1, 100, 0xAD, 0, 0, 0, 0]))
+MIT_MODE_FRAME = (0x151, bytes([1, 6, 0, 0xAD, 0, 0, 0, 0]))  # V3 MOVE M
+MIT_IDS = list(range(0x15A, 0x160))
 
 
 class GuardState:
@@ -68,12 +70,19 @@ def apply_command(bus, state, recovery, operation, message):
     """Apply one authenticated, sequenced command under the watchdog lock."""
     frames = validate_frames(message['frames'])
     readonly = all(cid == 0x4AF for cid, _ in frames)
-    follow_target = (message.get('follow') is True and
-                     [cid for cid, _ in frames[:3]] == [0x155, 0x156, 0x157])
-    follow_mode = message.get('follow') is True and frames == [FOLLOW_MODE_FRAME]
+    ids = [cid for cid, _ in frames]
+    mit_target = message.get('follow') is True and ids[:6] == MIT_IDS
+    follow_target = (message.get('follow') is True and ids[:3] == [0x155, 0x156, 0x157]) or mit_target
+    follow_mode = message.get('follow') is True and frames in ([FOLLOW_MODE_FRAME], [MIT_MODE_FRAME])
     refresh_mode = message.get('refresh_follow_mode', False)
-    if refresh_mode is not False and (refresh_mode is not True or not follow_target or len(frames) != 4):
-        raise ValueError('Mode refresh requires a complete follow target')
+    if refresh_mode is True:
+        if mit_target or not follow_target or len(frames) != 4:
+            raise ValueError('Mode refresh requires a complete follow target')
+    elif refresh_mode == 'mit':
+        if not mit_target or len(frames) != 7:
+            raise ValueError('MIT mode refresh requires a complete MIT target')
+    elif refresh_mode is not False:
+        raise ValueError('Invalid mode refresh')
     with state.lock:
         at = time.monotonic()
         lease_until = min(state.peer_until.value, state.control_until.value, state.ui_until.value)
@@ -101,7 +110,7 @@ def apply_command(bus, state, recovery, operation, message):
                 resumed = True
             state.armed.value = True
         if refresh_mode:
-            frames.insert(0, FOLLOW_MODE_FRAME)
+            frames.insert(0, MIT_MODE_FRAME if refresh_mode == 'mit' else FOLLOW_MODE_FRAME)
         send_can(bus, frames)
         sent_at = time.monotonic()
         if resumed:
@@ -237,6 +246,7 @@ def main():
     client_seq = -1
     sequence = 0
     pending = []
+    high_speed_sent = {}
     last_status = last_frames = 0.0
     last_time_rejection = {}
     last_damping_failure = float('-inf')
@@ -332,6 +342,9 @@ def main():
                     if (cid in (0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8, 0x4AF)
                             or 0x261 <= cid <= 0x266 or 0x150 <= cid <= 0x15F):
                         pending.append([cid, data[:length].hex(), stamp])
+                    elif 0x251 <= cid <= 0x256 and stamp - high_speed_sent.get(cid, 0.0) >= .009:
+                        high_speed_sent[cid] = stamp   # joint current feedback, ~100 Hz each
+                        pending.append([cid, data[:length].hex(), stamp])
             if sock in ready:
                 for _ in range(64):
                     try:
@@ -365,7 +378,8 @@ def main():
                             subscriber_cfg = arrived_cfg
                             emit('HELLO', metadata=dict(metadata, interface=arrived_cfg['interface'],
                                  ip=arrived_cfg['local_ip'], connection_profile=arrived_cfg.get('connection_profile','ethernet'),
-                                 follow_mode_with_target=True))
+                                 follow_mode_with_target=True, mit_follow=True,
+                                 high_speed_feedback=True))
                             continue
                         if (arrived_cfg is not subscriber_cfg or address != subscriber or message['client'] != client_id
                                 or message['boot'] != boot or message['seq'] <= client_seq):

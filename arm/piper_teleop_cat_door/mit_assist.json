@@ -1,0 +1,75 @@
+{
+  "enabled": true,
+  "telemetry": true,
+  "space": "joint",
+  "assist_joints": [
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "kp": [
+    4.0,
+    4.5,
+    5.0,
+    16.0,
+    16.0,
+    12.0
+  ],
+  "kd": [
+    0.25,
+    0.2,
+    0.2,
+    0.3,
+    0.3,
+    0.15
+  ],
+  "deadband_deg": [
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0,
+    1.0
+  ],
+  "gain_nm_per_deg": [
+    0.5,
+    0.5,
+    0.5,
+    0.3,
+    0.3,
+    0.3
+  ],
+  "max_torque_nm": [
+    6.0,
+    6.0,
+    6.0,
+    4.0,
+    4.0,
+    4.0
+  ],
+  "slew_nm_per_s": 20.0,
+  "velocity_feedforward": true,
+  "velocity_feedforward_max_rad_s": 4.0,
+  "cartesian": {
+    "stiffness_n_per_mm": 1.0,
+    "deadband_mm": 5.0,
+    "max_force_n": 20.0
+  },
+  "engage_window_s": 0.5,
+  "engage_max_error_deg": 4.0,
+  "_说明": "此文件优先于 config.json 的 mit_assist（采集程序运行时会覆盖 config.json）。每次开始跟随时重新读取。",
+  "_标定依据": "2026-12-08 推门数据：固件位置模式等效刚度 J2/J3≈15-19 Nm/rad，J4≈6，J5≈8-15 Nm/rad。本设置约 3-4 倍。",
+  "oscillation_p2p_nm": [
+    8,
+    8,
+    8,
+    3,
+    3,
+    3
+  ],
+  "_14:04嗡嗡": "kp 60/kd 2.5 时 J1-J3 约10Hz振荡，J2 力矩±13.5Nm（0.5°误差就饱和，驱动端等效增益约为标称的30倍）。J1-J3 降到 kp 6 / kd 0.4；J4-J6 正常未改。加了力矩振荡自动停止。",
+  "_推荐值_14:40": "按调参记录：kp4/16 kd0.25/0.5 最稳(14:24)；J2/J3 kp 略加以接近原来的保持精度；J4-J6 kd 降（kd 是腕部抖动主因，J6 最敏感）。J1-3 kp<3 会下沉。"
+}

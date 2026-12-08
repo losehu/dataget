@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Export complete raw episodes to LeRobot v2.1: Parquet + H.264 MP4 + metadata.
+
+Runs on the robot's Python 3.8; no torch, ROS, model, or network is required.
+The output path must not exist. Diagnostic/aborted files are excluded by default.
+"""
+import argparse
+import json
+from pathlib import Path
+
+import av
+import cv2
+import h5py
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+from camera_roles import camera_manifest, write_export_camera_manifest, validate_recorded_camera_manifest
+from storage import require_storage
+
+
+def stats(a):
+    a = np.asarray(a, dtype=np.float64)
+    return {**{k: np.atleast_1d(getattr(a, k)(axis=0)).tolist() for k in ('min', 'max', 'mean', 'std')},
+            'count': [len(a)]}
+
+
+def encode(ds, path, fps, width, height):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rgb_sum = np.zeros(3)
+    rgb_sum2 = np.zeros(3)
+    rgb_min, rgb_max = np.ones(3), np.zeros(3)
+    pixels = 0
+    with av.open(str(path), 'w') as container:
+        stream = container.add_stream('libx264', rate=fps)
+        stream.width, stream.height, stream.pix_fmt = width, height, 'yuv420p'
+        stream.options = {'crf': '18', 'preset': 'fast', 'g': '15'}
+        for i in range(len(ds)):
+            bgr = cv2.imdecode(ds[i], cv2.IMREAD_COLOR)
+            if bgr is None or bgr.shape != (height, width, 3):
+                raise ValueError('Invalid encoded image at frame ' + str(i))
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            # Stats use a regular spatial subsample, consistently in RGB [0,1].
+            sampled = rgb[::8, ::8].reshape(-1, 3).astype(np.float64) / 255
+            rgb_sum += sampled.sum(0)
+            rgb_sum2 += (sampled ** 2).sum(0)
+            rgb_min = np.minimum(rgb_min, sampled.min(0))
+            rgb_max = np.maximum(rgb_max, sampled.max(0))
+            pixels += len(sampled)
+            frame = av.VideoFrame.from_ndarray(rgb, format='rgb24')
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    # Validate decoded frames, not just header counts.
+    with av.open(str(path)) as container:
+        count = sum(1 for _ in container.decode(video=0))
+    if count != len(ds):
+        raise ValueError('Video frame count mismatch')
+    mean = rgb_sum / pixels
+    st = {'min': rgb_min, 'max': rgb_max, 'mean': mean,
+          'std': np.sqrt(np.maximum(rgb_sum2 / pixels - mean ** 2, 0))}
+    for k in ('min', 'max', 'mean', 'std'):
+        st[k] = np.array(st[k]).reshape(3, 1, 1).tolist()
+    st['count'] = [len(ds)]
+    return st
+
+
+def export(raw, output, include_diagnostics=False):
+    raw, output = Path(raw), Path(output)
+    if output.exists():
+        raise FileExistsError('Refusing to overwrite: ' + str(output))
+    partial = output.with_name(output.name + '.partial')
+    if partial.exists():
+        raise FileExistsError('Previous incomplete export: ' + str(partial))
+    files = []
+    for p in sorted(raw.glob('episode_*.hdf5')):
+        if '.partial.' in p.name or '.aborted.' in p.name:
+            continue
+        with h5py.File(p) as f:
+            if not f.attrs.get('complete', False):
+                continue
+            if f.attrs.get('diagnostic', False) and not include_diagnostics:
+                continue
+            if not f.attrs.get('diagnostic', False):
+                if f.attrs.get('review_status') != 'accepted' or f.attrs.get('retained_with_issues', False):
+                    print('skip unreviewed or quality-flagged episode:', p.name)
+                    continue
+            recorded_cfg=json.loads(f.attrs['config_json'])
+            require_storage(dict(recorded_cfg,data_root=str(output)))
+        files.append(p)
+    if not files:
+        raise ValueError('No complete training episodes. Diagnostic/aborted files are excluded.')
+    partial.mkdir(parents=True)
+    meta = partial / 'meta'
+    meta.mkdir()
+    tasks, episodes, episode_stats, provenance = [], [], [], []
+    features, fps, cameras, config0 = None, None, None, None
+    camera_roles = None
+    total = 0
+    for index, source in enumerate(files):
+        with h5py.File(source) as f:
+            cfg = json.loads(f.attrs['config_json'])
+            validate_recorded_camera_manifest(f,cfg)
+            names = [c['name'] for c in cfg['cameras']]
+            this_fps = int(f.attrs['fps'])
+            n = len(f['action'])
+            if config0 is None:
+                config0, fps, cameras = cfg, this_fps, names
+                camera_roles = camera_manifest(cfg)
+                features = {key: {'dtype': 'float32', 'shape': [7],
+                                  'names': ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper_width']}
+                            for key in ('observation.state', 'action')}
+                for name in cameras:
+                    features['observation.images.' + name] = {
+                        'dtype': 'video', 'shape': [cfg['height'], cfg['width'], 3],
+                        'names': ['height', 'width', 'channel'],
+                        'info': {'video.height': cfg['height'], 'video.width': cfg['width'],
+                                 'video.codec': 'h264', 'video.pix_fmt': 'yuv420p',
+                                 'video.is_depth_map': False, 'video.fps': fps, 'video.channels': 3,
+                                 'has_audio': False}}
+                for key in ('timestamp', 'frame_index', 'episode_index', 'index', 'task_index'):
+                    features[key] = {'dtype': 'float32' if key == 'timestamp' else 'int64', 'shape': [1], 'names': None}
+            if this_fps != fps or any(cfg[k] != config0[k] for k in ('cameras', 'width', 'height', 'leader', 'follower', 'adapter_serials')):
+                raise ValueError('Do not combine episodes with different camera/robot configurations')
+            state = np.asarray(f['observations/qpos'], np.float32)
+            action = np.asarray(f['action'], np.float32)
+            if state.shape != (n, 7) or action.shape != (n, 7) or not np.isfinite(state).all() or not np.isfinite(action).all():
+                raise ValueError('Invalid state/action shape or numbers')
+            if any(len(f['observations/images/' + name]) != n for name in cameras):
+                raise ValueError('Unequal image/action lengths')
+            measured = float(f.attrs.get('measured_fps', fps))
+            if abs(measured - fps) > .5:
+                raise ValueError('Recording rate deviates from configured fps: ' + str(source))
+            task = str(f.attrs['task'])
+            if task not in tasks:
+                tasks.append(task)
+            columns = {'observation.state': state, 'action': action,
+                       'timestamp': np.arange(n, dtype=np.float32) / fps,
+                       'frame_index': np.arange(n, dtype=np.int64),
+                       'episode_index': np.full(n, index, np.int64),
+                       'index': np.arange(total, total+n, dtype=np.int64),
+                       'task_index': np.full(n, tasks.index(task), np.int64)}
+            arrays = {k: (pa.FixedSizeListArray.from_arrays(pa.array(v.ravel()), 7)
+                           if v.ndim == 2 else pa.array(v)) for k, v in columns.items()}
+            path = partial / ('data/chunk-%03d/episode_%06d.parquet' % (index // 1000, index))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(pa.table(arrays), path)
+            st = {k: stats(v) for k, v in columns.items()}
+            for name in cameras:
+                key = 'observation.images.' + name
+                path = partial / ('videos/chunk-%03d/%s/episode_%06d.mp4' % (index // 1000, key, index))
+                st[key] = encode(f['observations/images/' + name], path, fps, cfg['width'], cfg['height'])
+            episodes.append({'episode_index': index, 'tasks': [task], 'length': n})
+            episode_stats.append({'episode_index': index, 'stats': st})
+            provenance.append({'episode_index': index, 'source': str(source.resolve()),
+                               'diagnostic': bool(f.attrs.get('diagnostic', False)),
+                               'measured_fps': measured, 'units': str(f.attrs['units']),
+                               'camera_roles': camera_manifest(cfg)})
+            total += n
+            print('exported', index, n, source.name, flush=True)
+    info = {'codebase_version': 'v2.1', 'robot_type': 'piper_single_follower',
+            'total_episodes': len(files), 'total_frames': total, 'total_tasks': len(tasks),
+            'total_videos': len(files) * len(cameras), 'total_chunks': (len(files)+999)//1000,
+            'chunks_size': 1000, 'fps': fps, 'splits': {'train': '0:%d' % len(files)},
+            'data_path': 'data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet',
+            'video_path': 'videos/chunk-{episode_chunk:03d}/{video_key}/episode_{episode_index:06d}.mp4',
+            'features': features, 'camera_roles': camera_roles}
+    (meta / 'info.json').write_text(json.dumps(info, indent=2))
+    write_export_camera_manifest(meta,config0)
+    for name, rows in [('episodes.jsonl', episodes), ('episodes_stats.jsonl', episode_stats),
+                       ('tasks.jsonl', [{'task_index': i, 'task': t} for i, t in enumerate(tasks)])]:
+        (meta / name).write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows))
+    (partial / 'provenance.json').write_text(json.dumps(provenance, ensure_ascii=False, indent=2))
+    # Aggregate stats also support consumers expecting the older stats.json file.
+    aggregate = {}
+    for key in features:
+        ss = [ep['stats'][key] for ep in episode_stats]
+        weights = np.array([s['count'][0] for s in ss])
+        mean = sum(np.asarray(s['mean']) * w for s, w in zip(ss, weights)) / weights.sum()
+        variance = sum((np.asarray(s['std'])**2 + (np.asarray(s['mean']) - mean)**2) * w
+                       for s, w in zip(ss, weights)) / weights.sum()
+        aggregate[key] = {'min': np.min([s['min'] for s in ss], axis=0).tolist(),
+                          'max': np.max([s['max'] for s in ss], axis=0).tolist(),
+                          'mean': mean.tolist(), 'std': np.sqrt(variance).tolist(), 'count': [int(weights.sum())]}
+    (meta / 'stats.json').write_text(json.dumps(aggregate))
+    partial.rename(output)
+    return output
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--config', type=Path, default=Path(__file__).resolve().with_name('config.json'))
+    p.add_argument('--raw', type=Path, help='defaults to the configured data_root/raw')
+    p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--include-diagnostics', action='store_true', help='TEST ONLY: allow explicitly marked zero-label camera tests')
+    a = p.parse_args()
+    raw = a.raw if a.raw is not None else Path(json.loads(a.config.read_text())['data_root']) / 'raw'
+    print(export(raw, a.output, a.include_diagnostics))

@@ -1,0 +1,799 @@
+#!/usr/bin/env python3
+"""Desktop leader/follower recorder. Startup/--check/--diagnostic never command arms."""
+import argparse
+import datetime
+import gc
+import json
+from pathlib import Path
+import signal
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+import can
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
+
+from control import Controller, PassiveSampler
+from hardware import Cameras, CanReader, FramesUnavailable, arm_locks, check_interfaces, emergency, transmit, query_firmware, restore_leader_drag
+from recorder import Episode
+from library import Library
+from arm_view import ArmView
+from wired_client import open_bus, get_link
+from collector_layout import build_collector_layout
+from camera_usb import require_usb3
+from storage import require_storage
+from camera_modes import MODES, selected_mode
+from transport_profiles import PROFILES, current_profile, label as transport_label
+from transport_switch import switch_idle, ensure_startup_connection
+
+ROOT = Path(__file__).resolve().parent
+
+
+class App:
+    def __init__(self, cfg, config_path, diagnostic_seconds=0):
+        self.cfg, self.config_path = cfg, config_path
+        self.control = None
+        self.episode = None
+        self.last_ep = None
+        self.busy = False
+        self.setup_cancelled = threading.Event()
+        self.setup_tx_lock = threading.Lock()
+        self.closing = False
+        self.switching_transport = False
+        self.transport_failed = False
+        self.close_after_transport = False
+        self.cfg['connection_profile'] = current_profile()
+        self.session_saved = 0
+        self.last_ctrl_error = None
+        self.saved_control = None
+        self.cameras_ready = False
+        self.diagnostic_seconds = diagnostic_seconds
+        self.diagnostic_ready_at = None
+        require_storage(cfg)
+        # Avoid large OpenCV worker pools and long Python hand-off intervals
+        # competing with the 8.33 ms CAN loop on the same host.
+        cv2.setNumThreads(1)
+        # 0.1 ms: with 1 ms, a 1 ms-CPU control step was stretched to 13-17 ms
+        # waiting for the GIL behind UI/preview threads (GIL convoy).
+        sys.setswitchinterval(.0001)
+        self.library = None if diagnostic_seconds else Library(cfg['data_root'])
+        self.cameras = Cameras(cfg)
+        self.leader, self.follower = CanReader(cfg['leader']), CanReader(cfg['follower'])
+        self.window = tk.Tk()
+        self.gc_was_enabled = gc.isenabled()
+        gc.disable()
+        self.last_idle_gc = time.monotonic()
+        self.window.title('PiPER 遥操采集 · 开门 MIT 助力版 · ARM → LubanCat')
+        screen_width = self.window.winfo_screenwidth()
+        screen_height = self.window.winfo_screenheight()
+        preferred_width, preferred_height = (1500, 980) if len(cfg['cameras']) > 2 else (1220, 940)
+        # Leave room for the desktop panel and window decorations.
+        width = min(preferred_width, screen_width - 80)
+        height = min(preferred_height, screen_height - 90)
+        x = (screen_width - width) // 2
+        y = (screen_height - height) // 2
+        self.window.geometry(f'{width}x{height}+{x}+{y}')
+        self.window.minsize(min(1100, width), min(720, height))
+        self.window.configure(bg='#101827')
+        self.status = tk.StringVar(value='预览中。打开窗口不会使能、移动或解除急停。')
+        self.summary = tk.StringVar(value='等待设备')
+        self.record_status = tk.StringVar(value='未开始记录')
+        self.follow_status = tk.StringVar(value='未启动跟随')
+        self.counter = tk.StringVar()
+        self.network_status = tk.StringVar(value='正在检查所选连接…')
+        self.task = tk.StringVar(value=cfg.get('default_task', 'Pick up all the objects on the table and place them in the box.'))
+        build_collector_layout(self, cfg)
+        self.window.bind('<Return>', self.on_enter)
+        self.window.bind('<BackSpace>', self.on_backspace)
+        self.window.bind('<space>', self.on_space)
+        self.window.bind('<Escape>', lambda e: self.stop_motion())
+        self.window.protocol('WM_DELETE_WINDOW', self.close)
+        signal.signal(signal.SIGINT, lambda *a: self.stop_motion())
+        signal.signal(signal.SIGTERM, lambda *a: self.close())
+        signal.signal(signal.SIGHUP, lambda *a: self.close())
+        self.window.after(100, self.tick)
+        if self.library and self.library.counts()['pending']:
+            self.window.after(500, self.review_pending)
+
+    def change_camera_mode(self, unused=None):
+        requested=next(name for name,mode in MODES.items() if mode['label']==self.mode_label.get())
+        if requested==self.mode_name:
+            return
+        if self.diagnostic_seconds or not self.idle_for_setup():
+            self.mode_label.set(MODES[self.mode_name]['label'])
+            return
+        self.busy=True
+        self.mode_selector.configure(state='disabled')
+        self.status.set('正在切换三台相机的原生分辨率；未发送机械臂控制指令…')
+        threading.Thread(target=self.switch_camera_worker,args=(requested,),daemon=True).start()
+
+    def change_transport(self, unused=None):
+        requested=next(n for n,p in PROFILES.items() if p['label']==self.transport_label.get())
+        if requested==self.transport_name and not self.transport_failed:
+            return
+        pending_review=self.episode and self.last_ep is not self.episode
+        guard=getattr(self.control,'guard',None) if self.control else None
+        if (self.diagnostic_seconds or self.busy or pending_review
+                or (self.control and self.control.thread.is_alive())
+                or (guard and guard.is_alive())
+                or (self.episode and not self.episode.done.is_set())):
+            self.transport_label.set(PROFILES[self.transport_name]['label'])
+            self.status.set('请先 Esc 停止跟随，结束保存并完成数据审查，再切换连接。')
+            return
+        self.setup_cancelled.clear()
+        self.busy=self.switching_transport=True
+        self.transport_selector.configure(state='disabled')
+        self.mode_selector.configure(state='disabled')
+        self.start_button.configure(state='disabled')
+        self.status.set('正在切换到%s：控制、三路相机和 LubanCat 保存目录…' % PROFILES[requested]['label'])
+        threading.Thread(target=self.switch_transport_worker,args=(requested,),daemon=True).start()
+
+    def switch_transport_worker(self, requested):
+        result=None;error=None
+        try:
+            result=switch_idle(self,requested)
+        except Exception as caught:
+            error=str(caught)
+        def complete():
+            if result:
+                for name,resource in result['resources'].items():setattr(self,name,resource)
+                self.transport_name=result['profile']
+                self.cfg['connection_profile']=self.transport_name
+                self.transport_failed=False
+                error_text=result['error']
+                self.status.set(('切换失败，已恢复%s：%s' % (PROFILES[self.transport_name]['label'],error_text))
+                                if error_text else '已切换到%s；数据仍存 LubanCat，请手动启动跟随。' % PROFILES[self.transport_name]['label'])
+                try:
+                    temp=self.config_path.with_suffix('.json.tmp')
+                    temp.write_text(json.dumps(self.cfg,ensure_ascii=False,indent=2)+'\n');temp.replace(self.config_path)
+                    self.log('connection_changed',profile=self.transport_name,requested=requested,
+                             recovered=bool(error_text),motion_started=False)
+                except OSError as caught:self.status.set('连接已切换，配置保存失败：'+str(caught))
+            else:
+                self.transport_failed=any(getattr(self,n,None) is None for n in ('cameras','follower','library'))
+                self.status.set('连接切换失败：'+str(error))
+            self.control=None;self.saved_control=None;self.last_ctrl_error=None
+            self.episode=None;self.last_ep=None;self.cameras_ready=False
+            self.follow_status.set('未启动跟随');self.record_status.set('未开始记录')
+            self.transport_label.set(PROFILES[self.transport_name]['label'])
+            self.busy=self.switching_transport=False
+            self.transport_selector.configure(state='readonly');self.mode_selector.configure(state='readonly')
+            self.start_button.configure(state='disabled' if self.transport_failed else 'normal',text='回位并启动跟随')
+            if self.close_after_transport:self.close()
+        self.window.after(0,complete)
+
+    def switch_camera_worker(self, requested):
+        old_cfg=self.cfg
+        new_cfg=dict(old_cfg)
+        new_cfg.update({k:v for k,v in MODES[requested].items() if k!='label'})
+        self.cameras.close()
+        result=None
+        error=None
+        chosen=requested
+        for candidate, name in ((new_cfg,requested),(old_cfg,self.mode_name)):
+            candidate_cameras=None
+            try:
+                candidate_cameras=Cameras(candidate)
+                deadline=time.monotonic()+12
+                while not self.closing:
+                    try:
+                        candidate_cameras.latest()
+                        break
+                    except RuntimeError:
+                        if candidate_cameras.errors or time.monotonic()>deadline:
+                            raise
+                        time.sleep(.05)
+                if self.closing:
+                    candidate_cameras.close()
+                    return
+                result=candidate_cameras
+                new_cfg=candidate
+                chosen=name
+                break
+            except Exception as caught:
+                error=str(caught)
+                if candidate_cameras:
+                    candidate_cameras.close()
+        def complete():
+            self.busy=False
+            self.mode_selector.configure(state='readonly')
+            if self.closing:
+                if result:result.close()
+                return
+            if result:
+                self.cameras=result
+                self.cfg=new_cfg
+                self.mode_name=chosen
+                self.cameras_ready=False
+                try:
+                    temp=self.config_path.with_suffix('.json.tmp')
+                    temp.write_text(json.dumps(self.cfg,ensure_ascii=False,indent=2)+'\n')
+                    temp.replace(self.config_path)
+                    self.log('camera_mode_changed',mode=chosen,width=new_cfg['width'],height=new_cfg['height'],fps=new_cfg['fps'])
+                    self.status.set(('相机已切换：' if chosen==requested else '切换失败，已恢复原模式：')+MODES[chosen]['label'])
+                except OSError as caught:
+                    self.status.set('预览已切换，配置保存失败：'+str(caught))
+            else:
+                self.status.set('相机切换失败，请检查连接：'+str(error))
+            self.mode_label.set(MODES[self.mode_name]['label'])
+        if not self.closing:
+            self.window.after(0,complete)
+
+    def on_enter(self, event):
+        if event.widget is not self.task_entry:
+            self.start_episode()
+
+    def on_space(self, event):
+        if event.widget is not self.task_entry:
+            self.end_episode()
+
+    def on_backspace(self, event):
+        if event.widget is not self.task_entry:
+            if not self.busy:
+                self.discard_episode()
+            return 'break'
+
+    def idle_for_setup(self):
+        if self.transport_failed:
+            self.status.set('连接尚未恢复，请先重新选择连接方式。')
+            return False
+        if self.busy or (self.control and self.control.thread.is_alive()) or (self.episode and not self.episode.done.is_set()):
+            self.status.set('请先结束记录并停止跟随，等待保存完成后再准备。')
+            return False
+        return True
+
+    def log(self, event, **details):
+        with (ROOT / 'operations.jsonl').open('a') as f:
+            f.write(json.dumps({'time': datetime.datetime.now().astimezone().isoformat(),
+                                'event': event, **details}, ensure_ascii=False) + '\n')
+
+    def operation(self, fn):
+        self.busy = True
+        self.setup_cancelled.clear()
+        def run():
+            try:
+                check_interfaces(self.cfg)
+                with arm_locks(self.cfg):
+                    text = fn()
+                self.window.after(0, lambda: self.status.set(text))
+            except Exception as e:
+                error = str(e)
+                self.window.after(0, lambda: self.status.set(error))
+            finally:
+                self.busy = False
+        threading.Thread(target=run, daemon=True).start()
+
+    def setup_command(self, fn):
+        # A stop request cancels pending setup work; the stop packet is sent
+        # after any setup transmission already in progress.
+        with self.setup_tx_lock:
+            if self.setup_cancelled.is_set() or self.closing:
+                raise RuntimeError('准备操作已取消，请保持支撑。')
+            fn()
+
+    def recover(self):
+        if not self.idle_for_setup():
+            return
+        if not messagebox.askokcancel('支撑两只机械臂', '解除急停会使关节失能，机械臂可能下落。\n请用手/支架支撑两臂后再点确定。\n本操作不使能、不回零、不启动跟随。'):
+            return
+        def op():
+            done = []
+            unverified = []
+            for reader in (self.leader, self.follower):
+                try:
+                    status = reader.get([0x2A1])[0][0]
+                except RuntimeError:
+                    if reader is self.leader:
+                        unverified.append(reader.channel)
+                        continue  # Leader may emit no status; never claim that it was reset.
+                    raise
+                if status[1] == 1:
+                    self.log('operator_requested_reset', channel=reader.channel)
+                    with open_bus(channel=reader.channel, interface='socketcan') as bus:
+                        self.setup_command(lambda: transmit(bus, 0x150, [2, 0, 0, 0, 0, 0, 0, 0]))
+                    done.append(reader)
+                elif status[1] != 0:
+                    raise RuntimeError(reader.channel + ' 不是单纯急停，先处理故障。')
+            time.sleep(.6)
+            for reader in done:
+                _, enabled = reader.status()
+                if any(enabled):
+                    raise RuntimeError(reader.channel + ' 复位后未确认全部失能，请继续支撑。')
+            if unverified:
+                return '从臂复位检查完成；can0 没有状态反馈，未复位也未确认主臂恢复。已配置主从时可点“恢复主臂拖动”。'
+            return '解除急停已核对。保持支撑；接着配置主从。'
+        self.operation(op)
+
+    def restore_leader(self):
+        if not self.idle_for_setup():
+            return
+        if not messagebox.askokcancel('恢复 can0 主臂拖动',
+                '请先支撑 can0 主臂，并确认已点过“配置主从”。\n本操作使用厂家“恢复主臂零力拖动”指令，会改变主臂电机工作模式。\n只操作 can0；不回零，不启动 can1 跟随。'):
+            return
+        def op():
+            firmware = query_firmware(self.cfg['leader'])
+            self.log('operator_requested_leader_drag_restore', channel=self.cfg['leader'], firmware=firmware)
+            with open_bus(channel=self.cfg['leader'], interface='socketcan') as bus:
+                self.setup_command(lambda: restore_leader_drag(bus))
+            end = time.monotonic() + 3
+            while time.monotonic() < end:
+                if self.setup_cancelled.is_set():
+                    return '恢复主臂拖动已取消，请保持支撑。'
+                try:
+                    self.leader.vector(leader=True)
+                    return '已确认 can0 主臂关节和夹爪控制流恢复。先对齐两臂，再启动跟随。'
+                except RuntimeError:
+                    time.sleep(.05)
+            return 'can0 固件查询有回复，但恢复拖动后仍无主臂数据；本次未启动从臂，请保留此状态继续排查。'
+        self.operation(op)
+
+    def prepare(self):
+        if not self.idle_for_setup():
+            return
+        if not messagebox.askokcancel('配置主从', '两臂须分别接 can0/can1，彼此不能再有 CAN 直连线。\n支撑两臂，确认从臂工作区无碰撞。\n将 can0 设置为厂家示教输入臂，can1 为输出臂。\n此设置会改变控制模式；不会自动启动跟随。'):
+            return
+        def op():
+            self.follower.status()
+            try:
+                status = self.leader.get([0x2A1])[0][0]
+            except RuntimeError:
+                try:
+                    self.leader.vector(leader=True)
+                except RuntimeError:
+                    query_firmware(self.cfg['leader'])
+            else:
+                if status[1]:
+                    raise RuntimeError('can0 仍在急停/故障，先支撑并解除急停。')
+            self.log('operator_requested_roles', leader='can0', follower='can1')
+            for channel, role in ((self.cfg['follower'], 0xFC), (self.cfg['leader'], 0xFA)):
+                with open_bus(channel=channel, interface='socketcan') as bus:
+                    self.setup_command(lambda: transmit(bus, 0x470, [role, 0, 0, 0, 0, 0, 0, 0]))
+            time.sleep(1)
+            try:
+                self.leader.vector(leader=True)
+                return '已收到 can0 主臂控制帧。对齐两臂姿态（差≤5°），必要时设置夹爪闭合基准，再点“启动跟随”。'
+            except RuntimeError:
+                return '角色配置已发送，尚未确认主臂控制流。保持支撑，点“恢复主臂拖动”；未恢复前不能启动跟随。'
+        self.operation(op)
+
+    def gripper_zero(self):
+        if not self.idle_for_setup():
+            return
+        if not messagebox.askokcancel('软件夹爪基准', '请先用手把 can0 主臂夹爪完全闭合，再点确定。\n仅保存采集软件的闭合偏移，不写入机械臂硬件零点。'):
+            return
+        try:
+            try:
+                vector, _ = self.leader.vector(leader=True)
+            except RuntimeError:
+                vector, _ = self.leader.vector()
+            self.cfg['leader_gripper_closed_raw'] = int(round(vector[6] * 1e6))
+            self.config_path.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2) + '\n')
+            self.log('software_gripper_baseline', raw=self.cfg['leader_gripper_closed_raw'])
+            self.status.set('主夹爪闭合基准已保存；记录单位仍为米。请检查开合预览数值。')
+        except Exception as e:
+            self.status.set(str(e))
+
+    def start_motion(self):
+        if not self.idle_for_setup():
+            return
+        if self.diagnostic_seconds:
+            return
+        self.setup_cancelled.clear()
+        if any(reader.error for reader in (self.leader, self.follower)):
+            self.busy = True
+            self.status.set('正在重新检查 CAN 通信；检查通过后按本次请求启动。Esc 可取消。')
+            threading.Thread(target=self.recover_can_for_retry, daemon=True).start()
+            return
+        self.start_controller()
+
+    def recover_can_for_retry(self):
+        """An operator retry probes health; receipt of new frames never rearms."""
+        error = None
+        try:
+            check_interfaces(self.cfg)
+            with arm_locks(self.cfg):
+                for attribute in ('leader', 'follower'):
+                    if self.setup_cancelled.is_set() or self.closing:
+                        raise RuntimeError('已取消 CAN 恢复，未启动跟随')
+                    reader = getattr(self, attribute)
+                    if not reader.error:
+                        continue
+                    if not reader.thread.is_alive():
+                        reader.close()
+                        reader = CanReader(reader.channel)
+                        setattr(self, attribute, reader)
+                    sequence = reader.fault_sequence
+                    firmware = query_firmware(reader.channel)
+                    check_interfaces(self.cfg)
+                    if self.setup_cancelled.is_set() or self.closing:
+                        raise RuntimeError('已取消 CAN 恢复，未启动跟随')
+                    reader.clear_fault_after_probe(sequence)
+                    self.log('can_reader_recovered_after_manual_retry', channel=reader.channel,
+                             firmware=firmware, fault_sequence=sequence)
+        except Exception as caught:
+            error = str(caught)
+
+        def complete():
+            self.busy = False
+            if self.closing or self.setup_cancelled.is_set():
+                return
+            if error:
+                self.status.set('CAN 检查未通过，未启动：'+error)
+            else:
+                self.start_controller()
+        if not self.closing:
+            try:
+                self.window.after(0, complete)
+            except RuntimeError:
+                pass  # The operator may have closed the preview during a probe.
+
+    def start_controller(self):
+        if self.closing or self.setup_cancelled.is_set():
+            return
+        self.last_ctrl_error = None
+        self.log('operator_requested_start_follow')
+        try:
+            self.control = Controller(self.cfg, self.leader, self.follower, self.cameras)
+        except Exception as error:
+            self.status.set('未启动：' + str(error))
+            return
+        self.status.set('自动准备与双臂同时回位中：J1=-90°，其余0°。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。')
+
+    def start_episode(self):
+        if self.busy or self.diagnostic_seconds:
+            return
+        if self.episode and (not self.episode.done.is_set() or self.last_ep is not self.episode):
+            return
+        if not self.control or not self.control.ready or self.control.stop.is_set():
+            self.status.set('请先启动跟随。回车只负责记录，不启动机械臂。')
+            return
+        task = self.task.get().strip()
+        if not task:
+            self.status.set('先填本批任务描述，例如：把瓶子放入盒子。输入后回车离开输入框，再回车开始采集。')
+            return
+        try:
+            require_storage(self.cfg)
+            snapshot=self.cameras.capture_snapshot() if callable(getattr(type(self.cameras),'capture_snapshot',None)) else self.cameras.latest()
+            require_usb3(snapshot, self.cfg)
+        except RuntimeError as error:
+            self.status.set(str(error))
+            return
+        idx=None
+        try:
+            idx = self.library.reserve()
+            self.episode = Episode(self.cfg.copy(), task, self.cameras, self.control, episode_id=idx)
+        except (RuntimeError,OSError) as error:
+            if idx is not None:
+                entry=next(e for e in self.library.data['episodes'] if e['id']==idx)
+                entry.update(status='cancelled',error=str(error))
+                try:self.library.save()
+                except (RuntimeError,OSError):pass
+            self.status.set('未开始录制：'+str(error))
+            return
+        self.control.episode = self.episode
+        self.task_entry.configure(state='disabled')
+        self.window.focus_set()
+        self.status.set(('正在准备录制。' if getattr(self.episode, 'preparing', False) else '正在记录。')+'Space 保存本条；Backspace 作废本条；Esc 停止保护。')
+
+    def end_episode(self):
+        if self.episode and not self.episode.stop.is_set() and not self.episode.done.is_set():
+            self.episode.finish()
+            if self.control:
+                self.control.episode = None
+            self.record_status.set('正在保存…')
+            self.status.set('结束本条，跟随继续。保存完成后回车开始下一条。')
+
+    def discard_episode(self):
+        if self.episode and not self.episode.stop.is_set() and not self.episode.done.is_set():
+            self.episode.discard()
+            if self.control:
+                self.control.episode = None
+            self.record_status.set('正在作废本条…')
+            self.status.set('已停止记录，本条不计入保留条数；机械臂继续跟随。')
+
+    def stop_motion(self):
+        if self.diagnostic_seconds:
+            return
+        if getattr(self,'switching_transport',False):
+            self.setup_cancelled.set()
+            self.status.set('正在取消连接切换；机械臂保持未跟随。')
+            return
+        self.setup_cancelled.set()
+        if self.episode and not self.episode.done.is_set():
+            self.episode.finish('操作员停止保护')
+        if self.control and self.control.thread.is_alive():
+            self.control.request_stop()
+        with self.setup_tx_lock:
+            errors = emergency((self.cfg['leader'], self.cfg['follower']))
+        self.status.set('已请求两臂阻尼急停；重连后不会自动恢复。' + ('发送异常: ' + str(errors) if errors else ''))
+
+    def collect_while_idle(self):
+        # Reference counting still frees frames and bounded buffers immediately.
+        # Defer cyclic GC (observed 12+ ms pauses) until control and writing stop.
+        if self.busy or (self.control and self.control.thread.is_alive()) or (self.episode and not self.episode.done.is_set()):
+            return
+        now = time.monotonic()
+        if now-self.last_idle_gc >= 10:
+            gc.collect()
+            self.last_idle_gc = now
+
+    def tick(self):
+        if self.closing:
+            return
+        # Schedule before a possible review dialog, so nested Tk event loops keep
+        # the GUI heartbeat alive while the operator chooses keep/discard.
+        self.window.after(100, self.tick)
+        if self.switching_transport:
+            return
+        self.collect_while_idle()
+        if hasattr(self, 'network_status'):
+            try:
+                link = get_link()
+                if not link.healthy():raise RuntimeError(link.route_error or link.error or '连接尚未就绪')
+                rtt = link.rtts[-1] if link.rtts else 0
+                self.network_status.set('%s %s → %s · 往返 %.1f ms · 断连阻尼急停，重连须手动启动' %
+                    (transport_label(link.cfg),link.cfg['local_ip'],link.cfg['peer_ip'],rtt))
+            except (OSError,RuntimeError) as error:
+                self.network_status.set('%s连接异常：禁止跟随；%s' % (transport_label(),error))
+        if self.control:
+            self.control.ui_heartbeat.value = time.monotonic()
+            if not self.diagnostic_seconds:
+                active = self.control.thread.is_alive()
+                self.start_button.configure(state='disabled' if active else 'normal',
+                                            text='跟随中' if self.control.ready else ('准备/回位中…' if active else '回位并启动跟随'))
+                self.follow_status.set(('跟随中 · 主臂静默，追到最后位置后保持；在线检查正常'
+                                        if self.control.leader_holding else '跟随中 · ARM → %s → LubanCat · 120 Hz' % transport_label())
+                                       if self.control.ready else (self.control.phase if active else '已停止：' + (self.control.error or '操作员停止')))
+                if self.control.ready and self.saved_control is not self.control:
+                    self.cfg['leader_gripper_closed_raw'] = self.control.initial_gripper_raw
+                    self.config_path.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2) + '\n')
+                    self.saved_control = self.control
+                    self.log('follow_ready', gripper_closed_raw=self.control.initial_gripper_raw,
+                             leader_anchor_source=self.control.leader_anchor_source)
+        texts = []
+        vectors = {}
+        for reader, leader in ((self.leader, True), (self.follower, False)):
+            if reader is None:continue
+            try:
+                q, _, mode = reader.display_vector(prefer_leader=leader)
+                grip = q[6] - (self.cfg['leader_gripper_closed_raw'] / 1e6 if leader else 0)
+                vectors[reader.channel] = q
+                row = '%s %s  J1..6 %s  爪 %.1f mm' % (reader.channel, mode,
+                       ' '.join('%6.1f' % v for v in np.degrees(q[:6])), grip * 1000)
+                try:
+                    stat = reader.get([0x2A1])[0][0]
+                    row += '  状态=%d' % stat[1]
+                except RuntimeError:
+                    pass
+                texts.append(row)
+            except Exception as e:
+                texts.append(str(e))
+        self.summary.set('\n'.join(texts))
+        self.arm_view.draw({name: vectors[channel]
+                            for name, channel in (('can0', self.cfg['leader']),
+                                                  ('can1', self.cfg['follower']))
+                            if channel in vectors})
+        if self.library:
+            try:
+                counts = self.library.counts()
+                self.counter.set('累计已保留 %d 条（合格 %d · 带问题 %d） | 本次 %d 条 | 待审查 %d 条 | 下次编号 %06d' %
+                                 (counts['accepted'] + counts['retained_issues'], counts['accepted'], counts['retained_issues'],
+                                  self.session_saved, counts['pending'], self.library.data['next_id']))
+            except OSError:
+                self.counter.set('LubanCat 数据目录离线')
+        else:
+            self.counter.set('LubanCat 数据目录未就绪' if self.transport_failed else '只读试录 · 不计入正式数据集 · 不控制机械臂')
+        try:
+            frames = self.cameras.latest()
+            if not self.cameras_ready:
+                self.cameras_ready = True
+                self.status.set('%d 路相机在线，%d×%d RGB / %d FPS。采集要求三台均为 USB 3；红色名称表示连接未达标。' % (len(self.cfg['cameras']), self.cfg['width'], self.cfg['height'], self.cfg['fps']))
+            for name, pane in self.camera_panes.items():
+                pane.update_preview(frames[name])
+            if self.diagnostic_seconds and self.episode is None:
+                if self.control is None:
+                    self.control = PassiveSampler(self.cfg, self.leader, self.follower)
+                    self.diagnostic_ready_at = time.monotonic()+2
+                    self.status.set('只读试录预热 2 秒；不控制机械臂。')
+                elif time.monotonic() >= self.diagnostic_ready_at:
+                    if self.control.error:
+                        raise RuntimeError('只读试录预热失败: '+self.control.error)
+                    self.episode = Episode(self.cfg, 'DIAGNOSTIC_ONLY_NOT_TRAINING', self.cameras, self.control,
+                                           diagnostic=True, duration=self.diagnostic_seconds)
+                    self.control.episode = self.episode
+        except Exception as e:
+            self.cameras_ready = False
+            self.status.set(str(e))
+        if self.control and self.control.error and self.control.error != self.last_ctrl_error:
+            self.last_ctrl_error = self.control.error
+            self.status.set('跟随停止：' + self.control.error)
+            self.follow_status.set('已停止：' + self.control.error)
+            if not self.diagnostic_seconds:
+                self.log('follow_stopped', reason=self.control.error, phase=self.control.phase)
+        ep = self.episode
+        if ep:
+            if not ep.done.is_set():
+                self.record_status.set(('保存中' if ep.stop.is_set() else ('正在准备录制' if getattr(ep, 'preparing', False) else '● 记录中')) +
+                                       '  第 %s 条 · %d 帧 · %.1f 秒' %
+                                       ('%06d' % ep.episode_id if ep.episode_id is not None else '试录', ep.frames, time.monotonic() - ep.started))
+            elif self.last_ep is not ep:
+                if self.library:
+                    try:
+                        entry = self.library.pending(ep)
+                    except (OSError,RuntimeError) as error:
+                        self.record_status.set('等待 LubanCat 数据目录恢复后审查')
+                        self.status.set(str(error))
+                        return
+                    self.last_ep = ep
+                    if ep.discard_requested:
+                        self.library.decide(entry, False)
+                        self.record_status.set('已作废第 %06d 条 · 回车开始下一条' % entry['id'])
+                        self.status.set('本条已移入 discarded，不计入保留条数；跟随继续。')
+                    else:
+                        self.review(entry)
+                else:
+                    self.last_ep = ep
+                    self.record_status.set('只读试录完成 %d 帧' % ep.frames)
+                    self.status.set(ep.path or ep.error or '')
+                self.task_entry.configure(state='normal')
+                print(json.dumps({'path': ep.path, 'frames': ep.frames, 'error': ep.error, 'quality': ep.quality}, ensure_ascii=False), flush=True)
+                if self.diagnostic_seconds:
+                    self.window.after(300, self.close)
+
+    def review(self, entry):
+        self.busy = True
+        try:
+            issues = entry.get('quality', {}).get('issues', [])
+            keep = True
+            if issues:
+                self.record_status.set('第 %06d 条质量检查有问题，等待选择' % entry['id'])
+                # No modal grab: the live window's emergency button stays usable.
+                dialog = tk.Toplevel(self.window)
+                dialog.title('本条质量报告：保留还是丢弃？')
+                dialog.transient(self.window)
+                chosen = {'keep': None}
+                tk.Label(dialog, text='第 %06d 条，%d 帧\n\n%s\n\n保留：标记问题，默认不导出训练。\n丢弃：移入 discarded 目录。' %
+                         (entry['id'], entry.get('frames', 0), '\n'.join(issues)),
+                         wraplength=650, justify='left', font=('Sans', 12), padx=20, pady=20).pack()
+                def decide(keep_value):
+                    if chosen['keep'] is not None:
+                        return 'break'
+                    chosen['keep'] = keep_value
+                    dialog.destroy()
+                    return 'break'
+                row = tk.Frame(dialog)
+                row.pack(pady=12)
+                tk.Button(row, text='Enter 保留并标记问题', command=lambda: decide(True), font=('Sans', 12)).pack(side='left', padx=10)
+                tk.Button(row, text='Backspace 删除本条', command=lambda: decide(False), font=('Sans', 12)).pack(side='left', padx=10)
+                tk.Button(row, text='停止保护 (Esc)', command=self.stop_motion, bg='#b7293d', fg='white',
+                          font=('Sans', 12)).pack(side='left', padx=10)
+                dialog.bind('<Return>', lambda e: decide(True))
+                dialog.bind('<KP_Enter>', lambda e: decide(True))
+                dialog.bind('<BackSpace>', lambda e: decide(False))
+                dialog.bind('<Escape>', lambda e: self.stop_motion() or 'break')
+                dialog.after_idle(dialog.focus_set)
+                self.window.wait_window(dialog)
+                self.window.focus_set()
+                if self.closing or chosen['keep'] is None:
+                    self.record_status.set('本条已落盘，暂存待审查；点“审查待定数据”可继续')
+                    return
+                keep = chosen['keep']
+            self.library.decide(entry, keep)
+            if keep and entry['status'] != 'missing':
+                self.session_saved += 1
+            self.record_status.set(('✓ 已保留' if keep else '已丢弃') + '第 %06d 条 · 回车开始下一条' % entry['id'])
+            quality = entry.get('quality', {})
+            pair = quality.get('camera_pair_skew_ms', {}).get('max')
+            action = quality.get('image_action_skew_ms', {}).get('max')
+            report = '质量通过；' if not issues else '已标记质量问题；'
+            if pair is not None:
+                report += '双相机最大时间差 %.1f ms；' % pair
+            if action is not None:
+                report += '图像-动作最大时间差 %.1f ms；' % action
+            self.status.set(report + str(self.library.root / entry.get('file', '')))
+        except Exception as e:
+            self.status.set('保存/审查失败，数据保持待审查: ' + str(e))
+        finally:
+            self.busy = False
+
+    def review_pending(self):
+        if self.busy or (self.episode and not self.episode.done.is_set()):
+            return
+        for entry in self.library.pending_entries():
+            self.review(entry)
+
+    def close(self):
+        if getattr(self,'switching_transport',False):
+            self.close_after_transport=True;self.setup_cancelled.set()
+            self.status.set('正在结束连接切换并关闭…')
+            return
+        if self.closing:
+            return
+        self.closing = True
+        self.setup_cancelled.set()
+        with self.setup_tx_lock:
+            pass
+        if self.control:
+            self.control.close()
+        if self.episode and not self.episode.done.is_set():
+            self.episode.finish('窗口关闭，记录未正常结束')
+            self.episode.thread.join(4)
+        if self.library:
+            if self.episode and self.episode.done.is_set() and self.last_ep is not self.episode:
+                entry = self.library.pending(self.episode)
+                if self.episode.discard_requested:
+                    self.library.decide(entry, False)
+            self.library.close()
+        if self.cameras:self.cameras.close()
+        self.leader.close()
+        if self.follower:self.follower.close()
+        self.window.destroy()
+        if getattr(self, 'gc_was_enabled', False):
+            gc.enable()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', type=Path, default=ROOT / 'config.json')
+    parser.add_argument('--check', action='store_true', help='read-only CAN + camera check; firmware queries only, no motion')
+    parser.add_argument('--diagnostic', type=float, default=0, help='read-only camera recording test, seconds; never training data')
+    args = parser.parse_args()
+    cfg = json.loads(args.config.read_text())
+    if not args.check and not args.diagnostic:
+        ensure_startup_connection(cfg)
+    check_interfaces(cfg)
+    if args.check:
+        readers = [CanReader(cfg[c]) for c in ('leader', 'follower')]
+        cameras = Cameras(cfg)
+        try:
+            time.sleep(3)
+            for r in readers:
+                try:
+                    q, _ = r.vector(leader=r is readers[0])
+                    mode = 'leader' if r is readers[0] else 'follower'
+                except FramesUnavailable:
+                    if r is not readers[0]:
+                        raise
+                    try:
+                        q, _ = r.vector()
+                        mode = 'feedback'
+                    except FramesUnavailable:
+                        # Native leader firmware is silent at rest. A fresh
+                        # version reply proves connectivity without changing
+                        # mode, enabling motors, or requesting any motion.
+                        with arm_locks(cfg):
+                            firmware = query_firmware(r.channel)
+                        print(r.channel, '主臂静默；固件在线:', firmware)
+                        continue
+                print(r.channel, mode, 'rad,m=', q.tolist())
+            frames = cameras.latest()
+            print('cameras:', {c['name']: {'serial': c['serial'], 'frame': frames[c['name']]['number']}
+                               for c in cfg['cameras']})
+        finally:
+            for r in readers:
+                r.close()
+            cameras.close()
+        return
+    App(cfg, args.config, args.diagnostic).window.mainloop()
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as error:
+        import sys
+        print(str(error), file=sys.stderr)
+        if '--check' in sys.argv:
+            sys.exit(1)
+        try:
+            window = tk.Tk()
+            window.withdraw()
+            messagebox.showerror('PiPER 采集无法启动', str(error))
+            window.destroy()
+        except Exception:
+            pass
+        sys.exit(1)

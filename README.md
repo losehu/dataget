@@ -13,6 +13,7 @@ ARM 主机 (x86, RTX 5090)                LubanCat (RK3588, Ubuntu 22.04, 6.1.84
 | 目录 | 部署位置 |
 |---|---|
 | `arm/piper_teleop_cat/` | ARM `~/piper_teleop_cat/` |
+| `arm/piper_teleop_cat_door/` | ARM `~/piper_teleop_cat_door/`：开门 MIT 助力版（JointMitCtrl + 偏离拉回力矩，保护范围不变），说明见其中 `README_MIT助力.txt` |
 | `cat/piper_wired_node/` | LubanCat `/home/cat/piper_wired_node/` |
 | `cat/system-config/` | LubanCat 根目录 `/`（systemd 单元与 drop-in、sysctl、`/usr/local/sbin` 脚本） |
 | `arm/system-config/` | ARM 根目录 `/`（systemd 单元、`/usr/local/sbin` 脚本） |
