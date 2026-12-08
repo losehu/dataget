@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Piper采集 → LubanCat（开门·MIT助力版）
+Comment=从臂用 JointMitCtrl，偏离时按误差加力矩拉回；保护范围与原版相同；与原版不能同时打开
+Exec=/home/arm/piper_teleop_cat_door/start.sh
+Path=/home/arm/piper_teleop_cat_door
+Terminal=false
+Icon=applications-science
+Categories=Science;Education;

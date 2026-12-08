@@ -13,6 +13,18 @@ from wired_route import check_ipv4_route
 MAGIC = b'PIPERW1\0'
 CAN_FRAME = struct.Struct('=IB3x8s')
 STOP_FRAME = (0x150, b'\x01' + bytes(7))
+MIT_MODE_BYTES = bytes([1, 6, 0, 0xAD, 0, 0, 0, 0])  # CAN ctrl, MOVE M (V3: 0x06), MIT
+MIT_IDS = list(range(0x15A, 0x160))
+
+
+def mit_frame_ok(data):
+    """JointMitCtrl payload (piper_sdk V3 layout): gains/torque inside the bridge limits."""
+    b = data
+    pos = ((b[0] << 8) | b[1]) * 25.0 / 65535 - 12.5
+    kp = (((b[3] & 0xF) << 8) | b[4]) * 500.0 / 4095
+    kd = ((b[5] << 4) | (b[6] >> 4)) * 10.0 / 4095 - 5.0
+    torque = (((b[6] & 0xF) << 8) | b[7]) * 32.0 / 4095 - 16.0
+    return abs(pos) <= 6.2832 and kp <= 300.0 and -0.01 <= kd <= 5.0 and abs(torque) <= 8.0
 ROOT = Path(__file__).resolve().parent
 
 
@@ -136,7 +148,7 @@ def damping_stop(sock):
 
 
 def validate_frames(frames):
-    if not 1 <= len(frames) <= 6:
+    if not 1 <= len(frames) <= 7:   # 7 = six JointMitCtrl + gripper
         raise ValueError('Invalid batch length')
     decoded = []
     for cid, text in frames:
@@ -149,8 +161,10 @@ def validate_frames(frames):
         if cid == 0x150:
             valid = data in [b'\x01' + bytes(7), b'\x02' + bytes(7)]
         elif cid == 0x151:
-            valid = (data[0:2] == b'\x01\x01' and 0 < data[2] <= 100
-                     and data[3] in (0, 0xAD) and not any(data[4:]))
+            valid = ((data[0:2] == b'\x01\x01' and 0 < data[2] <= 100
+                      and data[3] in (0, 0xAD) and not any(data[4:])) or data == MIT_MODE_BYTES)
+        elif 0x15A <= cid <= 0x15F:
+            valid = mit_frame_ok(data)
         elif cid in (0x155, 0x156, 0x157):
             valid = all(abs(v) <= 360000 for v in struct.unpack('>ii', data))
         elif cid == 0x159:
@@ -169,6 +183,9 @@ def validate_frames(frames):
         if [cid for cid, _ in decoded] not in [[0x155, 0x156, 0x157],
                                                [0x155, 0x156, 0x157, 0x159]]:
             raise ValueError('Joint targets require a complete atomic batch')
+    if any(0x15A <= cid <= 0x15F for cid, _ in decoded):
+        if [cid for cid, _ in decoded] not in [MIT_IDS, MIT_IDS + [0x159]]:
+            raise ValueError('MIT targets require a complete atomic batch')
     return decoded
 
 

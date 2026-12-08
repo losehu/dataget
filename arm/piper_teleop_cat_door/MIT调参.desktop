@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=MIT 在线调参（开门版）
+Comment=拖动滑块改各关节 kp/kd/拉回力，正在跟随的开门版 0.2 秒内生效；只改文件不发 CAN
+Exec=/home/arm/piper_teleop_cat/.venv-py310/bin/python /home/arm/piper_teleop_cat_door/mit_tuner.py
+Path=/home/arm/piper_teleop_cat_door
+Terminal=false
+Icon=preferences-system
+Categories=Science;
