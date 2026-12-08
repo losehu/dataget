@@ -94,6 +94,13 @@ cd cat/uvc-driver && ./build_piper_uvc.sh      # 产出 build/piper_uvc.ko
 
 ---
 
+## 数据迁移（LubanCat → ARM）：停采后再迁
+
+录制中迁移数据会让三路相机同时漏帧、写盘延迟从 ~0.2 s 涨到 1–2 s（2026-12-08 实测）。
+流程、脚本（`migrate.py` / `connect.sh` / `check_capture.sh`）和排查方法见
+[`skills/piper-cat-data-transfer/SKILL.md`](skills/piper-cat-data-transfer/SKILL.md)
+（也是 Claude Code skill：复制到 `~/.claude/skills/piper-cat-data-transfer/` 即可用）。
+
 ## 2026-12-03 掉帧 / 控制延迟排查与修复
 
 整条采集链路一共查出 4 个问题，修复后相机不再掉帧，控制间隔和命令往返也都稳定在低位。
