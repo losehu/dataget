@@ -1,0 +1,19 @@
+# LubanCat 没有 venv，wired_node / preview_service / recorder 全部跑系统 python3。
+# 实测在用的版本（Ubuntu 22.04 自带，Python 3.10.12）：
+#   numpy    1.21.5    -> python3-numpy
+#   pillow   9.0.1     -> python3-pil
+#   msgpack  1.0.3     -> python3-msgpack
+#
+# 一条命令装齐（不要用 pip 去升级这三个包：系统 python 的包被换掉会连带影响相机服务）：
+#   sudo apt install python3-numpy python3-pil python3-msgpack
+#
+# 这里**不装 h5py**。native_hdf5.py 用 ctypes 直接调系统的 libhdf5_serial.so.103 写 HDF5，
+# 所以只要运行库在就行（Ubuntu 自带；缺了就 sudo apt install libhdf5-103）：
+#   python3 -c "import ctypes.util; print(ctypes.util.find_library('hdf5_serial'))"
+#
+# 编译需要的包：
+#   sudo apt install build-essential librockchip-mpp-dev   # v4l2_capture（硬件 JPEG）
+#   # libjpeg 头文件来自 libjpeg-turbo8-dev；装不上时按 build_v4l2_capture.sh 开头的说明解包 .deb
+#   sudo apt install linux-headers-$(uname -r)             # piper_uvc 内核模块
+#
+# LubanCat 上不装 pyrealsense2：相机走 V4L2/UVC，身份核对由 ARM 侧完成。

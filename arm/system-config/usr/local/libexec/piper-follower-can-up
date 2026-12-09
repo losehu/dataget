@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+serial=002E00474648570C20303731
+device=
+for path in /sys/class/net/can*; do
+  [[ -e "$path" ]] || continue
+  if udevadm info -q property -p "$path" | grep -Fxq "ID_SERIAL_SHORT=$serial"; then
+    [[ -z "$device" ]] || { echo "More than one matching follower" >&2; exit 1; }
+    device=${path##*/}
+  fi
+done
+[[ -n "$device" ]] || { echo "Verified follower CAN adapter is absent" >&2; exit 1; }
+if [[ "$device" == can1 ]] && ip -j -details link show can1 | python3 -c 'import json,sys; p=json.load(sys.stdin)[0]; sys.exit(not ("UP" in p["flags"] and p["linkinfo"]["info_data"]["bittiming"]["bitrate"] == 1000000))'; then
+  exit 0
+fi
+if [[ "$device" != can1 && -e /sys/class/net/can1 ]]; then
+  echo "can1 is occupied by another adapter" >&2
+  exit 1
+fi
+ip link set "$device" down
+if [[ "$device" != can1 ]]; then ip link set "$device" name can1; fi
+ip link set can1 type can bitrate 1000000
+ip link set can1 up

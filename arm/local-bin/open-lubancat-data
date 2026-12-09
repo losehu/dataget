@@ -1,0 +1,46 @@
+#!/usr/bin/python3
+import json
+from pathlib import Path
+import subprocess
+import sys
+from urllib.parse import quote
+
+collector = Path.home() / "piper_teleop_cat"
+sys.path.insert(0, str(collector))
+from storage import require_nvidia_path
+from transport_profiles import current_profile, storage_source, PROFILES
+
+def target():
+    cfg = json.loads((collector / "config.json").read_text())
+    network = json.loads((collector / "network.json").read_text())
+    name = current_profile(network)
+    local = Path(cfg["data_root"])
+    root = Path("/mnt/piper_cat")
+    rel = local.relative_to(root)
+    try:
+        require_nvidia_path(local)
+    except RuntimeError:
+        pass
+    else:
+        return str(local)
+    link = PROFILES[name]["arm"]
+    route = subprocess.run(["/usr/sbin/ip", "-j", "route", "get", link["peer_ip"]], capture_output=True, text=True)
+    rows = json.loads(route.stdout) if route.returncode == 0 else []
+    if not any(r.get("dev")==link["interface"] and r.get("prefsrc")==link["local_ip"] and not r.get("gateway") for r in rows):
+        raise RuntimeError("当前未连接 LubanCat 的" + PROFILES[name]["label"] + "。请接好对应的数据线，或在采集程序中选好已连接的方式，然后再打开。")
+    remote = Path(storage_source(name).split(":",1)[1]) / rel
+    return "sftp://cat@" + link["peer_ip"] + quote(str(remote))
+if __name__ == "__main__":
+    check = sys.argv[1:] == ["--check"]
+    try:
+        dest = target()
+        if check:
+            print(dest)
+        else:
+            subprocess.run(["/usr/bin/gio","open",dest], check=True)
+    except Exception as error:
+        if check:
+            print(str(error),file=sys.stderr)
+        else:
+            subprocess.run(["/usr/bin/zenity","--warning","--no-markup","--title=LubanCat 数据目录","--text="+str(error)])
+        sys.exit(1)

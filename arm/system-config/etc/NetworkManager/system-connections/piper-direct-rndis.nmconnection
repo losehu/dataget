@@ -1,0 +1,21 @@
+# ARM 侧 USB RNDIS 直连口。装到 /etc/NetworkManager/system-connections/，权限必须 600。
+# 网口名 piperusb0 由 70-piper-cat-rndis.rules 按 LubanCat gadget 的 USB 序列号改名而来，
+# 换 LubanCat 必须同步改那条 udev 规则里的 serial。
+[connection]
+id=piper-direct-rndis
+uuid=0a1f6c52-4d2e-4b7a-9d31-7f0e2c5a2101
+type=ethernet
+interface-name=piperusb0
+autoconnect=true
+
+[ethernet]
+
+[ipv4]
+method=manual
+address1=192.168.56.100/24
+never-default=true
+
+[ipv6]
+method=disabled
+
+[proxy]

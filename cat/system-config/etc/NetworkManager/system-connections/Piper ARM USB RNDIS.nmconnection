@@ -1,0 +1,22 @@
+# LubanCat 的 USB gadget（dwc3 RNDIS）网口。装到 /etc/NetworkManager/system-connections/，权限必须 600。
+# 对端 ARM 固定 192.168.56.100。usb0 本身由 Rockchip 的 usbdevice.service 按
+# /etc/init.d/.usb_config 里的 usb_rndis_en 创建。
+[connection]
+id=Piper ARM USB RNDIS
+uuid=0a1f6c52-4d2e-4b7a-9d31-7f0e2c5a1102
+type=ethernet
+interface-name=usb0
+autoconnect=true
+autoconnect-priority=999
+
+[ethernet]
+
+[ipv4]
+method=manual
+address1=192.168.56.1/24
+never-default=true
+
+[ipv6]
+method=link-local
+
+[proxy]

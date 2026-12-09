@@ -1,0 +1,5 @@
+[Unit]
+Description=Configure the verified Piper-L follower SocketCAN interface
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/piper-follower-can-up

@@ -1,0 +1,15 @@
+[Unit]
+Description=PiPER passive LubanCat control socket and scheduling timing
+After=piper-cat-node.service piper-control-wire.service
+
+[Service]
+ExecStart=/usr/bin/python3 -u /opt/piper-camera-monitor/node_phase.py /home/cat/piper_wired_node/network.json
+Restart=on-failure
+RestartSec=3
+Nice=15
+CPUWeight=20
+IOWeight=20
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

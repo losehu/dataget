@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="net", ATTRS{idVendor}=="2207", ATTRS{idProduct}=="0019", ATTRS{serial}=="fb9ecc9d8a464705", NAME="piperusb0"

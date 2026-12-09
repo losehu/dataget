@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=LubanCat 数据目录
+Comment=在文件管理器中打开 LubanCat 的采集数据
+Exec=/home/arm/.local/bin/open-lubancat-data
+Icon=folder-remote
+Terminal=false
+Categories=Utility;FileManager;

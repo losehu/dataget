@@ -1,0 +1,22 @@
+[Unit]
+Description=PiPER camera and recording diagnostics on LubanCat
+After=piper-cat-video.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /opt/piper-camera-monitor/full_chain.py
+Restart=on-failure
+RestartSec=5
+RuntimeDirectory=piper-camera-monitor
+RuntimeDirectoryMode=0700
+UMask=0077
+Nice=10
+CPUWeight=20
+IOWeight=20
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+TimeoutStopSec=18
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target
