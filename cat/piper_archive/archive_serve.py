@@ -1,0 +1,324 @@
+#!/usr/bin/python3 -I
+"""LubanCat side of the live archive ("边录边传"). Forced command of the ARM archive key.
+
+ARM's live_archive.py talks to this over one ssh session: JSON request lines on stdin,
+JSON reply lines (+ raw data blocks) on stdout. It can only list, read and delete
+reviewed episode files under the data directory; nothing else.
+
+Why it looks like this (all measured on this board, see README 边录边传):
+  * every byte is read ONCE, with O_DIRECT: no second checksum pass, and no page-cache
+    fill that would evict the camera processes' code pages (= simultaneous frame stalls);
+  * this process and its sshd parent run SCHED_IDLE + nice 19 + ionice idle on CPU 0-1
+    only, away from control (CPU2), dwc3 USB-NIC IRQ (CPU3) and cameras (CPU4-7);
+  * it stops sending while any *.partial.hdf5 exists (= recording) and for quiet_s after,
+    and it is rate limited otherwise;
+  * a file is unlinked only if the manifest entry is unchanged and final, the stat
+    signature is unchanged, and the SHA-256 ARM computed equals the one computed here
+    while reading it.
+"""
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import mmap
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import time
+
+# The override exists only for the throw-away test key's forced command (README).
+ROOT = Path(os.environ.get('PIPER_ARCHIVE_ROOT', '/home/cat/Piper网线遥操数据'))
+FOLDERS = ('raw', 'discarded')
+WATCH = ('raw', 'diagnostics')          # recorder writes *.partial.hdf5 here
+FINAL = ('accepted', 'retained_issues', 'discarded')
+NAME = re.compile(r'episode_(\d+)\..+')
+CPUS = {0, 1}
+CHUNK = 256 * 1024                      # one eMMC request of <=512 KB at a time
+VERSION = 1
+
+out = sys.stdout.buffer
+hashes = {}                             # (rel, sig) -> sha256 hex computed while sending
+
+
+def reply(obj):
+    out.write(json.dumps(obj, ensure_ascii=False).encode() + b'\n')
+    out.flush()
+
+
+def ioprio_idle(pid):
+    # ioprio_set(IOPRIO_WHO_PROCESS, pid, IOPRIO_CLASS_IDLE << 13); aarch64 nr 30, x86_64 251
+    nr = {'aarch64': 30, 'x86_64': 251}.get(os.uname().machine)
+    if nr is None:
+        raise OSError(errno.ENOSYS, 'ioprio_set')
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.syscall(nr, 1, pid, 3 << 13) != 0:
+        raise OSError(ctypes.get_errno(), 'ioprio_set')
+
+
+def lower(pid):
+    done = []
+    for name, fn in (('cpu', lambda: os.sched_setaffinity(pid, CPUS)),
+                     ('idle', lambda: os.sched_setscheduler(pid, os.SCHED_IDLE, os.sched_param(0))),
+                     ('nice', lambda: os.setpriority(os.PRIO_PROCESS, pid, 19)),
+                     ('ionice', lambda: ioprio_idle(pid))):
+        try:
+            fn()
+            done.append(name)
+        except OSError:
+            pass
+    return done
+
+
+def lower_session():
+    """Lower ourselves and the user-owned sshd/shell processes that carry our bytes."""
+    result = {'self': lower(0)}
+    pid, uid = os.getppid(), os.getuid()
+    for _ in range(3):
+        try:
+            st = os.stat('/proc/%d' % pid)
+            comm = Path('/proc/%d/comm' % pid).read_text().strip()
+        except OSError:
+            break
+        if st.st_uid != uid or comm in ('systemd', 'init'):
+            break
+        result['%s:%d' % (comm, pid)] = lower(pid)
+        if comm == 'sshd':
+            break
+        pid = int(Path('/proc/%d/stat' % pid).read_text().rsplit(')', 1)[1].split()[1])
+    return result
+
+
+def sig(p):
+    s = p.lstat()
+    if not stat.S_ISREG(s.st_mode):
+        raise ValueError('not a regular file: %s' % p)
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+
+
+def safe(rel):
+    p = ROOT / rel
+    parts = Path(rel).parts
+    if len(parts) != 2 or parts[0] not in FOLDERS or not NAME.fullmatch(parts[1]) or p.parent.parent != ROOT:
+        raise ValueError('path not allowed: %r' % rel)
+    return p
+
+
+def recording():
+    for folder in WATCH:
+        try:
+            with os.scandir(ROOT / folder) as it:
+                if any(e.name.endswith('.partial.hdf5') for e in it):
+                    return True
+        except FileNotFoundError:
+            pass
+    return False
+
+
+def manifest():
+    return {e['id']: e for e in json.loads((ROOT / 'manifest.json').read_text())['episodes']}
+
+
+def groups():
+    found = {}
+    for folder in FOLDERS:
+        try:
+            names = sorted(os.listdir(ROOT / folder))
+        except FileNotFoundError:
+            continue
+        for name in names:
+            m = NAME.fullmatch(name)
+            if not m:
+                continue
+            try:
+                found.setdefault(int(m[1]), {})[folder + '/' + name] = sig(ROOT / folder / name)
+            except (FileNotFoundError, ValueError):
+                pass
+    return found
+
+
+def free_bytes():
+    s = os.statvfs(ROOT)
+    return s.f_bavail * s.f_frsize
+
+
+def op_snapshot(req):
+    g = groups()
+    entries = manifest()
+    return dict(t='snapshot', groups={str(k): v for k, v in g.items()},
+                entries={str(k): entries[k] for k in g if k in entries},
+                recording=recording(), free=free_bytes(), total=os.statvfs(ROOT).f_blocks * os.statvfs(ROOT).f_frsize)
+
+
+class Pacer:
+    """Byte budget at `rate` B/s, held while recording and for quiet_s afterwards."""
+
+    def __init__(self, req):
+        self.rate = max(float(req.get('rate', 20e6)), 1e5)   # 0 is not "stop": use rate_recording
+        self.rate_rec = float(req.get('rate_recording', 0))
+        self.quiet = float(req.get('quiet_s', 5))
+        self.quiet_until = 0.0
+        self.t0, self.sent = time.monotonic(), 0
+        self.next_check = 0.0
+        self.rec = False
+
+    def before(self, n):
+        while True:
+            now = time.monotonic()
+            if now >= self.next_check:
+                self.next_check = now + 0.1
+                rec = recording()
+                if rec:
+                    self.quiet_until = now + self.quiet
+                if rec != self.rec:
+                    self.rec = rec
+                    self.t0, self.sent = now, 0
+            paused = (self.rec and self.rate_rec <= 0) or (not self.rec and now < self.quiet_until)
+            if paused:
+                reply(dict(t='pause', recording=self.rec))
+                time.sleep(0.1)
+                self.t0, self.sent = time.monotonic(), 0
+                continue
+            rate = self.rate_rec if self.rec else self.rate
+            # Cap the credit a stalled consumer can build up. Without this, a multi-second
+            # stall (ARM fsync, TCP) banks hundreds of MB and the next reads run at full
+            # eMMC bandwidth - exactly the I/O burst that drops camera frames.
+            self.t0 = max(self.t0, now - self.sent / rate - 1.0)
+            ahead = (self.sent + n) / rate - (now - self.t0)
+            if ahead > 0:
+                time.sleep(min(ahead, 0.1))
+                continue
+            self.sent += n
+            return
+
+
+def op_send(req):
+    rel = req['rel']
+    p = safe(rel)
+    before = sig(p)
+    if before != req['sig']:
+        return dict(t='error', error='changed', rel=rel)
+    pacer = Pacer(req)
+    h = hashlib.sha256()
+    buf = mmap.mmap(-1, CHUNK)
+    view = memoryview(buf)
+    direct = True
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_DIRECT)
+    except OSError:
+        fd, direct = os.open(p, os.O_RDONLY), False
+    try:
+        off = 0
+        size = before[2]
+        charged = False
+        while off < size:
+            if not charged:
+                pacer.before(min(CHUNK, size - off))
+                charged = True
+            try:
+                n = os.preadv(fd, [buf], off)
+            except OSError as e:
+                if not direct or e.errno != errno.EINVAL:
+                    raise
+                os.close(fd)
+                fd, direct = os.open(p, os.O_RDONLY), False
+                continue
+            charged = False
+            if n <= 0:
+                break
+            n = min(n, size - off)
+            if not direct:
+                os.posix_fadvise(fd, off, n, os.POSIX_FADV_DONTNEED)
+            h.update(view[:n])
+            out.write(b'{"t":"d","n":%d}\n' % n)
+            out.write(view[:n])
+            off += n
+        out.flush()
+    finally:
+        os.close(fd)
+        view.release()
+        buf.close()
+    if sig(p) != before or off != before[2]:
+        return dict(t='error', error='changed during read', rel=rel)
+    digest = h.hexdigest()
+    hashes[(rel, tuple(before))] = digest
+    return dict(t='end', rel=rel, sha=digest, size=off, direct=direct)
+
+
+def fsync_dir(d):
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def refuse(**fields):
+    """An error raised BEFORE anything was unlinked: the client may safely drop its copy."""
+    return dict(t='error', phase='precheck', **fields)
+
+
+def op_delete(req):
+    entry, files, sha = req['entry'], req['files'], req['sha']
+    if not isinstance(sha, dict) or not isinstance(files, dict) or not files:
+        return refuse(error='bad delete request')
+    i = entry['id']
+    live = manifest().get(i)
+    if live != entry or live.get('status') not in FINAL or live.get('file') not in files:
+        return refuse(error='manifest entry changed or not final', id=i)
+    current = groups().get(i, {})
+    if set(current) != set(files):
+        return refuse(error='episode files changed', id=i)
+    for rel, s in files.items():
+        safe(rel)
+        if current[rel] != s:
+            return refuse(error='file changed', rel=rel)
+        # Both sides must be a real digest computed while THIS session read the file:
+        # `a != b` would also pass when the request simply omits rel and nothing was sent.
+        mine = hashes.get((rel, tuple(s)))
+        if not mine or mine != sha.get(rel):
+            return refuse(error='sha not verified in this session', rel=rel)
+    # Past this point files start disappearing. Never report a bare error: the client must
+    # be able to tell "nothing was deleted" from "some of it is already gone".
+    removed = []
+    try:
+        for rel in files:
+            (ROOT / rel).unlink()
+            removed.append(rel)
+        for d in {(ROOT / rel).parent for rel in files}:
+            fsync_dir(d)
+    except Exception as e:
+        return dict(t='deleted', id=i, removed=removed, incomplete=True,
+                    error='%s: %s' % (type(e).__name__, e), free=free_bytes())
+    for rel, s in files.items():
+        hashes.pop((rel, tuple(s)), None)
+    return dict(t='deleted', id=i, removed=removed, free=free_bytes())
+
+
+def main():
+    lock = open(ROOT / '.live-archive.lock', 'a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        reply(dict(t='error', error='another live archive session is running'))
+        return
+    reply(dict(t='hello', version=VERSION, lowered=lower_session(), free=free_bytes()))
+    ops = dict(snapshot=op_snapshot, send=op_send, delete=op_delete)
+    for line in sys.stdin.buffer:
+        if not line.strip():
+            continue
+        try:
+            req = json.loads(line)
+            reply(ops[req['op']](req))
+        except (BrokenPipeError, KeyboardInterrupt):
+            return
+        except Exception as e:     # report, keep the session; ARM decides what to do
+            # No phase='precheck': an op_delete that got this far may have unlinked something,
+            # so the client must not assume its copy is disposable.
+            reply(dict(t='error', error='%s: %s' % (type(e).__name__, e)))
+
+
+if __name__ == '__main__':
+    main()

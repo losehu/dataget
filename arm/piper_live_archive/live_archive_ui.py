@@ -1,0 +1,150 @@
+"""Bottom status bar for 边录边传 (live archive) + supervision of its background process.
+
+teleop.py calls exactly three functions (inserted by patch_live_archive.py):
+  start(app)   after the layout is built — launches arm/piper_live_archive/live_archive.py
+  tick(app)    from App.tick — refreshes the bar from the archiver's status.json
+  close(app)   from App.close — leaves the archiver running so it can finish the backlog
+The archiver never touches the collector's data path; if it dies or is not installed the
+collector is unaffected and the bar just says so.
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import threading
+import time
+import tkinter as tk
+
+ARCHIVER = Path.home() / 'piper_live_archive' / 'live_archive.py'
+STATUS = Path.home() / '.cache' / 'piper-live-archive' / 'status.json'
+BG = '#101827'
+LABELS = {'starting': '启动中', 'waiting': '空闲（无可传条目）', 'waiting_storage': '等待 LubanCat 挂载',
+          'transferring': '传输中', 'paused_recording': '录制中已暂停', 'paused_quiet': '录制刚结束，等待中',
+          'stopped': '已停止', 'error': '异常', 'not_installed': '未安装'}
+
+
+def settings(app):
+    """App-directory live_archive.json. config.json is not used: teleop.py rewrites it."""
+    path = Path(app.config_path).resolve().parent / 'live_archive.json'
+    try:
+        return path, json.loads(path.read_text())
+    except (OSError, ValueError):
+        return path, {}
+
+
+def human(n):
+    return '—' if not isinstance(n, (int, float)) or not n else '%.1f GB' % (n / 1e9)
+
+
+def start(app):
+    """Never raise: this runs inside App.__init__, before the collector is usable."""
+    app.live_archive = None
+    try:
+        path, cfg = settings(app)
+        if not cfg.get('enabled') or app.library is None:
+            return
+        bar = tk.Label(app.window, bg=BG, fg='#8ad8ff', font=('Sans', 10), anchor='w')
+        bar.pack(side='bottom', fill='x', padx=14, pady=(0, 4))
+        app.live_archive = dict(bar=bar, proc=None, next_start=0, shown=None, settings=path, note=None)
+        _spawn(app)
+    except Exception as error:                      # noqa: BLE001 - collector must still start
+        print('live archive UI disabled:', error)
+        app.live_archive = None
+
+
+def _spawn(app):
+    """Fork off the UI thread: App.tick must stay quick, it feeds the control watchdog."""
+    state = app.live_archive
+    state['next_start'] = time.monotonic() + 20
+    state['proc'] = None
+    if not ARCHIVER.exists():
+        state['note'] = ('边录边传：未安装 ' + str(ARCHIVER), '#ffdc8c')
+        state['next_start'] = time.monotonic() + 3600
+        return
+    threading.Thread(target=_spawn_worker, args=(state,), name='live-archive-spawn',
+                     daemon=True).start()
+
+
+def _spawn_worker(state):
+    try:
+        state['proc'] = subprocess.Popen(
+            [str(ARCHIVER), '--settings', str(state['settings']), '--parent-pid', str(os.getpid())],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        state['note'] = None
+    except OSError as error:
+        state['note'] = ('边录边传无法启动：%s' % error, '#ff7777')
+
+
+def tick(app):
+    """Never raise and never block: App.tick feeds the 0.6 s control watchdog after this."""
+    try:
+        _tick(app)
+    except Exception as error:                      # noqa: BLE001
+        try:
+            state = getattr(app, 'live_archive', None)
+            state['bar'].configure(text='边录边传状态读取失败：%s' % error, fg='#ffdc8c')
+            state['shown'] = None
+        except Exception:                           # noqa: BLE001 - never reach App.tick
+            print('live archive UI error:', error)
+
+
+def _tick(app):
+    state = getattr(app, 'live_archive', None)
+    if not state:
+        return
+    proc = state['proc']
+    if proc is not None and proc.poll() is not None and time.monotonic() > state['next_start']:
+        if proc.returncode == 3:
+            # Another archiver owns the lock (usually the previous session still draining
+            # its backlog). Leave it alone and keep showing its status.
+            state['proc'] = None
+        else:
+            _spawn(app)                  # it exits by itself once the collector is gone
+    if state['note']:
+        text, color = state['note']
+        if text != state['shown']:
+            state['shown'] = text
+            state['bar'].configure(text=text, fg=color)
+        return
+    try:
+        status = json.loads(STATUS.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(status, dict):
+        return
+    if time.time() - float(status.get('updated') or 0) > 30 and status.get('state') not in ('stopped', 'not_installed'):
+        text, color = '边录边传：状态超过 30 秒未更新', '#ffdc8c'
+    else:
+        name = LABELS.get(status.get('state'), status.get('state', '?'))
+        parts = ['边录边传 ' + name]
+        current = status.get('current')
+        if isinstance(current, dict) and current.get('rel'):
+            parts.append('%s %d%% · %.0f MB/s' % (Path(current['rel']).name,
+                         100 * current.get('done', 0) // max(current.get('size', 1), 1),
+                         current.get('mb_s') or 0))
+        backlog = status.get('backlog_episodes')
+        if backlog:
+            parts.append('待传 %d 条 / %s' % (backlog, human(status.get('backlog_bytes'))))
+        parts.append('本次已搬 %d 条 %s' % (status.get('moved', 0), human(status.get('bytes'))))
+        parts.append('LubanCat 剩余 %s' % human(status.get('cat_free')))
+        text = '  |  '.join(parts)
+        color = '#ff7777' if status.get('error') else '#8ad8ff'
+        if status.get('error'):
+            text += '  |  ' + str(status['error'])
+        if status.get('unconfirmed'):
+            # Never cleared while the archiver runs: these episodes still need a human.
+            text += '  |  ⚠ %d 条删除未确认（%s），ARM 副本已保留：%s' % (
+                len(status['unconfirmed']), '、'.join(str(i) for i in status['unconfirmed'][:5]),
+                status.get('warning') or '见 log.jsonl')
+            color = '#ff7777'
+    if text != state['shown']:
+        state['shown'] = text
+        state['bar'].configure(text=text, fg=color)
+
+
+def close(app):
+    """Leave the archiver running: it drains the backlog after the collector exits."""
+    state = getattr(app, 'live_archive', None)
+    if state:
+        state['proc'] = None

@@ -1,0 +1,504 @@
+#!/usr/bin/python3
+"""边录边传: move reviewed episodes from LubanCat to ARM while the collector keeps running.
+
+Started by the collector UI (teleop.py) or by hand; one instance per ARM user (flock).
+Talks to cat/piper_archive/archive_serve.py over its own ssh session (forced-command key),
+never through the recording's /mnt/piper_cat sshfs channel.
+
+Per episode (same rules as the skill's migrate.py):
+  * manifest status accepted / retained_issues / discarded -> copy every episode_N.* file,
+    verify, then ask LubanCat to delete the source;
+  * pending + *.aborted.* -> copy only (once), never delete;
+  * anything pending, writing or with a *.partial.* file is left alone.
+A source file is deleted only after: ARM-received SHA-256 == SHA-256 LubanCat computed
+while reading it == SHA-256 re-read from the fsynced ARM copy, sizes match, and LubanCat
+re-checks that the manifest entry and file stat signatures did not change.
+
+LubanCat pauses sending while recording (*.partial.hdf5 present) and for quiet_s after;
+otherwise it is limited to rate_mb_s. Status for the UI: ~/.cache/piper-live-archive/status.json
+Settings: the app's live_archive.json (NOT config.json, which teleop.py rewrites on every
+follow start), overridden by the command line.
+"""
+import argparse
+import ctypes
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import subprocess
+import sys
+import time
+
+HOME = Path.home()
+STATE = HOME / '.cache' / 'piper-live-archive'
+KEY = HOME / '.config' / 'piper-live-archive' / 'id_ed25519'
+KNOWN = HOME / '.config' / 'piper-live-archive' / 'known_hosts'
+MOUNT = '/mnt/piper_cat'
+LOCAL_FOR_PEER = {'192.168.1.3': '192.168.1.1', '192.168.56.1': '192.168.56.100'}
+FINAL = ('accepted', 'retained_issues', 'discarded')
+FOLDERS = ('raw', 'discarded')
+REL = re.compile(r'(raw|discarded)/episode_\d+\.[A-Za-z0-9._-]+$')
+DEFAULTS = dict(rate_mb_s=20.0, rate_recording_mb_s=0.0, quiet_s=5.0, poll_s=3.0,
+                archive_root=str(HOME / '采集数据归档'))
+stop = False
+
+
+def now_iso():
+    return datetime.datetime.now().astimezone().isoformat(timespec='seconds')
+
+
+def write_json(path, data):
+    tmp = path.with_name(path.name + '.tmp')
+    with tmp.open('w') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
+def fsync_dir(d):
+    fd = os.open(d, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def lower_self():
+    try:
+        os.setpriority(os.PRIO_PROCESS, 0, 19)
+    except OSError:
+        pass
+    nr = {'x86_64': 251, 'aarch64': 30}.get(os.uname().machine)
+    if nr:
+        ctypes.CDLL(None).syscall(nr, 1, 0, 3 << 13)     # ionice -c3
+
+
+def mounted_peer():
+    """The LubanCat address the collector currently stores to (follows the selected link)."""
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        fields = line.split()
+        if fields[4] != MOUNT:
+            continue
+        split = fields.index('-')
+        if fields[split + 1] == 'fuse.sshfs' and fields[split + 2].startswith('cat@'):
+            return fields[split + 2][4:].split(':', 1)[0]
+    return None
+
+
+class Remote:
+    def __init__(self, peer):
+        local = LOCAL_FOR_PEER[peer]
+        cmd = ['ssh', '-T', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
+               '-o', 'UserKnownHostsFile=' + str(KNOWN), '-o', 'StrictHostKeyChecking=yes',
+               '-o', 'BindAddress=' + local, '-o', 'ConnectTimeout=3', '-o', 'Compression=no',
+               '-o', 'ServerAliveInterval=2', '-o', 'ServerAliveCountMax=5',
+               '-o', 'Ciphers=aes128-gcm@openssh.com,chacha20-poly1305@openssh.com',
+               'cat@' + peer]
+        # stderr goes to a file: an unread PIPE deadlocks ssh once it fills (~64 KiB).
+        self.errors = STATE / 'ssh-stderr.log'
+        self.errlog = self.errors.open('wb')
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=self.errlog, bufsize=0)
+        self.fd = self.p.stdout.fileno()
+        self.buf = b''
+        try:
+            hello = self.read()
+        except (ConnectionError, ValueError) as error:
+            self.close()
+            raise RuntimeError('LubanCat 归档端无响应：%s；%s' % (error, self.stderr_tail()))
+        if hello.get('t') != 'hello':
+            self.close()
+            raise RuntimeError('LubanCat 归档端拒绝：%s %s' %
+                               (hello.get('error') or hello, self.stderr_tail()))
+        self.hello = hello
+
+    def stderr_tail(self):
+        try:
+            self.errlog.flush()
+            return self.errors.read_text(errors='replace').strip()[-300:]
+        except OSError:
+            return ''
+
+    def fill(self, timeout):
+        """One os.read with a deadline. A wedged LubanCat must not block us forever: sshd
+        keeps answering keepalives, so only our own deadline can notice."""
+        if not select.select([self.fd], [], [], timeout)[0]:
+            raise ConnectionError('LubanCat 归档端 %.0f 秒无响应' % timeout)
+        block = os.read(self.fd, 1 << 20)
+        if not block:
+            raise ConnectionError('LubanCat 归档连接断开')
+        self.buf += block
+
+    def read(self, timeout=120):
+        """The next JSON line (own buffering: select alone cannot see buffered bytes)."""
+        while b'\n' not in self.buf:
+            if len(self.buf) > 1 << 20:
+                raise ValueError('LubanCat 归档端返回了超长的一行')
+            self.fill(timeout)
+        line, self.buf = self.buf.split(b'\n', 1)
+        return json.loads(line)
+
+    def read_exact(self, n, timeout=120):
+        while len(self.buf) < n:
+            self.fill(timeout)
+        block, self.buf = self.buf[:n], self.buf[n:]
+        return block
+
+    def call(self, **req):
+        self.p.stdin.write(json.dumps(req, ensure_ascii=False).encode() + b'\n')
+        self.p.stdin.flush()
+
+    def rpc(self, **req):
+        self.call(**req)
+        rep = self.read()
+        if rep.get('t') == 'error':
+            raise RemoteError(rep)
+        return rep
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.p.wait(2)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+        try:
+            self.errlog.close()
+        except OSError:
+            pass
+
+
+class RemoteError(Exception):
+    pass
+
+
+class Archiver:
+    def __init__(self, opts):
+        self.o = opts
+        STATE.mkdir(parents=True, exist_ok=True)
+        self.root = Path(opts.archive_root)
+        self.dest = None
+        self.rows, self.sha = [], {}
+        self.copied_path = self.root / '.live_archive_copied_only.json'
+        self.copied = json.loads(self.copied_path.read_text()) if self.copied_path.exists() else {}
+        self.retry_after = {}
+        self.status = dict(state='starting', since=now_iso(), pid=os.getpid(), moved=0, copied_only=0,
+                           by_status={}, bytes=0, dest=None, current=None, cat_free=None, cat_total=None,
+                           backlog_episodes=None, backlog_bytes=None, error=None, recording=False,
+                           unconfirmed=[], warning=None)
+        self.last_status = 0
+        self.log = (STATE / 'log.jsonl').open('a')
+
+    def note(self, **event):
+        event['time'] = now_iso()
+        self.log.write(json.dumps(event, ensure_ascii=False) + '\n')
+        self.log.flush()
+
+    def publish(self, force=False, **change):
+        self.status.update(change)
+        if force or time.monotonic() - self.last_status > 0.5:
+            self.status['updated'] = time.time()
+            write_json(STATE / 'status.json', self.status)
+            self.last_status = time.monotonic()
+
+    def ensure_dest(self):
+        if self.dest is None:
+            d = self.root / time.strftime('LubanCat_live_%Y%m%d_%H%M%S')
+            for sub in ('raw', 'discarded'):
+                (d / sub).mkdir(parents=True, exist_ok=True)
+            self.dest = d
+            self.publish(force=True, dest=str(d))
+            self.note(event='archive_dir', dest=str(d))
+        return self.dest
+
+    def eligible(self, snap):
+        work, backlog = [], 0
+        for key, files in sorted(snap['groups'].items(), key=lambda kv: int(kv[0])):
+            # Never trust a path from the other side with a local open()/unlink().
+            if any(not REL.fullmatch(rel) for rel in files):
+                self.note(event='bad_path', id=key, files=sorted(files))
+                continue
+            entry = snap['entries'].get(key)
+            if not entry or entry.get('file') not in files or any('.partial.' in k for k in files):
+                continue
+            status = entry.get('status')
+            move = status in FINAL
+            copy_only = status == 'pending' and '.aborted.' in entry.get('file', '')
+            if copy_only:
+                token = json.dumps(files, sort_keys=True)
+                if self.copied.get(key) == token:
+                    continue
+            if not (move or copy_only):
+                continue
+            backlog += sum(s[2] for s in files.values())
+            if time.monotonic() < self.retry_after.get(key, 0):
+                continue
+            work.append((key, entry, files, move))
+        return work, backlog
+
+    def fetch(self, remote, rel, s):
+        dest = self.ensure_dest()
+        target = dest / rel
+        tmp = target.with_name(target.name + '.copying')
+        remote.call(op='send', rel=rel, sig=s, rate=self.o.rate_mb_s * 1e6,
+                    rate_recording=self.o.rate_recording_mb_s * 1e6, quiet_s=self.o.quiet_s)
+        h, got = hashlib.sha256(), 0
+        t0, base = time.monotonic(), 0          # speed shown since the last pause
+        with tmp.open('wb') as f:
+            while True:
+                head = remote.read()
+                kind = head.get('t')
+                if kind == 'd':
+                    n = head['n']
+                    if not 0 < n <= 4 << 20:
+                        raise ValueError('LubanCat 归档端给了异常的块长度 %r' % (n,))
+                    block = remote.read_exact(n)
+                    h.update(block)
+                    f.write(block)
+                    got += n
+                    self.publish(state='transferring', recording=False,
+                                 current=dict(rel=rel, done=got, size=s[2],
+                                              mb_s=round((got - base) / 1e6 / max(time.monotonic() - t0, 1e-3), 1)))
+                elif kind == 'pause':
+                    self.publish(state='paused_recording' if head.get('recording') else 'paused_quiet',
+                                 recording=bool(head.get('recording')))
+                    t0, base = time.monotonic(), got
+                elif kind == 'end':
+                    break
+                elif kind == 'error':
+                    raise RemoteError(head)
+                else:
+                    raise RuntimeError('unexpected reply %r' % head)
+                if stop:
+                    raise KeyboardInterrupt
+            f.flush()
+            os.fsync(f.fileno())
+        if got != s[2] or head['size'] != s[2]:
+            raise RuntimeError('大小不符 %s: %d/%d' % (rel, got, s[2]))
+        if h.hexdigest() != head['sha']:
+            raise RuntimeError('SHA-256 不一致（传输）: ' + rel)
+        h2 = hashlib.sha256()
+        with tmp.open('rb') as f:
+            while block := f.read(4 << 20):
+                h2.update(block)
+        if h2.hexdigest() != head['sha']:
+            raise RuntimeError('SHA-256 不一致（ARM 落盘）: ' + rel)
+        os.utime(tmp, ns=(s[3], s[3]))
+        if target.exists():
+            raise FileExistsError('归档里已有同名文件: %s' % target)
+        tmp.rename(target)
+        fsync_dir(target.parent)
+        self.status['bytes'] += got
+        return head['sha']
+
+    def move_episode(self, remote, key, entry, files, move):
+        sums = {}
+        try:
+            for rel, s in sorted(files.items()):
+                sums[rel] = self.fetch(remote, rel, s)
+            self.record(entry, sums)
+        except BaseException:
+            # Nothing was deleted yet, so drop our half-done copy and let a later snapshot
+            # retry it; otherwise the episode would block itself with FileExistsError.
+            self.rollback(entry, sums)
+            raise
+        if move:
+            rep = self.delete(remote, entry, files, sums)
+            if rep is None:                 # delete outcome unknown; copy kept, warned, skip
+                return
+            self.status['moved'] += 1
+            st = entry['status']
+            self.status['by_status'][st] = self.status['by_status'].get(st, 0) + 1
+            self.publish(force=True, cat_free=rep.get('free'))
+        else:
+            self.copied[key] = json.dumps(files, sort_keys=True)
+            write_json(self.copied_path, self.copied)
+            self.status['copied_only'] += 1
+        self.note(event='moved' if move else 'copied_only', id=entry['id'], status=entry['status'],
+                  bytes=sum(s[2] for s in files.values()), files=sorted(files), dest=str(self.dest))
+
+    def delete(self, remote, entry, files, sums):
+        """Ask LubanCat to delete the sources. KEEP our copy unless it says it deleted nothing.
+
+        A refusal carries phase='precheck' and is the only case where the sources are
+        provably untouched. Anything else - a half-done unlink, a dropped link, a reply we
+        never saw - must leave the ARM copy in place: a duplicate is recoverable, a file
+        deleted on both sides is not.
+        """
+        try:
+            rep = remote.rpc(op='delete', entry=entry, files=files, sha=sums)
+        except RemoteError as error:
+            if error.args[0].get('phase') == 'precheck':
+                self.rollback(entry, sums)
+                raise
+            self.keep_unverified(entry, files, error.args[0].get('error'))
+            return None                     # connection is fine; just leave this episode
+        except BaseException as error:
+            self.keep_unverified(entry, files, '%s: %s' % (type(error).__name__, error))
+            raise
+        if rep.get('incomplete'):
+            self.keep_unverified(entry, files, rep.get('error'), removed=rep.get('removed'))
+            return None
+        return rep
+
+    def keep_unverified(self, entry, files, reason, removed=None):
+        """The delete outcome is unknown: keep the ARM copy and say so, stickily."""
+        self.retry_after[str(entry['id'])] = time.monotonic() + 300
+        self.note(event='delete_unconfirmed', id=entry['id'], reason=reason, removed=removed,
+                  kept=str(self.dest), files=sorted(files))
+        warning = '第 %d 条已存到 ARM，但 LubanCat 删除结果未知（%s）；ARM 副本已保留，请人工核对' % (
+            entry['id'], reason)
+        # Sticky: the normal status line is overwritten every few seconds, and this is the
+        # one condition an operator must not miss (it can mean a duplicate or a half-deleted
+        # episode on the LubanCat).
+        if entry['id'] not in self.status['unconfirmed']:
+            self.status['unconfirmed'].append(entry['id'])
+        self.publish(force=True, warning=warning)
+
+    def record(self, entry, sums):
+        self.rows = [r for r in self.rows if r['id'] != entry['id']] + [entry]
+        self.sha.update(sums)
+        self.write_meta()
+
+    def rollback(self, entry, sums):
+        if self.dest is None:
+            return
+        for rel in sums:
+            self.sha.pop(rel, None)
+            target = self.dest / rel
+            if target.exists():
+                self.status['bytes'] -= target.stat().st_size
+                target.unlink()
+        self.rows = [r for r in self.rows if r['id'] != entry['id']]
+        for leftover in self.dest.rglob('*.copying'):
+            leftover.unlink()
+        self.write_meta()
+
+    def write_meta(self):
+        write_json(self.dest / 'manifest.json',
+                   dict(next_id=max((r['id'] for r in self.rows), default=0) + 1,
+                        episodes=self.rows, live_archive=True))
+        write_json(self.dest / 'SHA256.json', self.sha)
+
+    def run(self):
+        remote = None
+        backoff = 1
+        while not stop:
+            try:
+                if remote is None:
+                    peer = mounted_peer()
+                    if peer not in LOCAL_FOR_PEER:
+                        self.publish(force=True, state='waiting_storage', error='LubanCat 数据目录未挂载')
+                        time.sleep(3)
+                        continue
+                    remote = Remote(peer)
+                    self.note(event='connected', peer=peer, lowered=remote.hello.get('lowered'))
+                    self.publish(force=True, error=None, peer=peer)
+                    backoff = 1
+                snap = remote.rpc(op='snapshot')
+                work, backlog = self.eligible(snap)
+                self.publish(force=True, cat_free=snap['free'], cat_total=snap['total'],
+                             recording=snap['recording'], backlog_episodes=len(work), backlog_bytes=backlog,
+                             current=None, state='paused_recording' if snap['recording'] and work and self.o.rate_recording_mb_s <= 0
+                             else ('waiting' if not work else 'transferring'))
+                if not work:
+                    if self.o.once or (self.o.drain_when_parent_gone and self.parent_gone()):
+                        self.note(event='drained_exit')
+                        break
+                    time.sleep(self.o.poll_s)
+                    continue
+                key, entry, files, move = work[0]
+                try:
+                    self.move_episode(remote, key, entry, files, move)
+                except RemoteError as e:
+                    # e.g. the operator re-reviewed it or the file changed: retry with a new snapshot
+                    self.retry_after[key] = time.monotonic() + 30
+                    self.note(event='skip', id=entry['id'], reason=e.args[0])
+                    self.publish(force=True, error='第 %s 条暂缓：%s' % (key, e.args[0].get('error')))
+            except KeyboardInterrupt:
+                break
+            except Exception as e:
+                self.note(event='error', error='%s: %s' % (type(e).__name__, e))
+                self.publish(force=True, state='error', error=str(e), current=None)
+                if remote:
+                    remote.close()
+                remote = None
+                time.sleep(min(backoff, 30))
+                backoff *= 2
+        if remote:
+            remote.close()
+        for leftover in (self.dest.rglob('*.copying') if self.dest else ()):
+            leftover.unlink()
+        self.publish(force=True, state='stopped', current=None)
+
+    def parent_gone(self):
+        pid = self.o.parent_pid
+        if not pid:
+            return False
+        try:
+            os.kill(pid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+
+
+def main():
+    global STATE, KEY
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--settings', type=Path, help='live_archive.json in the app directory '
+                    '(a collector config.json with a "live_archive" section also works)')
+    ap.add_argument('--rate-mb-s', type=float)
+    ap.add_argument('--rate-recording-mb-s', type=float, help='0 = pause while recording (default)')
+    ap.add_argument('--quiet-s', type=float)
+    ap.add_argument('--poll-s', type=float)
+    ap.add_argument('--archive-root')
+    ap.add_argument('--key', type=Path, default=KEY, help=argparse.SUPPRESS)
+    ap.add_argument('--state-dir', type=Path, default=STATE, help=argparse.SUPPRESS)
+    ap.add_argument('--once', action='store_true', help='exit as soon as nothing is left to move')
+    ap.add_argument('--parent-pid', type=int, help='collector pid; after it exits, finish the backlog then exit')
+    o = ap.parse_args()
+    cfg = dict(DEFAULTS)
+    if o.settings and o.settings.exists():
+        loaded = json.loads(o.settings.read_text())
+        cfg.update(loaded.get('live_archive', loaded))
+    for k in DEFAULTS:
+        if getattr(o, k) is not None:
+            cfg[k] = getattr(o, k)
+    for k, v in cfg.items():
+        setattr(o, k, v)
+    o.drain_when_parent_gone = bool(o.parent_pid)
+    STATE, KEY = o.state_dir, o.key
+    STATE.mkdir(parents=True, exist_ok=True)
+    lock = (STATE / 'lock').open('a')
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print('live archive already running', file=sys.stderr)
+        return 3                      # the UI uses this to stop respawning
+    if not KEY.exists() or not KNOWN.exists():
+        write_json(STATE / 'status.json', dict(state='not_installed', updated=time.time(), pid=os.getpid(),
+                                               error='未安装归档钥匙（见 README 边录边传）'))
+        return 1
+    lower_self()
+
+    def on_signal(*_):
+        global stop
+        stop = True
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    Archiver(o).run()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -22,11 +22,13 @@ ARM 主机 (x86_64, Ubuntu 24.04/6.8)        LubanCat (RK3588, Ubuntu 22.04, 6.1
 |---|---|---|
 | `arm/piper_teleop_cat/` | ARM `~/piper_teleop_cat/` | 采集主程序 |
 | `arm/piper_teleop_cat_door/` | ARM `~/piper_teleop_cat_door/` | 开门 MIT 助力版（JointMitCtrl 偏离拉回力矩，保护范围与主程序相同），说明见其中 `README_MIT助力.txt` |
+| `arm/piper_live_archive/` | ARM `~/piper_live_archive/` | 边录边传：采集时把已审核数据搬到 ARM 并腾出 LubanCat 空间（见六） |
 | `arm/system-config/` | ARM `/` | systemd 单元、udev 规则、NetworkManager 配置、`/usr/local/sbin`、`/usr/local/libexec` |
 | `arm/desktop/` | ARM `~/桌面/` | 桌面启动器（两个采集程序的 `.desktop` 在各自程序目录里） |
 | `arm/local-bin/` | ARM `~/.local/bin/` | `open-lubancat-data`：在文件管理器里打开 LubanCat 数据目录 |
 | `arm/requirements.txt` | — | ARM venv 的 Python 依赖 |
 | `cat/piper_wired_node/` | LubanCat `/home/cat/piper_wired_node/` | 控制端点、相机采集、录制 |
+| `cat/piper_archive/` | LubanCat `/home/cat/piper_archive/` | 边录边传的 LubanCat 端（SSH 强制命令，只读发/校验后删） |
 | `cat/system-config/` | LubanCat `/` | systemd 单元与 drop-in、sysctl、NetworkManager、USB gadget、`/usr/local/sbin`、`/opt/piper-camera-monitor` |
 | `cat/uvc-driver/` | LubanCat | `piper_uvc` 内核模块：补丁、构建脚本、绑定服务 |
 | `cat/requirements-system.txt` | — | LubanCat 的系统包清单（不用 venv） |
@@ -51,6 +53,7 @@ ARM 主机 (x86_64, Ubuntu 24.04/6.8)        LubanCat (RK3588, Ubuntu 22.04, 6.1
 | 9 | 部署 `arm/system-config/`；**开了 Secure Boot 要加 `preempt=full`** | ARM | 四-5、四-6 |
 | 10 | 装桌面启动器 | ARM | 四-7 |
 | 11 | 逐项核对 | 两台 | 五 |
+| 12 | 装边录边传（可选，但强烈建议：eMMC 只有 58 G） | 两台 | 六-边录边传 |
 
 **接线**：主臂（示教臂）的 USB-CAN 适配器接 ARM，从臂的接 LubanCat；三台 D435i 接 LubanCat；
 ARM 与 LubanCat 之间接 USB（Type-C，走 gadget）或千兆网线。
@@ -415,22 +418,94 @@ chrt -p <上面那个 tid>                        # SCHED_FIFO|SCHED_RESET_ON_FO
 
 # 六、日常运行注意事项
 
-## 采集期间不要往外传数据
+## 一边采集一边往 ARM 传（边录边传）
 
-录制本身就是 ARM 通过 sshfs（`/mnt/piper_cat`）把 HDF5 写进 LubanCat 的 eMMC。
-**迁移数据如果也从 `/mnt/piper_cat` 读，就和录制抢同一条 sftp 通道和同一块 eMMC。**
-实测（迁 18 GB，piperusb0 约 45 MB/s）：
+`arm/piper_live_archive/` + `cat/piper_archive/`。采集程序启动时会自动拉起后台搬运进程，
+把**已审核**的 episode 从 LubanCat 搬到 ARM `~/采集数据归档/LubanCat_live_<时间>/`，
+搬完删 LubanCat 上的源文件，窗口底部有一行状态。LubanCat 的 eMMC 因此不会被录满。
 
-| episode | 迁移状态 | `frame_to_write_ms.p95` | 相机 |
-|---|---|---|---|
-| 760–761 | 未开始 | ~0.22 s | 正常 |
-| 762 | 刚开始 | 0.54 s | 正常 |
-| 763–778 | 进行中 | **1.1–1.9 s** | 763：三路**同时**各丢 1 帧 |
-| 784 起 | 已结束 | ~0.2 s | 正常 |
+**为什么这样写**（2026-12-08 的事故：边录边用 `migrate.py` 迁数据，763–778 条写盘 p95 从
+0.22 s 涨到 1.1–1.9 s，763 三路相机同时各丢 1 帧）：
 
-三路相机在约 12 ms 内同时丢帧、而用户态取帧（dq−cap）仍是正常的 32 ms，说明帧在 USB/UVC 层
-就没了，是整机受扰而不是某路相机坏。**正确做法：录完、审核完再迁。**
-Cat 的 sshd/sftp 允许跑在 CPU 0,1,3-7（含相机核 6/7），现有的 CPU 隔离挡不住它。
+| 事故脚本的做法 | 现在的做法 |
+|---|---|
+| 经 `/mnt/piper_cat` 读 = 和录制抢同一条 sftp 通道 | 另开一条 ssh 会话，强制命令只能跑 `archive_serve.py` |
+| 每个文件在 eMMC 上读两遍（传一遍 + 校验再读一遍） | 只读一遍：Cat 边读边算 SHA-256，ARM 对收到的字节再算一次 |
+| 读进 page cache，把相机进程的代码页挤出去 | `O_DIRECT`（退化时 `POSIX_FADV_DONTNEED`），不污染 page cache |
+| 普通优先级，可能落在相机核 6/7 | 服务端自己和它的 sshd 都降到 `SCHED_IDLE` + nice 19 + ionice idle，并绑到 CPU 0-1 |
+| 不限速、录制中照跑 | 默认 20 MB/s；只要 `raw/` 里有 `*.partial.hdf5`（正在录）就停，录完再等 `quiet_s` 秒 |
+
+**实测**（LubanCat 上另有一个 25 MB/s 的写盘负载模拟录制）：传输 20 MB/s 和 40 MB/s 两档，
+三路相机 `drops=0`，取帧间隔 max 33.5 ms（名义 33.3），dq−cap p99 32.1–32.4 ms、
+cap→写出 p99 39.8–40.9 ms，与不传数据时的基线一致；控制链路 ping 往返 avg 0.25 ms、max 1.0 ms。
+`*.partial.hdf5` 一出现，传输 3 秒内停住，删掉后 5 秒恢复。搬 1 GB 两端 SHA-256 全部一致。
+
+另外两处是为了不把这份安全性赌在"不会出意外"上：服务端的限速会**封顶欠账**
+（ARM 卡住几秒后不许用满速补回来，否则就是 12-08 那种 eMMC 猛读），客户端每次读都有超时
+（Cat 卡死时 sshd 照样回 keepalive，只有自己的超时能发现），ssh 的 stderr 写文件而不是没人读的管道。
+
+**搬运规则**（和 `migrate.py` 一致）：只搬 `accepted` / `retained_issues` / `discarded`；
+`pending` 且文件名带 `.aborted.` 的只拷不删；其它 `pending`、`writing`、任何有 `.partial.` 的条目都不动。
+
+**删源前** LubanCat 会复核三件事：manifest 条目没变且是终态、文件 stat 签名没变、
+ARM 报的 SHA-256 等于**本次会话读这个文件时**算出来的那个（两边都必须是真的摘要，
+缺字段一律拒绝——不然一条只发了 `op=delete` 的请求就能删掉从没传过的文件）。
+不符就拒绝，30 秒后重试，已拷到 ARM 的半成品回滚删掉。操作员在传输途中改审核结论也安全（已实测）。
+
+**删除结果未知时宁可留重复**：拒绝（`phase=precheck`，保证一个文件都没删）之外的任何情况——
+删到一半失败、链路断在回复之前——ARM 这份副本都**保留不删**，状态条上出现红色
+「⚠ N 条删除未确认」且不会自己消失，`log.jsonl` 里是 `delete_unconfirmed`（含已删掉哪几个文件）。
+重复可以人工删，两边都没了找不回来。实测：把 `discarded/` 设成只读让第二个文件删不掉，
+ARM 两个文件都在、告警挂住、同一条连接继续搬下一条。
+
+### 装
+```bash
+# ARM
+mkdir -p ~/piper_live_archive && cp arm/piper_live_archive/*.py ~/piper_live_archive/ && chmod 755 ~/piper_live_archive/*.py
+d=~/.config/piper-live-archive; mkdir -p $d && chmod 700 $d
+ssh-keygen -t ed25519 -N "" -C piper-live-archive@arm -f $d/id_ed25519
+k=$(ssh cat@192.168.56.1 'cat /etc/ssh/ssh_host_ed25519_key.pub' | cut -d" " -f1,2)   # 或在 Cat 上看
+printf '192.168.56.1 %s\n192.168.1.3 %s\n' "$k" "$k" > $d/known_hosts
+~/piper_live_archive/patch_live_archive.py ~/piper_teleop_cat --rate 20     # 改 teleop.py（留 .bak_prelivearchive）
+
+# LubanCat
+mkdir -p ~/piper_archive && cp cat/piper_archive/archive_serve.py ~/piper_archive/ && chmod 755 ~/piper_archive/archive_serve.py
+cp -p ~/.ssh/authorized_keys ~/.ssh/authorized_keys.bak_prelivearchive
+cat >> ~/.ssh/authorized_keys <<K
+restrict,from="192.168.1.1,192.168.56.100",command="/usr/bin/python3 -I /home/cat/piper_archive/archive_serve.py" <ARM 的 id_ed25519.pub>
+K
+```
+采集程序**重启后**生效。两条已有的 `command="internal-sftp"` 钥匙（录制用）不要动。
+
+### 调
+设置在**采集程序目录下的 `live_archive.json`**，不在 `config.json` 里——`teleop.py` 每次启动跟随都会重写 `config.json`。
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 关掉：`patch_live_archive.py ~/piper_teleop_cat --disable`，重启程序 |
+| `rate_mb_s` | `20` | 不录制时的上限。18 GB 约 15 分钟 |
+| `rate_recording_mb_s` | `0` | 正在录制时的上限，`0` = 完全停。实测 20 MB/s 边录边传也 0 丢帧，但默认保守取 0，只在条目之间的间隙搬 |
+| `quiet_s` | `5` | 录制结束后再等几秒才恢复 |
+| `archive_root` | `~/采集数据归档` | 归档根目录 |
+
+`enabled` / 限速改完**要重启采集程序**（文件只在启动时读一次）。
+
+采集程序这边是"出了事也不许影响采集"：`live_archive_ui.start/tick` 整体包了异常保护
+（`App.tick` 后面紧接着就是喂 0.6 s 控制看门狗的那行，不能被它带崩），拉起子进程放到单独线程里 fork，
+上一轮搬运还没结束就重启采集程序时（拿不到 flock，退出码 3）不会反复重拉。
+
+### 看
+- 采集窗口底部那行：状态、当前文件进度与速度、待传条数、已搬条数、LubanCat 剩余空间；
+- `~/.cache/piper-live-archive/status.json`（实时状态）、`log.jsonl`（每条搬了什么、跳过了什么）;
+- 归档目录里 `manifest.json`（已搬条目）、`SHA256.json`（每个文件的校验和）。
+
+关掉采集窗口后，搬运进程会把剩下的队列传完再自己退出（`--parent-pid`）。
+手工跑一趟（采集程序没开时）：`~/piper_live_archive/live_archive.py --settings ~/piper_teleop_cat/live_archive.json --once`。
+停采后一次性全量迁移仍可以用 skill `piper-cat-data-transfer` 里的 `migrate.py`，两者不要同时跑。
+
+### 还是不要做的事
+录制中用文件管理器 / `cp` / `rsync` 直接从 `/mnt/piper_cat` 往外拖数据——那条路就是录制自己的 sftp 通道，
+正是 2026-12-08 掉帧的原因。手工删 LubanCat 上的数据也不要，交给校验通过后的删除。
 
 ## LubanCat 的时钟是错的
 
