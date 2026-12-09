@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="can0", ATTRS{serial}=="0034001C4648570C20303731", TAG+="systemd", ENV{SYSTEMD_WANTS}+="piper-leader-can-up.service"

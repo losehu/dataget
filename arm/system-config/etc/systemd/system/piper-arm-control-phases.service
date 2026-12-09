@@ -1,0 +1,14 @@
+[Unit]
+Description=PiPER passive ARM control process scheduling stages
+
+[Service]
+ExecStart=/usr/bin/python3 -u /usr/local/libexec/piper-camera-monitor/arm_cycle_sched.py --worker /home/arm/piper_teleop_cat/logs/control-timing.worker.json --phase-log /home/arm/piper_teleop_cat/logs/control-timing.jsonl --output /var/log/piper-camera-monitor/arm-scheduler/production.jsonl
+Restart=on-failure
+RestartSec=3
+Nice=15
+CPUWeight=20
+IOWeight=20
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

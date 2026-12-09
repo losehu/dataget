@@ -1,0 +1,15 @@
+[Unit]
+Description=PiPER passive ARM control packet timing
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u /usr/local/libexec/piper-camera-monitor/control_wire.py arm /home/arm/piper_teleop_cat/network.json
+Restart=on-failure
+RestartSec=3
+Nice=15
+CPUWeight=20
+IOWeight=20
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

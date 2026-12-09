@@ -1,0 +1,19 @@
+# ARM 采集程序的 Python 依赖（venv: ~/piper_teleop_cat/.venv-py310，Python 3.10.12）
+# 建环境：
+#   python3.10 -m venv ~/piper_teleop_cat/.venv-py310
+#   ~/piper_teleop_cat/.venv-py310/bin/pip install -r arm/requirements.txt
+# 另外需要系统包 python3-tk（Tk 界面，pip 装不了）：sudo apt install python3-tk
+#
+# pyrealsense2 只用来读 D435i 的序列号/标定做身份核对，不走它取流。
+# 装不上时可以先不装，程序会退回 tools/realsense_sdk/（见 README「构建产物」）。
+h5py==3.11.0
+msgpack==1.1.1
+numpy==1.24.4
+opencv-python-headless==4.11.0.86
+packaging==26.2
+pillow==10.4.0
+piper_sdk==0.7.0a1
+pyrealsense2==2.55.1.6486
+python-can==4.5.0
+typing_extensions==4.13.2
+wrapt==1.17.3

@@ -1,250 +1,499 @@
 # PiPER 遥操数据采集：ARM + LubanCat
 
-PiPER 机械臂遥操数据采集系统的代码与部署配置。
+PiPER 机械臂遥操数据采集系统的**全部源码与系统配置**。按本文从零装一套新的
+ARM + LubanCat，就能复现现在这套在跑的采集链路（含实时调度、中断绑核、相机驱动与硬件编码）。
 
 ```
-ARM 主机 (x86, RTX 5090)                LubanCat (RK3588, Ubuntu 22.04, 6.1.84)
-├─ 采集界面 teleop.py (Tk)              ├─ wired_node.py      控制端点：UDP→CAN，从臂反馈→UDP
-├─ 120 Hz 控制循环 control.py           ├─ preview_service.py 3×D435i 720p 采集 + 预览
-├─ can0 主臂 (gs_usb)                   ├─ recorder.py        HDF5 本地录制到 eMMC
-└─ piperusb0 (rndis_host) ── USB ──→    └─ usb0 (dwc3 gadget, RNDIS)
+ARM 主机 (x86_64, Ubuntu 24.04/6.8)        LubanCat (RK3588, Ubuntu 22.04, 6.1.84)
+├─ 采集界面 teleop.py (Tk)                 ├─ wired_node.py      控制端点：UDP→CAN，从臂反馈→UDP
+├─ 120 Hz 控制循环 control.py              ├─ preview_service.py 3×D435i 720p 采集 + 预览
+├─ can0 主臂 (gs_usb)                      ├─ v4l2_capture       取帧 + RK3588 硬件 JPEG
+├─ /mnt/piper_cat (sshfs) ← 录制写入       ├─ recorder.py        HDF5 落盘到 eMMC
+└─ piperusb0 192.168.56.100 ── USB ──→     └─ usb0 192.168.56.1 (dwc3 gadget, RNDIS)
+                              或网线 ──→      eth1 192.168.1.3  (ARM 侧 eno1 192.168.1.1)
 ```
 
-| 目录 | 部署位置 |
-|---|---|
-| `arm/piper_teleop_cat/` | ARM `~/piper_teleop_cat/` |
-| `arm/piper_teleop_cat_door/` | ARM `~/piper_teleop_cat_door/`：开门 MIT 助力版（JointMitCtrl + 偏离拉回力矩，保护范围不变），说明见其中 `README_MIT助力.txt` |
-| `cat/piper_wired_node/` | LubanCat `/home/cat/piper_wired_node/` |
-| `cat/system-config/` | LubanCat 根目录 `/`（systemd 单元与 drop-in、sysctl、`/usr/local/sbin` 脚本） |
-| `arm/system-config/` | ARM 根目录 `/`（systemd 单元、`/usr/local/sbin` 脚本） |
-| `cat/uvc-driver/` | LubanCat `piper_uvc` 内核模块：补丁、构建脚本、绑定服务 |
+两条链路只能二选一，由两端配置里的 `connection_profile` 指定（`usb_rndis` / `ethernet`），
+不会自动切换。固定 IP 和网口名写死在 `transport_profiles.py` 里，两端必须对得上。
+
+## 仓库目录
+
+| 目录 | 部署位置 | 内容 |
+|---|---|---|
+| `arm/piper_teleop_cat/` | ARM `~/piper_teleop_cat/` | 采集主程序 |
+| `arm/piper_teleop_cat_door/` | ARM `~/piper_teleop_cat_door/` | 开门 MIT 助力版（JointMitCtrl 偏离拉回力矩，保护范围与主程序相同），说明见其中 `README_MIT助力.txt` |
+| `arm/system-config/` | ARM `/` | systemd 单元、udev 规则、NetworkManager 配置、`/usr/local/sbin`、`/usr/local/libexec` |
+| `arm/desktop/` | ARM `~/桌面/` | 桌面启动器（两个采集程序的 `.desktop` 在各自程序目录里） |
+| `arm/local-bin/` | ARM `~/.local/bin/` | `open-lubancat-data`：在文件管理器里打开 LubanCat 数据目录 |
+| `arm/requirements.txt` | — | ARM venv 的 Python 依赖 |
+| `cat/piper_wired_node/` | LubanCat `/home/cat/piper_wired_node/` | 控制端点、相机采集、录制 |
+| `cat/system-config/` | LubanCat `/` | systemd 单元与 drop-in、sysctl、NetworkManager、USB gadget、`/usr/local/sbin`、`/opt/piper-camera-monitor` |
+| `cat/uvc-driver/` | LubanCat | `piper_uvc` 内核模块：补丁、构建脚本、绑定服务 |
+| `cat/requirements-system.txt` | — | LubanCat 的系统包清单（不用 venv） |
 
 ---
 
-## 不入库的部分：换机部署前必须准备
+# 一、部署顺序
 
-仓库里是全部源码和系统配置。下面这些**不在仓库里**，新装一套时要另外准备。
+换一套新机器时照这个顺序走。**每一步做完立刻跑它的核对命令**——这套系统少装一个单元
+不会报错，只会在几十条数据之后偶尔冒一条质检异常，很难回头查。
 
-### 1. `link.key`：ARM↔LubanCat 链路 HMAC 密钥（必需）
+| # | 做什么 | 在哪 | 章节 |
+|---|---|---|---|
+| 1 | 生成 `link.key`，两端放同一份 | 两台 | 二-1 |
+| 2 | 装系统包、配网络（RNDIS gadget / 网线） | LubanCat | 三-1、三-2 |
+| 3 | 编译安装 `piper_uvc` 驱动 | LubanCat | 三-3 |
+| 4 | 编译 `v4l2_capture` | LubanCat | 三-4 |
+| 5 | 拷 `cat/piper_wired_node/` 到 `/home/cat/`，改 `network.json` | LubanCat | 三-5 |
+| 6 | 部署 `cat/system-config/`，重启 | LubanCat | 三-6 |
+| 7 | 建 Python 环境，拷 `arm/piper_teleop_cat*/` 到 `~/`，改 `config.json` | ARM | 四-1、四-3 |
+| 8 | 配网络、CAN、`/etc/piper-cat/` | ARM | 四-2、四-4 |
+| 9 | 部署 `arm/system-config/`；**开了 Secure Boot 要加 `preempt=full`** | ARM | 四-5、四-6 |
+| 10 | 装桌面启动器 | ARM | 四-7 |
+| 11 | 逐项核对 | 两台 | 五 |
 
-32 字节随机数，两端必须是同一份，分别放在各自的程序目录下。生成一次、两边拷同一份：
+**接线**：主臂（示教臂）的 USB-CAN 适配器接 ARM，从臂的接 LubanCat；三台 D435i 接 LubanCat；
+ARM 与 LubanCat 之间接 USB（Type-C，走 gadget）或千兆网线。
+
+---
+
+# 二、部署前要自己准备的东西（不在仓库里）
+
+## 1. `link.key`：ARM↔LubanCat 链路 HMAC 密钥（必需）
+
+32 字节随机数，两端必须是同一份，分别放在各自的程序目录下：
 
 ```sh
 head -c 32 /dev/urandom > link.key
 chmod 600 link.key
-# 放到 ARM ~/piper_teleop_cat/link.key 和 LubanCat /home/cat/piper_wired_node/link.key
+# 拷到 ARM  ~/piper_teleop_cat/link.key（开门版同目录也放一份）
+# 拷到 Cat  /home/cat/piper_wired_node/link.key
 ```
 
 长度不是 32 字节会直接报 `Invalid link key`（`wired_common.key_bytes`）。
 
-### 2. `piper_uvc`：加深 USB 接收队列的 UVC 驱动（必需，源码已入库）
+## 2. ARM `/etc/piper-cat/`：数据盘挂载凭据（必需，权限 700）
 
-`piper-cat-video.service.d/80-require-patched-uvc.conf` 设了 `PIPER_RGB_DRIVER=piper_uvc`，
-`wired_video_node.factory_identities()` 会等三台相机的 `:1.3`（RGB）接口都绑定到这个驱动才继续，
-否则报"等待 LubanCat 相机绑定修复驱动超时"。
+`piper-cat-storage-launch` 读这三个文件，每套设备各自生成：
 
-**它是什么**：LubanCat 内核自带的 `uvcvideo` 驱动改名而来，只改了两处实质内容：
+| 文件 | 内容 | 怎么来 |
+|---|---|---|
+| `storage_key` | 挂 LubanCat 数据目录用的 SSH 私钥 | `ssh-keygen -t ed25519 -f storage_key -N ""`，公钥追加到 Cat 的 `~cat/.ssh/authorized_keys` |
+| `storage_known_hosts` | 对应的 LubanCat 主机公钥 | `ssh-keyscan 192.168.56.1 > storage_known_hosts` |
+| `storage_transport` | 当前链路（`ethernet` / `usb_rndis`） | 由 `piper-cat-storage-transport` 自动写入 |
 
-- 720p30 的 USB 接收队列从默认 5 个 URB 加深到 17 个。三路 720p30 的 D435i RGB 流
-  挂在同一个 RK3588 xHCI 控制器上，URB 回收一旦晚一点就会丢帧；其余采集模式仍用默认深度。
-- 只绑定 D435i 的 RGB 控制接口（`8086:0b3a`，接口 3），并且不注册模块别名，
-  所以其他 UVC 设备照常由内核自带的 `uvcvideo` 驱动。
-
-**源码与构建**：`cat/uvc-driver/`。补丁是针对 LubanCat 内核某个固定 commit 的 12 个上游文件，
-构建脚本会按 sha256 校验后再打补丁，确保上游文件没有悄悄变动。
-
-```sh
-cd cat/uvc-driver && ./build_piper_uvc.sh      # 产出 build/piper_uvc.ko
-```
-
-下载上游源码需要外网，LubanCat 本机没有外网：可以在有外网的机器上先跑一次、
-把 `cat/uvc-driver/upstream/` 整个拷到 LubanCat，再在 LubanCat 上编译（需要对应内核头）。
-安装步骤写在脚本开头的注释里。
-
-`cameras.json` 是运行时状态不是配置：`camera_bindings.py` 自己探测端口、角色、序列号和
-设备号后写入，所以不入库。
-
-不想用它时，把那个 drop-in 删掉即可退回内核自带的 `uvcvideo`（相机识别会走通用路径，
-但 720p 三路同时采集可能重新出现丢帧）。
-
-### 3. ARM `/etc/piper-cat/`：数据盘挂载凭据（必需）
-
-`piper-cat-storage-launch` 读取这三个文件，都是每套设备各自生成，不入库：
-
-| 文件 | 内容 |
-|---|---|
-| `storage_key` | 挂载 LubanCat 数据目录用的 SSH 私钥 |
-| `storage_known_hosts` | 对应的 LubanCat 主机公钥 |
-| `storage_transport` | 当前链路（`ethernet` / `usb_rndis`），由 `piper-cat-storage-transport` 写入 |
-
-### 4. 构建产物（可重建，不入库）
+## 3. 构建产物（可重建，所以不入库）
 
 | 产物 | 重建方式 |
 |---|---|
 | LubanCat `v4l2_capture` | `cat/piper_wired_node/build_v4l2_capture.sh` |
-| `tools/realsense_sdk/` | 按 `tools/realsense_sdk_wheel.json` 的 URL 下载 wheel（校验 sha256），再跑 `tools/unpack_realsense_sdk.py` |
-| ARM Python 环境 | `/home/arm/piper_teleop/.venv-py310`，依赖清单尚未记录；至少需要 numpy、h5py、Pillow、python-can、tkinter |
+| LubanCat `/opt/piper-cat-rgb-uvc/piper_uvc.ko` | `cat/uvc-driver/build_piper_uvc.sh` |
+| LubanCat `/opt/piper-camera-monitor/{usb_status,uvc-work}` | `cat/system-config/opt/piper-camera-monitor/src/build.sh` |
+| ARM `tools/realsense_sdk/` | 按 `tools/realsense_sdk_wheel.json` 的 URL 下载 wheel（校验 sha256），再跑 `tools/unpack_realsense_sdk.py` |
+| ARM venv `~/piper_teleop_cat/.venv-py310` | `arm/requirements.txt` |
 
-### 5. 诊断监控（可选，采集本身不依赖）
+`cameras.json` 也不入库：它是运行时状态不是配置，`camera_bindings.py` 自己探测端口、角色、
+序列号和设备号后写进去。
 
-排查掉帧和控制延迟时用的被动监控不在本仓库：LubanCat `/opt/piper-camera-monitor/`
-（`piper-cat-camera-monitor.service`），ARM `/usr/local/libexec/piper-camera-monitor/`
-（`piper-camera-monitor-arm`、`piper-control-wire`、`piper-arm-control-phases` 三个服务）。
+---
+
+# 三、LubanCat 部署
+
+## 1. 系统包
+
+见 `cat/requirements-system.txt`。要点：**不用 venv，全部跑系统 python3**（3.10.12）；
+**不装 h5py**（`native_hdf5.py` 用 ctypes 直接调系统 `libhdf5_serial.so.103`）。
+
+```sh
+sudo apt install python3-numpy python3-pil python3-msgpack \
+                 build-essential librockchip-mpp-dev linux-headers-$(uname -r)
+```
+
+不要用 pip 升级 numpy/pillow/msgpack：系统 python 的包被换掉会连带影响相机服务。
+
+## 2. 网络：USB gadget 与网线
+
+USB 侧 `usb0` 由 Rockchip 自带的 `usbdevice.service` 创建，模式取决于
+`/etc/init.d/.usb_config`，内容必须是 `usb_rndis_en`（仓库里有一份）。
+两个固定 IP 用 NetworkManager keyfile 配置：
+
+```sh
+sudo cp cat/system-config/etc/init.d/.usb_config /etc/init.d/.usb_config
+sudo cp "cat/system-config/etc/NetworkManager/system-connections/Piper ARM Ethernet.nmconnection" \
+        "cat/system-config/etc/NetworkManager/system-connections/Piper ARM USB RNDIS.nmconnection" \
+        /etc/NetworkManager/system-connections/
+sudo chmod 600 "/etc/NetworkManager/system-connections/Piper ARM Ethernet.nmconnection" \
+               "/etc/NetworkManager/system-connections/Piper ARM USB RNDIS.nmconnection"
+sudo systemctl restart NetworkManager
+```
+
+`chmod 600` 不能省，NetworkManager 会拒绝读权限过宽的 keyfile。网口名不一样时改
+`interface-name=`（eth1 / usb0），IP 要和 `transport_profiles.py` 里的一致。
+
+## 3. `piper_uvc`：加深 USB 接收队列的 UVC 驱动（必需）
+
+`piper-cat-video.service.d/80-require-patched-uvc.conf` 设了 `PIPER_RGB_DRIVER=piper_uvc`，
+`wired_video_node.factory_identities()` 要等三台相机的 `:1.3`（RGB）接口都绑到这个驱动才继续，
+否则报「等待 LubanCat 相机绑定修复驱动超时」。
+
+**它改了什么**：从 LubanCat 内核自带的 `uvcvideo` 改名而来，只有两处实质修改——
+
+- 720p30 的 USB 接收队列从默认 5 个 URB 加深到 17 个。三路 720p30 的 D435i RGB 流挂在同一个
+  RK3588 xHCI 控制器上，URB 回收晚一点就丢帧；其余采集模式仍用默认深度。
+- 只绑定 D435i 的 RGB 控制接口（`8086:0b3a`，接口 3），并且不注册模块别名，
+  所以其他 UVC 设备照常由内核自带的 `uvcvideo` 接管。
+
+```sh
+cd cat/uvc-driver && ./build_piper_uvc.sh      # 产出 build/piper_uvc.ko，安装步骤见脚本开头注释
+```
+
+补丁是针对 LubanCat 内核某个固定 commit 的 12 个上游文件，构建脚本先按 sha256 校验再打补丁。
+**下载上游源码需要外网，LubanCat 本机没有**：先在有外网的机器上跑一次，把
+`cat/uvc-driver/upstream/` 整个拷过去，再在 LubanCat 上编译（需要对应内核头）。
+
+`piper-cat-rgb-uvc.service` 负责开机加载 `.ko` 并把三个 RGB 接口从 `uvcvideo` 解绑、重绑到它。
+
+不想用它时删掉那个 drop-in 即可退回自带 `uvcvideo`（相机能识别，但三路 720p 同时采集会重新丢帧）。
+
+## 4. `v4l2_capture`：取帧 + 硬件 JPEG
+
+```sh
+cd /home/cat/piper_wired_node && ./build_v4l2_capture.sh
+```
+
+编完要在 **ARM 界面关闭的状态下**重启 `piper-cat-video`，这样它的代码页才会被重新 mlock。
+启动日志里出现 `output=jpeg95-rk3588-hardware` 表示走的是 RK3588 硬件编码器；
+设 `PIPER_JPEG_ENCODER=software` 可强制回退到 libjpeg（CPU 从约 0.6 ms/帧涨到约 8 ms/帧）。
+
+## 5. 程序目录
+
+```sh
+rsync -a cat/piper_wired_node/ cat@<cat-ip>:/home/cat/piper_wired_node/
+```
+
+然后改 `/home/cat/piper_wired_node/network.json`：
+
+- `can_serial`：从臂 USB-CAN 适配器的序列号（**换适配器必须改**）
+- `connection_profile`：`usb_rndis` 或 `ethernet`，要和 ARM 侧一致
+
+接口名不持久（只插一个适配器时它就是 `can0`），所以用 `piper-wired-can-up.py` 按序列号
+把它改名成 `piper_can`，1 Mbps。
+
+## 6. `cat/system-config/`：调度与中断配置
+
+```sh
+sudo cp -r cat/system-config/etc/* /etc/
+sudo cp -r cat/system-config/opt/* /opt/
+sudo cp cat/system-config/usr/local/sbin/* /usr/local/sbin/
+sudo chmod 755 /usr/local/sbin/piper-cat-* /usr/local/sbin/piper-wired-can-up.py
+sudo sh /opt/piper-camera-monitor/src/build.sh     # 诊断监控的两个小工具
+sudo systemctl daemon-reload
+sudo sysctl --system
+sudo systemctl enable --now piper-cat-camera-irq piper-cat-net-irq
+sudo systemctl enable --now piper-cat-node piper-cat-video piper-cat-rgb-uvc
+sudo reboot        # system.conf.d 的 CPUAffinity 要重启后才对所有进程生效
+```
+
+装进去的东西（每条在解决什么，见第八章）：
+
+| 文件 | 作用 |
+|---|---|
+| `piper-cat-node.service` + `90-control-cores.conf` | 控制端点；主进程独占 CPU2 并由 `piper-cat-node-rt` 设成 SCHED_FIFO 40，看门狗子进程放 CPU3 |
+| `piper-cat-video.service` + 三个 drop-in | 相机服务；固定在 A76 大核 `CPUAffinity=4 5 6 7`，`LimitMEMLOCK=infinity`，要求 `piper_uvc` |
+| `piper-cat-camera-irq.service` | 相机 xHCI 中断固定到 CPU6 |
+| `piper-cat-net-irq.service` | dwc3 中断移到 CPU3、mmc0 移到 CPU1、unbound workqueue cpumask 设为 `f3` |
+| `system.conf.d/90-piper-control-cpu.conf` | systemd 默认 `CPUAffinity=0 1 3-7`，把其余进程挡在 CPU2 之外 |
+| `sysctl.d/90-piper-capture.conf` | `vm.swappiness=10`、`vm.min_free_kbytes=65536`、`vm.watermark_scale_factor=100` |
+| `piper-cat-rgb-uvc.service` | 加载 `piper_uvc.ko` 并重绑三个 RGB 接口 |
+
+## 7. 诊断监控（可选，采集本身不依赖）
+
+`/opt/piper-camera-monitor/` + `piper-cat-camera-monitor.service`、`piper-cat-control-phases.service`、
+`piper-control-wire.service`。排查掉帧和控制延迟时用，被动采样，不参与采集。
+两个 C 小工具（`usb_status`、`uvc-work`）用 `src/build.sh` 编。
+
+**采集期间最好把它停掉**：它调用的 `ss -Htin` 会在内核里遍历 TCP 表，正是历史上压住实时
+控制线程的原因之一（ARM 侧靠 `preempt=full` 解决，见第八章）。
+
 每条录制的质检 `*.quality.json` 由 `recorder.inspect_quality()` 生成，与这些工具无关。
 
 ---
 
-## 2026-12-03 掉帧 / 控制延迟排查与修复
+# 四、ARM 部署
 
-整条采集链路一共查出 4 个问题，修复后相机不再掉帧，控制间隔和命令往返也都稳定在低位。
-
-### 1. 录制开始时三路相机同时卡顿（Python 全量 GC）
-
-- **现象**：开始录制的瞬间，三路相机同时出现约 40 ms 的到达间隔。
-- **原因**：一次完整的 Python GC 在 A55 小核上要约 43 ms。期间所有读帧线程都拿不到 GIL。
-- **修复**：
-  - `preview_service.py`：进入服务循环前先 `gc.collect(); gc.freeze()`，把启动期创建的对象移出 GC 扫描范围。
-  - `recorder.py`：每条录完、文件关闭后，在已知的空闲时刻主动执行一次 `gc.collect()`，不让 GC 落到下一次 START 上。
-
-### 2. 录制中三路相机偶发同时卡 40–120 ms（page cache 挤掉代码页）
-
-- **现象**：录制过程中三路相机会同时卡住 40–120 ms，而这时 CPU 是空闲的。
-- **原因**：录制以约 25 MB/s 的速度往 eMMC 写 HDF5，写过的数据页留在 page cache 里，会把 python、libjpeg、libc 的代码页挤出内存。下一帧再执行到这些代码时触发 major fault，只能排在 eMMC 写队列后面等。证据：`workingset_refault_file` 高达 278 万，allocstall 112 次。
-- **修复**：
-  - `recorder.py` 新增 `_sync_episode_file()`：每秒 fsync 之后用 `POSIX_FADV_DONTNEED` 丢掉已经落盘的页。
-  - `preview_service.py`：`mlockall`，并把 `v4l2_capture`、libjpeg、libc、ld.so 的代码页 mmap 后 mlock，共约 2 MB。
-  - systemd drop-in：`LimitMEMLOCK=infinity`；相机服务固定在 A76 大核 `CPUAffinity=4 5 6 7`。
-  - sysctl：`vm.swappiness=10`、`vm.min_free_kbytes=65536`、`vm.watermark_scale_factor=100`。
-  - 相机 xHCI 中断固定到 CPU6（`piper-cat-camera-irq.service`）。
-- **结果**：连续 12 次 300 秒 720p 压测全部 0 间隔、0 漏帧；refault 从每次数万降到 12 次合计约 80。
-
-### 3. 控制命令到 LubanCat 被延迟 10–27 ms（eMMC 写派发压住 USB 网卡收包）
-
-- **现象**：质检报"控制样本间隔异常"。ARM 侧抓包确认命令按时发出，LubanCat 侧抓包却晚 12–20 ms 才收到；回程正常。
-- **原因**：内核是 `CONFIG_PREEMPT_VOLUNTARY`，并且没有编进 `PREEMPT_DYNAMIC`，不支持在内核态抢占。
-  - 录制写盘时，`kworker/0:1H` 在 CPU0 上连续派发 512 KB 的 eMMC 写请求达 10 ms 以上。
-  - USB 网卡（dwc3）的中断线程虽然是 SCHED_FIFO 50，也在 CPU0 上，被唤醒后 need-resched 一直置位，却抢不进去。
-  - ftrace 记录：dwc3 硬中断在 t=14.06 ms 到达，中断线程到 t=24.10 ms 才运行。
-- **修复**（`piper-cat-net-irq.service`）：
-  - dwc3 中断移到 CPU3。
-  - mmc0 中断移到 CPU1。
-  - unbound workqueue 的 cpumask 设为 `f3`，不进 CPU2/3。
-- **结果**：用 25 MB/s 写盘加每秒 fsync 模拟录制，同时跑 200 Hz 探测包。超过 9 ms 的到达间隔从 16 次（5 分钟）降到 0 次（10 分钟，约 12 万包）。
-
-### 4. LubanCat 控制端点被唤醒后排队 7–10 ms；ARM 控制线程抢不到 GIL
-
-- **LubanCat 侧**
-  - **原因**：`wired_node` 是普通优先级。被唤醒时，同核上的 `camera_bindings.py watch` 正在内核态连续跑约 9 ms，无法被抢占，`wired_node` 只能等它让出。
-  - **修复**：
-    - `wired_node` 主进程独占 CPU2，并设为 SCHED_FIFO 40（`piper-cat-node-rt`，由 drop-in 的 `ExecStartPost` 调用）。
-    - 看门狗子进程放 CPU3：它和主进程共用 `state.lock`，同核会被实时主进程饿死，造成优先级反转。
-    - systemd 默认 `CPUAffinity=0 1 3-7`，其余用户进程和可迁移的内核线程都不进 CPU2。
-- **ARM 侧**
-  - **原因**：`tracking_check` 只需约 1 ms CPU，墙钟却达 13–17 ms，期间主动让出 CPU 28–45 次。这是 GIL 车队效应：`switchinterval=1 ms` 时，控制线程每次被界面或预览线程抢走 GIL，都要等满 1 ms 才能强制拿回来。
-  - **修复**：`teleop.py` 中 `sys.setswitchinterval(.0001)`。
-  - **基准**：同样的模拟负载下，控制计算的最坏墙钟从 21 ms 降到 8.6 ms，超过 10 ms 的次数从 389 次降到 0。
-
-### 修复后实测（真实采集界面，跟随中，每条 60 秒）
-
-| 条目 | 质检问题 | 控制间隔最大 | ACK 往返最大 | 相机间隔 / 漏帧 | 帧延迟最大 |
-|---|---|---|---|---|---|
-| 506 | 无 | 9.43 ms | 4.94 ms | 0 / 0 | 62.1 ms |
-| 507 | 无 | 9.91 ms | 2.93 ms | 0 / 0 | 51.1 ms |
-| 508 | 无 | 9.28 ms | 3.51 ms | 0 / 0 | 52.1 ms |
-| 509 | 无 | 9.18 ms | 3.29 ms | 0 / 0 | 49.9 ms |
-| 510 | 无 | 10.74 ms | 5.22 ms | 0 / 0 | 47.1 ms |
-| 511 | 无 | 8.99 ms | 2.99 ms | 0 / 0 | 51.5 ms |
-
-修复前：控制间隔最大 14–24 ms，ACK 往返最大 12–22 ms；生产录制中约 3% 的条目报"控制样本间隔异常"，约 1/14 的条目出现相机掉帧。
-
-相机帧延迟的下限约 41 ms：UVC 时间戳取的是一帧的第一个包，这里包含整帧 USB 传输的约 32 ms，再加上约 9 ms 的 JPEG 编码。
-
-## 2026-12-04 相机读取 GIL 争用；JPEG 改用 RK3588 硬件编码器
-
-### 5. 偶发相机到达间隔（Python 读帧线程抢 GIL）
-
-- **现象**：连录 20 条中出现 1 次两路相机同时有到达间隔，帧延迟最大 79–84 ms。
-- **原因**：`preview_service` 里三个读管道线程、录制线程和预览线程共用一把 GIL，默认切换间隔是 5 ms。管道只有 64 KiB，只装得下 1/4 帧 720p JPEG，所以每帧要读 4–5 次，每次都要重新抢 GIL。读得慢时管道写满，编码进程就被堵住。
-- **修复**：`sys.setswitchinterval(.0005)`；用 `F_SETPIPE_SZ` 把编码输出管道加大到 1 MiB。
-- **结果**：真实界面连录 20×60 秒，0 到达间隔，帧延迟最大 44–64 ms。写管道阶段 p99.9 从 7.7 ms 降到 2.3 ms。
-
-### 6. JPEG：去掉 RGB 来回转换，改用硬件编码器（MPP）
-
-- **原流程**：YUYV（BT.601 有限范围）→ RGB → libjpeg 再转回 YCbCr，q95，每帧约 9.3 ms，三路合计约占 0.7 个 A76 核。
-- **新流程**（`v4l2_capture.c`）：
-  - 从驱动缓冲区拷出时，用 NEON 一步把有限范围扩展到 JFIF 全范围，直接写进硬件编码器的输入缓冲区。数值与原流程经 RGB 中转后得到的一致。
-  - 由 RK3588 JPEG 编码器（`jpege-core`，经 MPP）用 q95 编码，三路相机各占一个硬件核。
-  - 如果硬件不可用、出错或超时，自动改用 libjpeg，同样直接输入 YCbCr。设置 `PIPER_JPEG_ENCODER=software` 可以强制使用软件编码。
-  - 启动日志中 `output=jpeg95-rk3588-hardware` 表示正在使用硬件编码。
-- **实测**（720p，每帧）：
-
-  | | 拷贝＋范围扩展 | 编码 | CPU |
-  |---|---|---|---|
-  | 原 RGB + libjpeg | — | 约 9.3 ms | 约 9 ms |
-  | libjpeg 直接输入 YCbCr | 0.6 ms | 7.4–7.9 ms | 约 8 ms |
-  | 硬件 MPP | 0.6 ms | 6.9 ms（纯硬件 6.4 ms） | 约 0.6 ms |
-
-- **画质**：量化表与原流程相同（q95），色度采样都是 4:2:0。解码后与原流程平均相差 0.5 个灰阶，99.9% 的像素相差 ≤3，没有色偏。相对源图的 PSNR 为 48.3–49.0 dB（原流程 49.0–49.9 dB），文件大 1.3%。
-- **硬件频率上限**：设备树要求 594 MHz，但时钟链路是 `aclk_jpeg_encoderN ← aclk_vdpu_low_root`（只能在 400M/200M/100M/24M 之间选择）`← clk_400m_src = GPLL/3 = 396 MHz`。`clk_400m_src` 同时给中心/顶层总线、PMU、NPU、VOP、CSI 供时钟，不能为编码器单独提频。
-- **构建**：在 LubanCat 上运行 `cat/piper_wired_node/build_v4l2_capture.sh`（说明见脚本开头），然后在 ARM 界面关闭时重启 `piper-cat-video`。
-- **结果**（真实界面连录 20×60 秒）：0 到达间隔，帧延迟最大 41–47 ms。拍摄到写完的总延迟 p50 / p99.9 / 最大为 39.5 / 41.1 / 43.9 ms，硬件编码前是 41.3 / 48.4 / 57.9 ms。
-
-### 7. ARM 控制周期偶发 15–16 ms：GIL 交接顺序；内核态任务压住实时线程
-
-- **A. 开始录制那一刻抢 GIL**
-  - **现象**：按 Return 开始录制时，有一次控制周期达到 16.3 ms。
-  - **原因**：界面主线程、预览接收线程、ACK 线程和控制线程按 0.1 ms 的间隔轮流持有 GIL，控制线程 1.9 ms 的计算被拉长到 9 ms。
-  - **修复**：控制线程和 ACK 线程启动时调用 `control_timing.request_realtime()`，把自己的线程号登记到 `/dev/shm/piper-rt-threads/`。root 服务 `piper-arm-rt` 把它们设为 SCHED_FIFO 20 / 19，并加上 reset-on-fork，让它们创建的子线程保持普通优先级。只处理 arm 用户 `teleop.py` 进程中登记过的线程。Linux 释放 GIL 时会优先唤醒实时线程。
-  - **基准**：模拟开始录制时的负载，控制一步的 p99 从 11.7 ms 降到 6.8 ms，超过 10 ms 的次数从 64–79 次降到 0–1 次。
-  - 线程名会被子线程继承，所以按线程号登记，不靠线程名识别。
-- **B. 实时线程被唤醒后上不了 CPU**
-  - **现象**：录制中有一次控制周期 15.5 ms，质检报"控制样本间隔异常"。
-  - **原因**：控制线程被准时唤醒，但所在 CPU 上正在运行诊断监控 `monitor.py` 调用的 `ss -Htin`，它在内核里遍历 TCP 表。内核处于 voluntary 抢占模式，实时线程只能等它让出 CPU，累计晚了约 7 ms。
-  - **修复**：ARM 内核（Ubuntu 6.8）带有 `PREEMPT_DYNAMIC`，由 `piper-arm-preempt.service` 开机时切到 `full` 抢占模式。
-  - **实测**（同一 CPU 上 nice 10 的 `ss` 连续运行，测 SCHED_FIFO 线程每 1 ms 唤醒一次的延迟）：voluntary 下 p99 1.8 ms、最大 2.6 ms；full 下 p99 16 µs、最大 43 µs。
-  - LubanCat 的内核没有 `PREEMPT_DYNAMIC`，所以那边用独占 CPU 的方式解决（见第 4 节）。
-
-### 2026-12-04 最终验证（真实界面，跟随中，连录 20×60 秒，ep608–627）
-
-全部配置生效后：20 条质检全部无问题；三路相机 0 到达间隔、0 漏帧，帧延迟最大 41.9–46.1 ms；控制间隔最大 8.8–10.5 ms（阈值 15 ms）；ACK 往返最大 2.5–4.8 ms；ARM 慢周期触发跟踪（>15 ms）全程 0 次。
-
----
-
-## 部署 `cat/system-config/` 到 LubanCat
+## 1. Python 环境
 
 ```sh
-sudo cp -r cat/system-config/etc/* /etc/
-sudo cp cat/system-config/usr/local/sbin/* /usr/local/sbin/
-sudo chmod 755 /usr/local/sbin/piper-cat-* /usr/local/sbin/piper-wired-can-up.py
+sudo apt install python3.10 python3.10-venv python3-tk sshfs
+python3.10 -m venv ~/piper_teleop_cat/.venv-py310
+~/piper_teleop_cat/.venv-py310/bin/pip install -r arm/requirements.txt
+```
+
+`python3-tk` 必须用系统包（pip 装不了）。开门版共用主程序的 venv。
+
+## 2. 网络
+
+```sh
+sudo cp arm/system-config/etc/NetworkManager/system-connections/piper-direct-rndis.nmconnection \
+        /etc/NetworkManager/system-connections/
+sudo chmod 600 /etc/NetworkManager/system-connections/piper-direct-rndis.nmconnection
+sudo cp arm/system-config/etc/udev/rules.d/70-piper-cat-rndis.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+sudo systemctl restart NetworkManager
+```
+
+`70-piper-cat-rndis.rules` 按 **LubanCat gadget 的 USB 序列号**把网口改名成 `piperusb0`：
+
+```
+ACTION=="add", SUBSYSTEM=="net", ATTRS{idVendor}=="2207", ATTRS{idProduct}=="0019", \
+  ATTRS{serial}=="fb9ecc9d8a464705", NAME="piperusb0"
+```
+
+**换 LubanCat 必须改这里的 serial**，否则网口不会改名、`validate_arm_device()` 会报
+「连接方式与固定 IP / 网口不匹配」。新机器的序列号：
+`udevadm info -a /sys/class/net/<新网口> | grep serial`。
+
+走网线时，ARM 侧网口名必须是 `transport_profiles.py` 里写死的 `eno1`、IP `192.168.1.1`。
+网卡名不一样（例如 `enp128s31f6`）就改 `transport_profiles.py`，或用 udev 规则改名。
+
+## 3. 程序目录
+
+```sh
+rsync -a arm/piper_teleop_cat/      arm@<arm-ip>:~/piper_teleop_cat/
+rsync -a arm/piper_teleop_cat_door/ arm@<arm-ip>:~/piper_teleop_cat_door/
+```
+
+改 `~/piper_teleop_cat/config.json`：`adapter_serials`（主臂适配器）、`remote_adapter_serial`
+（从臂适配器，要和 Cat 的 `network.json` 一致）、`data_root`。
+改 `network.json` 的 `connection_profile`，和 Cat 保持一致。
+
+> `teleop.py` 每次「启动跟随」都会重写 `config.json`，所以开门版的 MIT 参数单独放在
+> `mit_assist.json` / `mit_assist_filtered.json`（每次启动跟随重新读，改完不用重启程序）。
+
+## 4. CAN
+
+```sh
+sudo cp arm/system-config/etc/udev/rules.d/9*-piper-*-can.rules /etc/udev/rules.d/
+sudo install -m 755 arm/system-config/usr/local/libexec/piper-calibration-can0-up.py /usr/local/libexec/
+sudo install -m 755 arm/system-config/usr/local/libexec/piper-follower-can-up /usr/local/libexec/
+sudo cp arm/system-config/etc/systemd/system/piper-leader-can-up.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo sysctl --system
-sudo systemctl enable --now piper-cat-camera-irq piper-cat-net-irq
-sudo systemctl enable --now piper-cat-node piper-cat-video
-sudo reboot   # system.conf.d 的 CPUAffinity 需要重启后才对所有进程生效
+sudo systemctl enable --now piper-leader-can-up
 ```
 
-检查是否生效：
+`piper-leader-can-up` 按序列号认主臂适配器并把它拉成 1 Mbps 的 `can0`，**只配置接口，不发任何
+机器人命令**。`piper-follower-can-up` / `90-piper-follower-can.rules` 是给本机直连从臂（`can1`）
+用的，纯遥操采集不需要。
 
-```sh
-grep -E "dwc3|mmc0|xhci" /proc/interrupts      # 计数应分别落在 CPU3 / CPU1 / CPU6
-chrt -p $(systemctl show -p MainPID --value piper-cat-node)    # 应为 SCHED_FIFO 40
-journalctl -u piper-cat-video -b | grep "memory locked"
-```
-
-## 部署 `arm/system-config/` 到 ARM
+## 5. `arm/system-config/`：实时调度
 
 ```sh
 sudo install -m 755 arm/system-config/usr/local/sbin/* /usr/local/sbin/
 sudo install -m 644 arm/system-config/etc/systemd/system/*.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now piper-arm-rt piper-arm-preempt piper-cat-storage
+sudo systemctl enable --now piper-arm-rt
+sudo systemctl enable --now piper-arm-preempt      # 见下一节：Secure Boot 机器这条会失败
+sudo systemctl enable --now piper-cat-storage      # 需要先准备好 /etc/piper-cat/（二-2）
 ```
 
-`piper-cat-storage` 还需要先准备好 `/etc/piper-cat/`（见上文"不入库的部分"第 3 节）。
+- `piper-arm-rt`：读 `/dev/shm/piper-rt-threads/` 里程序自己登记的线程号，把控制线程和 ACK 线程
+  设成 SCHED_FIFO 20 / 19（带 reset-on-fork），并清理失效登记。**只处理 arm 用户 `teleop.py`
+  进程里登记过的线程。**
+- `piper-arm-preempt`：开机把内核抢占模式切到 `full`。
+- `piper-cat-storage`：按当前链路把 Cat 的数据目录 sshfs 挂到 `/mnt/piper_cat`。
+- `piper-camera-monitor-arm` / `piper-control-wire` / `piper-arm-control-phases`：可选的诊断监控，
+  和 Cat 侧那套对应，采集本身不依赖。
 
-检查是否生效（采集界面启动跟随后）：
+> **这三条 `enable --now` 要分开写、分别确认。** 写成一条时，中间任何一个失败（Secure Boot 下
+> `piper-arm-preempt` 必然失败）会让后面的被跳过，而且事后没有任何报错——症状只是几十条数据里
+> 偶尔一条 `控制样本间隔异常`。
+
+## 6. 开了 Secure Boot 的机器：`piper-arm-preempt` 会失败，改用启动参数
+
+`piper-arm-preempt` 靠 `echo full > /sys/kernel/debug/sched/preempt` 切换抢占模式。
+**Secure Boot 会把内核 lockdown 打到 `integrity`，debugfs 连读都不允许**，于是
+`systemctl enable --now` 报 `... failed because the control process exited with error code`，
+`sudo cat /sys/kernel/debug/sched/preempt` 报「不允许的操作」(EPERM)。
+
+先确认是不是这个原因：
 
 ```sh
-sudo cat /sys/kernel/debug/sched/preempt     # 应为 "none voluntary (full)"
-journalctl -u piper-arm-rt -n 2              # control / ack 线程 -> SCHED_FIFO 20 / 19
+cat /sys/kernel/security/lockdown     # 出现 [integrity] 或 [confidentiality] 就是
+mokutil --sb-state                    # SecureBoot enabled
 ```
+
+是的话改走 GRUB 启动参数——lockdown 管不着启动参数：
+
+```sh
+sudo sed -i 's/\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 preempt=full"/' /etc/default/grub
+grep GRUB_CMDLINE_LINUX_DEFAULT /etc/default/grub    # 确认只多了 preempt=full 再继续
+sudo update-grub
+sudo systemctl disable piper-arm-preempt             # 启动参数接管后它就多余了，留着每次开机报失败
+sudo reboot
+grep -o 'preempt=full' /proc/cmdline                 # 重启后必须有输出
+```
+
+**只装 `piper-arm-rt` 不切 full 是不够的**：实时控制线程若被唤醒在正跑长内核路径的 CPU 上，
+voluntary 模式下仍要排队（实测唤醒延迟 voluntary p99 1.8 ms / max 2.6 ms，
+full p99 16 µs / max 43 µs），表现为偶尔一条 16 ms 左右的 `控制样本间隔异常`。
+
+## 7. 桌面启动器
+
+```sh
+cp arm/desktop/*.desktop ~/桌面/
+cp arm/piper_teleop_cat/Piper-LubanCat.desktop ~/桌面/
+cp arm/piper_teleop_cat_door/*.desktop ~/桌面/
+install -m 755 arm/local-bin/open-lubancat-data ~/.local/bin/
+chmod +x ~/桌面/*.desktop
+```
+
+两个采集程序共用 `/home/arm/piper_teleop_cat/.app.lock`，**同时只能打开一个**。
+
+---
+
+# 五、装完必须逐项核对
+
+少装一个单元**不会有任何报错**，所以这一步不能省。两台都跑一遍，每条都要对上。
+
+## LubanCat
+
+```sh
+systemctl is-active piper-cat-camera-irq piper-cat-net-irq piper-cat-node \
+                    piper-cat-video piper-cat-rgb-uvc
+grep -E "dwc3|mmc0|xhci" /proc/interrupts                      # 计数分别落在 CPU3 / CPU1 / CPU6
+chrt -p $(systemctl show -p MainPID --value piper-cat-node)    # SCHED_FIFO 40
+journalctl -u piper-cat-video -b | grep "memory locked"
+journalctl -u piper-cat-video -b | grep -o 'output=jpeg95-rk3588-hardware' | head -1  # 必须有
+lsusb -t | grep -c piper_uvc                                   # 三路 RGB 都绑上了，应 ≥ 3
+ip -4 addr show usb0                                           # 192.168.56.1/24
+```
+
+`V4L2 capture started` 后面跟着 8 条 `Rejected frame ... bytes=0` 是**正常的**：那是启动时
+队列里的 8 个空缓冲，之后就正常出帧，不要当成相机坏了。
+
+## ARM
+
+```sh
+systemctl is-active piper-arm-rt piper-cat-storage piper-leader-can-up
+grep -o 'preempt=full' /proc/cmdline    # Secure Boot 机器必须有；否则 sudo cat /sys/kernel/debug/sched/preempt 应显示 (full)
+mountpoint /mnt/piper_cat               # 数据盘已挂上
+ip -4 addr show piperusb0               # 192.168.56.100/24
+ip -d link show can0 | grep -o 'bitrate 1000000'
+ls /dev/shm/piper-rt-threads/ | wc -l   # 平时应接近 0；堆了一堆就是 piper-arm-rt 没在跑
+```
+
+**启动跟随后**再核对一次，这才真正证明 RT 生效：
+
+```sh
+journalctl -u piper-arm-rt -n 2 --no-pager   # 应出现 "control thread <tid> ... -> SCHED_FIFO 20"
+chrt -p <上面那个 tid>                        # SCHED_FIFO|SCHED_RESET_ON_FORK，优先级 20
+```
+
+> **漏装 `piper-arm-rt` 长什么样**：程序照常跑、没有任何报错，`control.py` 每次启动跟随都老实
+> 把线程登记到 `/dev/shm/piper-rt-threads/`，但没人消费，登记文件越堆越多（陈旧 tid 一直留着）；
+> 唯一症状是几十条 episode 里偶尔一条 `控制样本间隔异常 1 次（最大 17.84 ms，阈值 15.00 ms）`，
+> 相机数据完全正常。`piper-arm-rt` 正常工作时会自己清理失效登记，所以那个目录堆文件 = 漏装了。
+
+## 质检怎么算正常
+
+录几条 60 秒的，看 `*.quality.json`（或采集界面日志）：
+
+| 字段 | 正常值 |
+|---|---|
+| `control_interval_ms.max` | < 15 ms（阈值）；装好 RT + `preempt=full` 后实测 8.8–10.5 ms |
+| `control_timing_gaps` | 0 |
+| 三路 `capture_gaps` / `arrival_gaps` / `device_frames_skipped` | 全 0 |
+| `measured_fps` | ≈ 29.9–30.0 |
+| `frame_to_write_ms.p95` | ≈ 0.2 s |
+| 帧延迟（拍摄→写完）最大 | 41–47 ms |
+| ACK 往返最大 | 2.5–5 ms |
+
+帧延迟下限约 41 ms 是物理的：UVC 时间戳取一帧的第一个包，含整帧 USB 传输约 32 ms，
+再加硬件 JPEG 编码约 7 ms。
+
+---
+
+# 六、日常运行注意事项
+
+## 采集期间不要往外传数据
+
+录制本身就是 ARM 通过 sshfs（`/mnt/piper_cat`）把 HDF5 写进 LubanCat 的 eMMC。
+**迁移数据如果也从 `/mnt/piper_cat` 读，就和录制抢同一条 sftp 通道和同一块 eMMC。**
+实测（迁 18 GB，piperusb0 约 45 MB/s）：
+
+| episode | 迁移状态 | `frame_to_write_ms.p95` | 相机 |
+|---|---|---|---|
+| 760–761 | 未开始 | ~0.22 s | 正常 |
+| 762 | 刚开始 | 0.54 s | 正常 |
+| 763–778 | 进行中 | **1.1–1.9 s** | 763：三路**同时**各丢 1 帧 |
+| 784 起 | 已结束 | ~0.2 s | 正常 |
+
+三路相机在约 12 ms 内同时丢帧、而用户态取帧（dq−cap）仍是正常的 32 ms，说明帧在 USB/UVC 层
+就没了，是整机受扰而不是某路相机坏。**正确做法：录完、审核完再迁。**
+Cat 的 sshd/sftp 允许跑在 CPU 0,1,3-7（含相机核 6/7），现有的 CPU 隔离挡不住它。
+
+## LubanCat 的时钟是错的
+
+没有 RTC 也没有外网对时，开机后系统时间可能差好几天（实测差过 10 天）。对日志时要用两边的
+`date +%s.%N` 现算偏移，不能直接比文件时间戳。录制数据本身用单调时钟加链路时钟同步
+（`ClockMap`，实测不确定度 0.8 ms），不受影响。
+
+## 主臂平时不广播
+
+主臂只有在程序发了「恢复零力拖动」之后才会往 CAN 上发关节数据。
+**所以 `candump can0` 没输出不等于主臂坏了**，用只读的固件查询确认它活着：
+`hardware.query_firmware('can0')` 有回复就是好的（正常回 `Piper_L_MC30AHS-V1.9` 之类）。
+
+## 相机心跳在「还没开始跟随」时是阵发的
+
+`require_capture()`（= `capture_snapshot(wait_for_refresh=False)`）要求心跳年龄 ≤ 200 ms
+（`CAPTURE_MAX_AGE`）且**一次都不容错**。跟随/录制中这是成立的——帧在以 30 Hz 被消耗，心跳很紧。
+但**相机管线还是冷的时候，心跳一阵一阵**：实测 p50 60 ms、**p95 315 ms、max 371 ms**，
+严格门限对单样本拒绝率约 24%（连查 497 次失败 249 次）；同期链路完全正常
+（时钟不确定度 0.81 ms、RTT 0.69 ms、丢包 0）。
+
+**写新功能时注意**：跟随开始前的等待循环（规划、等操作员确认——这些阶段机械臂没使能也不动）
+如果每 20 ms 查一次严格门限，连查 10 秒就是 500 次机会，几乎必然误报
+「LubanCat 相机状态未及时刷新」。这类**非运动**等待要容忍短暂抖动（例如连续 1.5 秒不恢复才报错），
+**运动相关的调用点必须保持严格门限不变**。
+
+---
+
+# 七、常见报错对照
+
+| 报错 | 真正原因 | 怎么办 |
+|---|---|---|
+| `can0 CAN 总线处于异常状态，请先检查连接后重新启动 CAN 接口` | 主臂没应答，CAN 控制器重发到 `tx_error_count` 128 进了 ERROR-PASSIVE；之后每次启动都卡在 `check_interfaces()` 的 `state != ERROR-ACTIVE` 检查上，空总线自己恢复不了 | 先查主臂供电 / CAN 线 / 急停，再重置接口（重插适配器或 `systemctl restart piper-leader-can-up`） |
+| `can0 在线查询超过 500 ms 无回复，停止保护` | 同上，主臂不在总线上 | 同上 |
+| `LubanCat 本地采集状态未就绪` | `link.last_status['acquisition']` 还是空的，或两端 `connection_profile` 不一致 | 确认两端一致（`ethernet` / `usb_rndis`）；刚连上时等采集起来再按 |
+| `LubanCat 相机状态未及时刷新：camX（20x ms）` | 心跳门限卡在边界 | 见六-4 |
+| `控制样本间隔异常 N 次（最大 >15 ms）` | `piper-arm-rt` 没装 / 没跑，或内核抢占不是 full | 见五-ARM |
+| `等待 LubanCat 相机绑定修复驱动超时` | `piper_uvc` 没编译 / 没绑上 | 见三-3 |
+| `USB-CAN 序列号不匹配，拒绝控制` | 换了适配器没改配置 | 改 ARM `config.json` / Cat `network.json` 里的序列号 |
+| `连接方式与固定 IP / 网口不匹配` | 网口名或 IP 和 `transport_profiles.py` 对不上 | 见四-2 |
+| `Invalid link key` | 两端 `link.key` 不同，或长度不是 32 字节 | 见二-1 |
+
+---
+
+# 八、这些系统配置各自在解决什么
+
+上面每一项调度 / 中断配置都对应一个实测过的掉帧或延迟原因。**不要因为「看起来是调优」就省掉**
+——少一项的表现不是报错，而是几十条数据里偶尔坏一条。
+
+| 配置 | 不装会怎样 | 原因 | 装了之后 |
+|---|---|---|---|
+| `preview_service.py` 里 `gc.freeze()`；`recorder.py` 录完主动 `gc.collect()` | 开始录制的瞬间三路相机同时卡约 40 ms | 一次完整 Python GC 在 A55 小核上要约 43 ms，期间所有读帧线程拿不到 GIL | GC 被挪到已知的空闲时刻 |
+| `recorder.py` 的 `POSIX_FADV_DONTNEED`；`preview_service` 的 `mlockall` + 锁 2 MB 代码页；`LimitMEMLOCK=infinity`；`vm.*` sysctl | 录制中三路相机同时卡 40–120 ms，而 CPU 空闲 | 以约 25 MB/s 写 HDF5，page cache 把 python / libjpeg / libc 的代码页挤出去，下一帧触发 major fault，只能排在 eMMC 写队列后面 | `workingset_refault_file` 从 278 万降到约 80；12×300 秒压测 0 间隔 0 漏帧 |
+| `piper-cat-net-irq`：dwc3→CPU3、mmc0→CPU1、workqueue cpumask `f3` | 控制命令到 LubanCat 晚 10–27 ms，质检报「控制样本间隔异常」 | Cat 内核是 `CONFIG_PREEMPT_VOLUNTARY` 且没编进 `PREEMPT_DYNAMIC`，内核态不可抢占；写盘时 `kworker/0:1H` 在 CPU0 连续派发 512 KB eMMC 写请求超过 10 ms，USB 网卡中断线程（SCHED_FIFO 50，同在 CPU0）抢不进去 | >9 ms 的到达间隔从 5 分钟 16 次降到 10 分钟 0 次（约 12 万包） |
+| `piper-cat-node` 独占 CPU2 + SCHED_FIFO 40；看门狗子进程放 CPU3；systemd `CPUAffinity=0 1 3-7` | 控制端点被唤醒后排队 7–10 ms | `wired_node` 原本是普通优先级，同核的 `camera_bindings.py watch` 在内核态连续跑约 9 ms 不可抢占。看门狗和主进程共用 `state.lock`，同核会被实时主进程饿死（优先级反转） | 排队消失 |
+| `teleop.py` 的 `sys.setswitchinterval(.0001)`（ARM） | 控制线程 1 ms 的计算墙钟拖到 13–17 ms | GIL 车队效应：默认切换间隔下，控制线程每次被界面 / 预览线程抢走 GIL 都要等满一个间隔才能强制拿回 | 最坏墙钟 21 ms → 8.6 ms，>10 ms 从 389 次降到 0 |
+| `preview_service` 的 `sys.setswitchinterval(.0005)` + `F_SETPIPE_SZ` 把编码输出管道加到 1 MiB（Cat） | 连录 20 条里 1 次两路相机同时有到达间隔，帧延迟最大 79–84 ms | 管道默认只有 64 KiB，装不下 1/4 帧 720p JPEG，每帧要读 4–5 次、每次重抢 GIL；读得慢时管道写满堵住编码进程 | 20×60 秒 0 到达间隔，写管道 p99.9 从 7.7 ms 降到 2.3 ms |
+| `v4l2_capture` 走 RK3588 MPP 硬件 JPEG | 三路编码占约 0.7 个 A76 核 | 原流程 YUYV→RGB→libjpeg 再转回 YCbCr，每帧约 9.3 ms | 每帧 6.9 ms、CPU 约 0.6 ms；画质同 q95（PSNR 48.3–49.0 dB，文件大 1.3%）；总延迟 p50/max 从 41.3/57.9 ms 降到 39.5/43.9 ms |
+| `piper_uvc`（URB 5→17） | 三路 720p30 同时采集时丢帧 | 三路挂同一个 xHCI 控制器，URB 回收晚一点就丢 | — |
+| `piper-arm-rt`（控制 / ACK 线程 SCHED_FIFO 20/19） | 按下开始录制时控制周期到 16.3 ms | 界面、预览、ACK、控制四个线程按 0.1 ms 轮流持有 GIL，控制线程 1.9 ms 的计算被拉到 9 ms。Linux 释放 GIL 时优先唤醒实时线程 | 控制一步 p99 11.7 ms → 6.8 ms，>10 ms 从 64–79 次降到 0–1 次 |
+| `preempt=full`（ARM） | 偶尔一条 15–16 ms 的「控制样本间隔异常」 | 实时线程被准时唤醒，但所在 CPU 正在内核里跑长路径（例如监控调的 `ss -Htin` 遍历 TCP 表），voluntary 模式下只能等它让出 | 唤醒延迟 p99 1.8 ms → 16 µs，max 2.6 ms → 43 µs |
+
+全部配置生效后的实测（真实界面、跟随中、连录 20×60 秒）：20 条质检全部无问题；三路相机
+0 到达间隔、0 漏帧，帧延迟最大 41.9–46.1 ms；控制间隔最大 8.8–10.5 ms；ACK 往返最大 2.5–4.8 ms。
+
+LubanCat 的内核没有 `PREEMPT_DYNAMIC`，切不了 full，所以那边改用独占 CPU + 中断绑核达到同样效果。

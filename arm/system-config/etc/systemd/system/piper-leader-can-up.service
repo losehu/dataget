@@ -1,0 +1,17 @@
+[Unit]
+Description=Initialize verified Piper leader CAN network (no robot commands)
+After=sys-subsystem-net-devices-can0.device
+BindsTo=sys-subsystem-net-devices-can0.device
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/piper-calibration-can0-up.py
+RemainAfterExit=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target sys-subsystem-net-devices-can0.device

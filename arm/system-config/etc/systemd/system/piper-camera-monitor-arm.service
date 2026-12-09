@@ -1,0 +1,14 @@
+[Unit]
+Description=Piper passive ARM camera status monitor
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/local/libexec/piper-camera-monitor/monitor.py arm
+Restart=on-failure
+RestartSec=3
+Nice=10
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

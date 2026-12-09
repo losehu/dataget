@@ -1,0 +1,21 @@
+# LubanCat 千兆网线直连 ARM。装到 /etc/NetworkManager/system-connections/，权限必须 600。
+# 对端 ARM 固定 192.168.1.1（见 arm/piper_teleop_cat/transport_profiles.py）。
+[connection]
+id=Piper ARM Ethernet
+uuid=0a1f6c52-4d2e-4b7a-9d31-7f0e2c5a1101
+type=ethernet
+interface-name=eth1
+autoconnect=true
+autoconnect-priority=999
+
+[ethernet]
+
+[ipv4]
+method=manual
+address1=192.168.1.3/24
+never-default=true
+
+[ipv6]
+method=link-local
+
+[proxy]

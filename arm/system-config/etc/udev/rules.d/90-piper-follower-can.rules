@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="can*", ATTRS{serial}=="002E00474648570C20303731", TAG+="systemd", ENV{SYSTEMD_WANTS}+="piper-follower-can-up.service"

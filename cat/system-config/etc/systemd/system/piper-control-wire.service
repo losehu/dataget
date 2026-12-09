@@ -1,0 +1,15 @@
+[Unit]
+Description=PiPER passive LubanCat control packet timing
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u /opt/piper-camera-monitor/control_wire.py cat /home/cat/piper_wired_node/network.json
+Restart=on-failure
+RestartSec=3
+Nice=15
+CPUWeight=20
+IOWeight=20
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
