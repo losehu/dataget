@@ -125,6 +125,13 @@ def main():
         status(state='transferring', moved=1)
         ui.tick(app2)
         ok &= check('exit code 3 -> no respawn', app2.live_archive['proc'] is None)
+        ok &= check('exit code 3 -> backs off ~60 s', app2.live_archive['next_start'] > time.monotonic() + 30)
+        # ... but once the lock frees up, this window must take over
+        app2.live_archive['next_start'] = 0
+        ui.tick(app2)
+        time.sleep(.5)
+        ok &= check('after the backoff it retries', app2.live_archive['proc'] is not None)
+
         app2.live_archive.update(proc=Done(1), next_start=0)
         ui.tick(app2)
         time.sleep(.5)

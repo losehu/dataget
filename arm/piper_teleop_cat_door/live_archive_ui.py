@@ -94,11 +94,13 @@ def _tick(app):
     if not state:
         return
     proc = state['proc']
-    if proc is not None and proc.poll() is not None and time.monotonic() > state['next_start']:
-        if proc.returncode == 3:
-            # Another archiver owns the lock (usually the previous session still draining
-            # its backlog). Leave it alone and keep showing its status.
+    if time.monotonic() > state['next_start'] and (proc is None or proc.poll() is not None):
+        if proc is not None and proc.returncode == 3:
+            # Another archiver owns the lock - usually the previous collector session still
+            # draining its backlog. Back off, but keep retrying: when that one finishes, this
+            # window must take over, or nothing archives for the rest of the session.
             state['proc'] = None
+            state['next_start'] = time.monotonic() + 60
         else:
             _spawn(app)                  # it exits by itself once the collector is gone
     if state['note']:
