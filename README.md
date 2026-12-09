@@ -20,11 +20,11 @@ ARM 主机 (x86_64, Ubuntu 24.04/6.8)        LubanCat (RK3588, Ubuntu 22.04, 6.1
 
 | 目录 | 部署位置 | 内容 |
 |---|---|---|
-| `arm/piper_teleop_cat/` | ARM `~/piper_teleop_cat/` | 采集主程序 |
-| `arm/piper_teleop_cat_door/` | ARM `~/piper_teleop_cat_door/` | 开门 MIT 助力版（JointMitCtrl 偏离拉回力矩，保护范围与主程序相同），说明见其中 `README_MIT助力.txt` |
+| `arm/piper_teleop_cat_door/` | ARM `~/piper_teleop_cat_door/` | **采集程序（当前在用的就是它）**：开门 MIT 助力版 + 从臂回零规划 + 边录边传状态条。说明见其中 `README_MIT助力.txt` |
+| `arm/piper_teleop_cat/` | ARM `~/piper_teleop_cat/` | **不是程序，只有共享配置**：`network.json`（开门版把 `transport_profiles.ROOT` 写死指到这里）、`network.arm.json`、RNDIS udev 规则。`link.key` 和 venv 也放这个目录，见二、四-1 |
 | `arm/piper_live_archive/` | ARM `~/piper_live_archive/` | 边录边传：采集时把已审核数据搬到 ARM 并腾出 LubanCat 空间（见六） |
 | `arm/system-config/` | ARM `/` | systemd 单元、udev 规则、NetworkManager 配置、`/usr/local/sbin`、`/usr/local/libexec` |
-| `arm/desktop/` | ARM `~/桌面/` | 桌面启动器（两个采集程序的 `.desktop` 在各自程序目录里） |
+| `arm/desktop/` | ARM `~/桌面/` | 桌面启动器（采集程序自己的 `.desktop` 在程序目录里） |
 | `arm/local-bin/` | ARM `~/.local/bin/` | `open-lubancat-data`：在文件管理器里打开 LubanCat 数据目录 |
 | `arm/requirements.txt` | — | ARM venv 的 Python 依赖 |
 | `cat/piper_wired_node/` | LubanCat `/home/cat/piper_wired_node/` | 控制端点、相机采集、录制 |
@@ -48,7 +48,7 @@ ARM 主机 (x86_64, Ubuntu 24.04/6.8)        LubanCat (RK3588, Ubuntu 22.04, 6.1
 | 4 | 编译 `v4l2_capture` | LubanCat | 三-4 |
 | 5 | 拷 `cat/piper_wired_node/` 到 `/home/cat/`，改 `network.json` | LubanCat | 三-5 |
 | 6 | 部署 `cat/system-config/`，重启 | LubanCat | 三-6 |
-| 7 | 建 Python 环境，拷 `arm/piper_teleop_cat*/` 到 `~/`，改 `config.json` | ARM | 四-1、四-3 |
+| 7 | 建 Python 环境，拷 `arm/piper_teleop_cat*/` 到 `~/`（程序在 `_door`，配置在另一个），改 `config.json` | ARM | 四-1、四-3 |
 | 8 | 配网络、CAN、`/etc/piper-cat/` | ARM | 四-2、四-4 |
 | 9 | 部署 `arm/system-config/`；**开了 Secure Boot 要加 `preempt=full`** | ARM | 四-5、四-6 |
 | 10 | 装桌面启动器 | ARM | 四-7 |
@@ -69,7 +69,7 @@ ARM 与 LubanCat 之间接 USB（Type-C，走 gadget）或千兆网线。
 ```sh
 head -c 32 /dev/urandom > link.key
 chmod 600 link.key
-# 拷到 ARM  ~/piper_teleop_cat/link.key（开门版同目录也放一份）
+# 拷到 ARM  ~/piper_teleop_cat/link.key（采集程序通过写死的 ROOT 读这里）
 # 拷到 Cat  /home/cat/piper_wired_node/link.key
 ```
 
@@ -262,16 +262,31 @@ ACTION=="add", SUBSYSTEM=="net", ATTRS{idVendor}=="2207", ATTRS{idProduct}=="001
 ## 3. 程序目录
 
 ```sh
-rsync -a arm/piper_teleop_cat/      arm@<arm-ip>:~/piper_teleop_cat/
-rsync -a arm/piper_teleop_cat_door/ arm@<arm-ip>:~/piper_teleop_cat_door/
+rsync -a arm/piper_teleop_cat/      arm@<arm-ip>:~/piper_teleop_cat/      # 只有共享配置，没有程序
+rsync -a arm/piper_teleop_cat_door/ arm@<arm-ip>:~/piper_teleop_cat_door/ # 采集程序本体
 ```
 
-改 `~/piper_teleop_cat/config.json`：`adapter_serials`（主臂适配器）、`remote_adapter_serial`
-（从臂适配器，要和 Cat 的 `network.json` 一致）、`data_root`。
-改 `network.json` 的 `connection_profile`，和 Cat 保持一致。
+**两个目录都要**：程序在 `piper_teleop_cat_door/`，但它共用 `piper_teleop_cat/` 里的
+`network.json`、`link.key` 和 venv——`transport_profiles.py` 里写死了
+`ROOT = Path('/home/arm/piper_teleop_cat')`，`start.sh` 用那边的 `.venv-py310` 和 `.app.lock`
+（所以同一台机器上两个采集窗口不会同时打开）。换路径的话这三处要一起改。
 
-> `teleop.py` 每次「启动跟随」都会重写 `config.json`，所以开门版的 MIT 参数单独放在
-> `mit_assist.json` / `mit_assist_filtered.json`（每次启动跟随重新读，改完不用重启程序）。
+改 `~/piper_teleop_cat_door/config.json`：`adapter_serials`（主臂适配器）、`remote_adapter_serial`
+（从臂适配器，要和 Cat 的 `network.json` 一致）、`data_root`。
+改 `~/piper_teleop_cat/network.json` 的 `connection_profile`，和 Cat 保持一致。
+`transport_profiles.py` 里两个 profile 的 `interface` 名（现在是 `enp128s31f6` / `piperusb0`）
+按本机网卡改。
+
+> `teleop.py` 每次「启动跟随」都会重写 `config.json`，所以这些东西都单独放文件：MIT 参数在
+> `mit_assist.json` / `mit_assist_filtered.json`（每次启动跟随重新读，改完不用重启），
+> 回零规划在 `home_plan.json`（同上），边录边传在 `live_archive.json`（只在启动时读一次）。
+
+**`robot_model/` 不在仓库里**（22 MB 的 URDF + 网格，属于本机 CAD 资产）。回零规划要用它：
+把 `x1w_piper_l_wedge_urdf.zip` 解压成 `~/piper_teleop_cat_door/robot_model/x1w_piper_l_model/`。
+没有它时把 `home_plan.json` 的 `enabled` 设成 `false`，其余功能照常。
+
+> `live_archive_ui.py` 是 `arm/piper_live_archive/live_archive_ui.py` 的副本，由
+> `patch_live_archive.py` 放进来并保持同步；`teleop.py` 里那 4 行调用也是它插的（见六-边录边传）。
 
 ## 4. CAN
 
@@ -344,13 +359,13 @@ full p99 16 µs / max 43 µs），表现为偶尔一条 16 ms 左右的 `控制�
 
 ```sh
 cp arm/desktop/*.desktop ~/桌面/
-cp arm/piper_teleop_cat/Piper-LubanCat.desktop ~/桌面/
-cp arm/piper_teleop_cat_door/*.desktop ~/桌面/
+cp arm/piper_teleop_cat_door/*.desktop ~/桌面/   # 采集程序本体 +「MIT调参」
 install -m 755 arm/local-bin/open-lubancat-data ~/.local/bin/
 chmod +x ~/桌面/*.desktop
 ```
 
-两个采集程序共用 `/home/arm/piper_teleop_cat/.app.lock`，**同时只能打开一个**。
+启动器走 `start.sh`，它对 `/home/arm/piper_teleop_cat/.app.lock` 上 flock，
+**同一台机器上只能开一个采集窗口**（这把锁故意放在共享目录，以后再加别的变体也互斥）。
 
 ---
 
@@ -466,7 +481,7 @@ d=~/.config/piper-live-archive; mkdir -p $d && chmod 700 $d
 ssh-keygen -t ed25519 -N "" -C piper-live-archive@arm -f $d/id_ed25519
 k=$(ssh cat@192.168.56.1 'cat /etc/ssh/ssh_host_ed25519_key.pub' | cut -d" " -f1,2)   # 或在 Cat 上看
 printf '192.168.56.1 %s\n192.168.1.3 %s\n' "$k" "$k" > $d/known_hosts
-~/piper_live_archive/patch_live_archive.py ~/piper_teleop_cat --rate 20     # 改 teleop.py（留 .bak_prelivearchive）
+~/piper_live_archive/patch_live_archive.py ~/piper_teleop_cat_door --rate 20   # 改 teleop.py（留 .bak_prelivearchive）
 
 # LubanCat
 mkdir -p ~/piper_archive && cp cat/piper_archive/archive_serve.py ~/piper_archive/ && chmod 755 ~/piper_archive/archive_serve.py
@@ -478,11 +493,11 @@ K
 采集程序**重启后**生效。两条已有的 `command="internal-sftp"` 钥匙（录制用）不要动。
 
 ### 调
-设置在**采集程序目录下的 `live_archive.json`**，不在 `config.json` 里——`teleop.py` 每次启动跟随都会重写 `config.json`。
+设置在**采集程序目录下的 `live_archive.json`**（即 `~/piper_teleop_cat_door/live_archive.json`），不在 `config.json` 里——`teleop.py` 每次启动跟随都会重写 `config.json`。
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `enabled` | `true` | 关掉：`patch_live_archive.py ~/piper_teleop_cat --disable`，重启程序 |
+| `enabled` | `true` | 关掉：`patch_live_archive.py ~/piper_teleop_cat_door --disable`，重启程序 |
 | `rate_mb_s` | `20` | 不录制时的上限。18 GB 约 15 分钟 |
 | `rate_recording_mb_s` | `0` | 正在录制时的上限，`0` = 完全停。实测 20 MB/s 边录边传也 0 丢帧，但默认保守取 0，只在条目之间的间隙搬 |
 | `quiet_s` | `5` | 录制结束后再等几秒才恢复 |
@@ -500,7 +515,7 @@ K
 - 归档目录里 `manifest.json`（已搬条目）、`SHA256.json`（每个文件的校验和）。
 
 关掉采集窗口后，搬运进程会把剩下的队列传完再自己退出（`--parent-pid`）。
-手工跑一趟（采集程序没开时）：`~/piper_live_archive/live_archive.py --settings ~/piper_teleop_cat/live_archive.json --once`。
+手工跑一趟（采集程序没开时）：`~/piper_live_archive/live_archive.py --settings ~/piper_teleop_cat_door/live_archive.json --once`。
 停采后一次性全量迁移仍可以用 skill `piper-cat-data-transfer` 里的 `migrate.py`，两者不要同时跑。
 
 ### 还是不要做的事

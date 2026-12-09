@@ -1,25 +1,4 @@
-# 链路 HMAC 密钥：每套设备各自生成，绝不入库
-link.key
-*.key
-
-# 运行数据与日志
-logs/
-backups/
-operations.jsonl
-*.hdf5
-*.status.json
-*.quality.json
-*.lock
-*.sock
-
-# 构建产物与第三方二进制
+arm/piper_teleop_cat_door/robot_model/
+arm/piper_teleop_cat_door/logs/
+arm/piper_teleop_cat_door/operations.jsonl
 __pycache__/
-*.pyc
-cat/piper_wired_node/v4l2_capture
-cat/piper_wired_node/tools/realsense_sdk/
-*.whl
-*.so
-*.so.debug
-
-# libjpeg headers unpacked for the LubanCat build
-cat/piper_wired_node/jpegdev/

@@ -1,0 +1,14 @@
+{
+  "enabled": false,
+  "joint_speed_deg_s": 20.0,
+  "joint_accel_deg_s2": 40.0,
+  "leader_speed_pct": 15,
+  "margin_m": 0.02,
+  "ground_margin_m": 0.03,
+  "guard_height_m": 0.15,
+  "max_tracking_error_deg": 8.0,
+  "max_start_drift_deg": 2.0,
+  "planning_timeout_s": 40.0,
+  "confirm_timeout_s": 180.0,
+  "_说明": "开门版回零规划。enabled=false 恢复原来的双臂 MOVE J 5%。每次开始跟随重新读取。从臂按确认的无碰撞轨迹以 joint_speed_deg_s 运动（跟随模式流式目标，偏离 max_tracking_error_deg 即阻尼停止）；主臂 MOVE J leader_speed_pct%（原来 5%）。margin_m=与车体/自身的安全距离，ground_margin_m=离地距离；最低点永远不低于 min(起点最低点, 地面+guard_height_m)。"
+}

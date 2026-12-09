@@ -63,3 +63,23 @@
 LubanCat 部署（已完成，cat/piper_wired_node/wired_node.py、wired_common.py 即当前运行版本）
   原程序发的帧行为不变；只是另外接受 MIT 模式帧/MIT 整批帧，转发 0x251-0x256，HELLO 带 mit_follow=True。
   更新：停止跟随 → 拷入两个文件 → sudo systemctl restart piper-cat-node。
+
+回零规划（2026-12-08 加，home_plan.json；enabled=false 即恢复原来的双臂 MOVE J 5%）
+  流程：点“回位并启动跟随” → 读从臂当前角度 → 按 robot_model/（X1W 楔形板 URDF）规划回零
+        （J1=-90°，其余 0°）→ 弹窗显示三视图 + 动画 → 人工点“确认，执行回零”后才复位、使能、运动。
+        确认前不发任何 CAN 指令；取消、超过 180 s 未确认、按 Esc 都不动。
+  规则：碰撞检查覆盖地面、车体全部碰撞体、机械臂自碰（腕部/夹爪/腕部相机 vs 底座/大臂），
+        与车体/自身安全距离 margin_m 2 cm，离地 ground_margin_m 3 cm；
+        “不往下探”：整条轨迹上手臂最低点不低于 min(起点最低点, 地面 + 15 cm)，抬起后也不再下沉；
+        先试关节直线，不行再试“先收臂 / 先转腕”等两段式，还不行用 RRT 自动搜索；结果再以 0.25° 步长复检。
+  执行：从臂用跟随模式 (0x151 [1,1,100,0xAD]) 流式发送轨迹点，关节最高 20°/s，加速度 40°/s²；
+        跟踪偏离 > 8°（max_tracking_error_deg）立即阻尼停止，碰到东西时会这样停。
+        主臂仍用 MOVE J，速度 leader_speed_pct = 15%（原来 5%），不做碰撞检查。
+        复位后从臂若比规划起点偏了 > 2°，重新规划并再次弹窗确认。
+  效果：今天 13 次真实“趴地”停止姿态全部规划成功（关节直线，约 9 s；原来约 19 s），
+        离地距离全程只增不减。随机姿态 98% 可规划；剩下的（从臂在侧面/后方贴着车体）会提示先手动抬起。
+  记录：logs/home_plans.jsonl（起点、路径、是否确认）、logs/home_plans/plan_*.png。
+  文件：home_planner.py   纯 numpy：URDF 解析、FK、碰撞、规划、绘图
+        home_dialog.py    确认窗口
+        test_home_offline.py  用模拟机械臂跑真实 home_arms：确认前不发帧、取消不动、卡住即停、速度 ≤ 20°/s
+  注意：URDF 中腿的姿态取自 cad_pose.yaml；实际车高/腿姿态不同时地面位置会有偏差，“不低于起点”规则仍然兜底。

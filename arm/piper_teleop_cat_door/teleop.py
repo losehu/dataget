@@ -22,10 +22,12 @@ from hardware import Cameras, CanReader, FramesUnavailable, arm_locks, check_int
 from recorder import Episode
 from library import Library
 from arm_view import ArmView
+from home_dialog import HomePlanDialog
 from wired_client import open_bus, get_link
 from collector_layout import build_collector_layout
 from camera_usb import require_usb3
 from storage import require_storage
+import live_archive_ui
 from camera_modes import MODES, selected_mode
 from transport_profiles import PROFILES, current_profile, label as transport_label
 from transport_switch import switch_idle, ensure_startup_connection
@@ -37,6 +39,7 @@ class App:
     def __init__(self, cfg, config_path, diagnostic_seconds=0):
         self.cfg, self.config_path = cfg, config_path
         self.control = None
+        self.home_dialog = None
         self.episode = None
         self.last_ep = None
         self.busy = False
@@ -95,6 +98,7 @@ class App:
         signal.signal(signal.SIGINT, lambda *a: self.stop_motion())
         signal.signal(signal.SIGTERM, lambda *a: self.close())
         signal.signal(signal.SIGHUP, lambda *a: self.close())
+        live_archive_ui.start(self)
         self.window.after(100, self.tick)
         if self.library and self.library.counts()['pending']:
             self.window.after(500, self.review_pending)
@@ -441,7 +445,9 @@ class App:
         except Exception as error:
             self.status.set('未启动：' + str(error))
             return
-        self.status.set('自动准备与双臂同时回位中：J1=-90°，其余0°。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。')
+        self.status.set('自动准备与双臂回位：先规划从臂回零轨迹并弹窗确认（确认前不使能、不动）。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。'
+                        if self.control.home_cfg.get('enabled') else
+                        '自动准备与双臂同时回位中：J1=-90°，其余0°。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。')
 
     def start_episode(self):
         if self.busy or self.diagnostic_seconds:
@@ -527,6 +533,7 @@ class App:
         # Schedule before a possible review dialog, so nested Tk event loops keep
         # the GUI heartbeat alive while the operator chooses keep/discard.
         self.window.after(100, self.tick)
+        live_archive_ui.tick(self)
         if self.switching_transport:
             return
         self.collect_while_idle()
@@ -541,6 +548,13 @@ class App:
                 self.network_status.set('%s连接异常：禁止跟随；%s' % (transport_label(),error))
         if self.control:
             self.control.ui_heartbeat.value = time.monotonic()
+            request = getattr(self.control, 'home_request', None)
+            if self.home_dialog is not None and (self.home_dialog.closed or self.home_dialog.request is not request
+                                                 or not self.control.thread.is_alive()):
+                self.home_dialog.close()
+                self.home_dialog = None
+            if request is not None and self.home_dialog is None and self.control.thread.is_alive():
+                self.home_dialog = HomePlanDialog(self, self.control, request)
             if not self.diagnostic_seconds:
                 active = self.control.thread.is_alive()
                 self.start_button.configure(state='disabled' if active else 'normal',
@@ -728,6 +742,7 @@ class App:
                 if self.episode.discard_requested:
                     self.library.decide(entry, False)
             self.library.close()
+        live_archive_ui.close(self)
         if self.cameras:self.cameras.close()
         self.leader.close()
         if self.follower:self.follower.close()
