@@ -557,6 +557,16 @@ K
 录制中用文件管理器 / `cp` / `rsync` 直接从 `/mnt/piper_cat` 往外拖数据——那条路就是录制自己的 sftp 通道，
 正是 2026-12-08 掉帧的原因。手工删 LubanCat 上的数据也不要，交给校验通过后的删除。
 
+## 手工成批迁移（LubanCat → ARM）：必须停采后再做
+
+边录边传负责日常搬运，不需要人工介入。只有在要**成批**搬历史数据、或边录边传出问题需要
+排查时，才用手工迁移 —— 这条路**必须停采集之后再做**：录制中迁移会让三路相机同时漏帧、
+写盘延迟从 ~0.2 s 涨到 1–2 s（2026-12-08 实测，也正是边录边传那套限速和暂停规则的由来）。
+
+流程、脚本（`migrate.py` / `connect.sh` / `check_capture.sh`）和排查方法见
+[`skills/piper-cat-data-transfer/SKILL.md`](skills/piper-cat-data-transfer/SKILL.md)
+（也是 Claude Code skill：复制到 `~/.claude/skills/piper-cat-data-transfer/` 即可用）。
+
 ## LubanCat 的时钟是错的
 
 没有 RTC 也没有外网对时，开机后系统时间可能差好几天（实测差过 10 天）。对日志时要用两边的
