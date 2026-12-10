@@ -86,12 +86,17 @@ def status(app):
 
 
 def quality_settings(app):
-    """录制时随 cfg 一起带给 recorder 的阈值（只进 cfg 的副本，不写 config.json）。"""
+    """录制时随 cfg 一起带给 recorder 的阈值（只进 cfg 的副本，不写 config.json）。
+
+    control_stream 也从这里带过去：它同时决定 ARM 和 LubanCat 两侧要不要写
+    control/base_cmd 这条 120 Hz 流（LubanCat 的 recorder 用的是录制请求里的 cfg）。
+    """
     try:
         state = getattr(app, 'base_feed', None)
         if not state:
             return {}
-        return {'base_command_max_age_s': float(state['cfg'].get('max_age_s') or .3)}
+        return {'base_command_max_age_s': float(state['cfg'].get('max_age_s') or .3),
+                'base_command_control_stream': bool(state['cfg'].get('control_stream'))}
     except Exception:                               # noqa: BLE001
         return {}
 

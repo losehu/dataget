@@ -1,6 +1,7 @@
 {
   "enabled": true,
   "require_for_record": true,
+  "control_stream": false,
   "max_age_s": 0.3,
   "stale_nan_s": 1.0,
   "future_slack_s": 0.25,
@@ -26,7 +27,8 @@
   },
   "_记录的是什么": "操作员的手柄指令 u = (x, y, yaw)，归一化到 [-1,1]，来自工控机 /galileo/joystick_data。不是实测速度，不是 m/s。本体收到的 velocity_commands = F(u)（死区→expo→scale→max_velocity→限加速度/jerk），这一步在机器人本体上做，ARM 侧不换算；把 u 原样当 /cmd_vel 发回去即与采集时对齐。",
   "_没有记录什么": "底盘实测速度（里程计）不在这条链路上，数据集里没有任何实测底盘速度列。",
-  "_写进 HDF5 的列": "每帧 base/command(float32[3]) + timing/base_command_monotonic(float64)；全速控制流 control/base_cmd + control/base_cmd_t。没有数据的帧写 NaN，年龄 = control_monotonic - base_command_monotonic。",
+  "_写进 HDF5 的列": "每帧 base/command(float32[3]) + timing/base_command_monotonic(float64)。没有数据的帧写 NaN，年龄 = control_monotonic - base_command_monotonic。control_stream=true 时额外写 120 Hz 的 control/base_cmd + control/base_cmd_t。",
+  "_control_stream 为什么默认 false": "开着的时候实测 LubanCat 的 RPC 应答尾部从 max 4.95 ms 涨到 24.78 ms，ARM 控制周期跟着晚同样多（max 10.77 → 25.15 ms，85 条里 11 条超 12 ms），还会把控制指令顶过 25 ms 时效门限、导致从臂拒绝指令而停止跟随。训练用的是每帧那列 base/command（和图像对齐的那个），这条全速流只是诊断用，不值这个代价。",
   "_链路": "ARM --USB RNDIS(piperusb0 192.168.56.100)--> LubanCat(usb0 192.168.56.1) --eth0 192.168.99.238--> 工控机 192.168.99.106。source_command 用 ~/.ssh/config-x1w-base 走这两跳受限 SSH，工控机侧跑只读的 x1w_joystick_feed.sh。两跳的 authorized_keys 都是 restrict + 固定 command，只能跑这一条只读链路。",
   "_source_command 和 source": "配了 source_command 就用它（原样 exec，不过 shell）；source.host 是旧的拼装方式，留空即不使用。",
   "_require_for_record": "true = 底盘数据没有或超过 max_age_s 时拒绝开始录制（和 require_storage / require_usb3 同一个位置、同一种表现），只拦录制，不影响跟随。采集程序每次启动会重起数据流，前几秒 state 不是 live，这期间按回车会被拦下。",

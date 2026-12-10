@@ -166,6 +166,7 @@ def recorder_checks(fresh):
     path = folder / 'episode_test.hdf5'
     episode = R.Episode.__new__(R.Episode)
     episode.raw = queue.Queue(maxsize=100000)
+    episode.cfg = {'base_command_control_stream': True}   # 这一段专门验证 120 Hz 流本身
     frames = control[::4]                          # 30 Hz 配对帧，120 Hz 控制流
     with R.h5py.File(path, 'x') as f:
         batch = R.FrameBatch()
@@ -230,6 +231,7 @@ def recorder_checks(fresh):
     plain = folder / 'episode_plain.hdf5'
     episode2 = R.Episode.__new__(R.Episode)
     episode2.raw = queue.Queue(maxsize=100000)
+    episode2.cfg = {}
     with R.h5py.File(plain, 'x') as f:
         batch = R.FrameBatch()
         for index, sample in enumerate(frames):
@@ -251,6 +253,38 @@ def recorder_checks(fresh):
         present += [key for key in R.BASE_COMMAND_ATTRS if f.attrs.get(key) is not None]
         check('未开启底盘采集时，HDF5 结构与原来一致（无 base 列、无 base 属性）',
               not present, str(present))
+
+    # 默认（control_stream=false）：保留每帧那列，不写 120 Hz 全速流。
+    # 全速流会把 LubanCat 的 RPC 应答尾部推到 ~25 ms，顶过控制指令的 25 ms 时效门限。
+    lean = folder / 'episode_lean.hdf5'
+    episode3 = R.Episode.__new__(R.Episode)
+    episode3.raw = queue.Queue(maxsize=100000)
+    episode3.cfg = {}                              # 没有 base_command_control_stream = 默认关
+    with R.h5py.File(lean, 'x') as f:
+        batch = R.FrameBatch()
+        for index, sample in enumerate(frames):
+            batch.append('timestamp', index / 30, 'float64')
+            batch.append('timing/anchor_monotonic', sample['t'] + .002, 'float64')
+            batch.append('timing/control_monotonic', sample['t'], 'float64')
+            batch.append('observations/qpos', sample['state'], 'float32')
+            batch.append('action', sample['action'], 'float32')
+            R.append_base_command(batch, sample, f, index == 0)
+        batch.flush(f)
+        for sample in control:
+            episode3.raw.put_nowait(sample)
+        while R.Episode.drain_raw(episode3, f):
+            pass
+    with R.h5py.File(lean) as f:
+        check('默认不写 120 Hz 的 control/base_cmd',
+              'control/base_cmd' not in f and 'control/base_cmd_t' not in f)
+        check('但每帧那列照常写（训练用的就是它）',
+              'base/command' in f and 'timing/base_command_monotonic' in f
+              and len(f['base/command']) == len(f['action']) == len(frames))
+        check('语义属性照常写，说明记的是手柄指令不是实测速度',
+              f.attrs.get('base_measured_velocity') is not None
+              and f.attrs.get('base_command_semantics') is not None)
+        check('其它 120 Hz 控制列不受影响',
+              'control/t' in f and 'control/action' in f and len(f['control/t']) == len(control))
     return path
 
 
@@ -359,7 +393,8 @@ def ui_checks():
     text = fresh.base_feed['bar'].text
     check('状态条显示频率、延迟和当前 u', '50.0 Hz' in text and '8 ms' in text and '+0.25' in text, str(text))
     check('质检阈值随 cfg 带给 recorder',
-          ui.quality_settings(fresh) == {'base_command_max_age_s': .3})
+          ui.quality_settings(fresh) == {'base_command_max_age_s': .3,
+                                         'base_command_control_stream': False})
 
     writer.publish(1000., time.monotonic() - .9, .25, -.1, .75)     # 0.9 s 前的指令
     stale = app_with()

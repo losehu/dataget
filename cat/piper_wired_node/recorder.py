@@ -572,7 +572,10 @@ class Episode:
             fields.update(leader_raw='float32', gripper_target_saturated='bool')
         if 'network_rtt_ms' in batch[0]:
             fields.update(network_rtt_ms='float64', network_clock_uncertainty_ms='float64')
-        if 'base_cmd' in batch[0]:
+        if 'base_cmd' in batch[0] and self.cfg.get('base_command_control_stream'):
+            # 默认关闭。开着的时候实测 LubanCat 的 RPC 应答尾部从 max 4.95 ms 涨到 24.78 ms，
+            # ARM 的控制周期跟着晚同样多（max 10.77 → 25.15 ms），还会把指令顶过 25 ms 时效
+            # 门限导致跟随停止。训练要的是每帧那列 base/command（和图像对齐），不是这个全速流。
             # control.py puts both keys on every sample once the base link is enabled,
             # exactly because this picks the columns from the first sample of the batch.
             fields.update(base_cmd='float32', base_cmd_t='float64')

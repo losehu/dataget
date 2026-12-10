@@ -4,8 +4,18 @@
 # CPU delayed control packets 10-27 ms during recording.
 set -eu
 irq_of() { awk -v n="$1" '$NF == n {sub(/:$/, "", $1); print $1}' /proc/interrupts; }
-dwc=$(irq_of dwc3); mmc=$(irq_of mmc0)
-[ -n "$dwc" ] && [ -n "$mmc" ] || { echo "dwc3/mmc0 IRQ not found" >&2; exit 1; }
+# 开机时这个服务（After=systemd-udev-trigger）比 dwc3 探测完成早几秒：2026-12-10 实测
+# 服务在 13:17:02 执行、dwc3 13:17:06 才出现，于是 exit 1，整场 USB 中断和 eMMC 派发都挤在
+# CPU0 上没人管。失败是静默的（Type=oneshot 不重试），只有去看 systemctl 才知道。所以这里等。
+dwc=''; mmc=''
+n=0
+while [ $n -lt 60 ]; do
+    dwc=$(irq_of dwc3); mmc=$(irq_of mmc0)
+    [ -n "$dwc" ] && [ -n "$mmc" ] && break
+    n=$((n + 1)); sleep 1
+done
+[ -n "$dwc" ] && [ -n "$mmc" ] || { echo "dwc3/mmc0 IRQ not found after ${n}s" >&2; exit 1; }
+[ $n -gt 0 ] && echo "waited ${n}s for the dwc3/mmc0 IRQs to appear"
 echo 3 > /proc/irq/$dwc/smp_affinity_list
 echo 1 > /proc/irq/$mmc/smp_affinity_list
 echo f3 > /sys/devices/virtual/workqueue/cpumask
