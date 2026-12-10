@@ -28,6 +28,7 @@ from collector_layout import build_collector_layout
 from camera_usb import require_usb3
 from storage import require_storage
 import live_archive_ui
+import base_feed_ui
 from camera_modes import MODES, selected_mode
 from transport_profiles import PROFILES, current_profile, label as transport_label
 from transport_switch import switch_idle, ensure_startup_connection
@@ -99,6 +100,7 @@ class App:
         signal.signal(signal.SIGTERM, lambda *a: self.close())
         signal.signal(signal.SIGHUP, lambda *a: self.close())
         live_archive_ui.start(self)
+        base_feed_ui.start(self)
         self.window.after(100, self.tick)
         if self.library and self.library.counts()['pending']:
             self.window.after(500, self.review_pending)
@@ -468,10 +470,18 @@ class App:
         except RuntimeError as error:
             self.status.set(str(error))
             return
+        blocked = base_feed_ui.record_block_reason(self)
+        if blocked:
+            # Same place and same behaviour as require_storage / require_usb3: this only
+            # refuses to start a recording; following and the arms are untouched.
+            self.status.set(blocked)
+            return
         idx=None
         try:
             idx = self.library.reserve()
-            self.episode = Episode(self.cfg.copy(), task, self.cameras, self.control, episode_id=idx)
+            cfg = self.cfg.copy()
+            cfg.update(base_feed_ui.quality_settings(self))   # 质检阈值，不写回 config.json
+            self.episode = Episode(cfg, task, self.cameras, self.control, episode_id=idx)
         except (RuntimeError,OSError) as error:
             if idx is not None:
                 entry=next(e for e in self.library.data['episodes'] if e['id']==idx)
@@ -534,6 +544,7 @@ class App:
         # the GUI heartbeat alive while the operator chooses keep/discard.
         self.window.after(100, self.tick)
         live_archive_ui.tick(self)
+        base_feed_ui.tick(self)
         if self.switching_transport:
             return
         self.collect_while_idle()
@@ -743,6 +754,7 @@ class App:
                     self.library.decide(entry, False)
             self.library.close()
         live_archive_ui.close(self)
+        base_feed_ui.close(self)
         if self.cameras:self.cameras.close()
         self.leader.close()
         if self.follower:self.follower.close()

@@ -21,6 +21,30 @@ from camera_roles import camera_manifest, stored_image_attributes
 from camera_usb import require_usb3
 from storage import require_storage
 
+# 底盘记录的是操作员的手柄指令，不是实测速度。写死在文件属性里，分析时不用再猜。
+BASE_COMMAND_ATTRS = {
+    'base_command_semantics':
+        'operator joystick command u = (x, y, yaw), normalized to [-1, 1], from the X1W '
+        'industrial PC topic /galileo/joystick_data. NOT a measured chassis velocity and not m/s. '
+        'The robot applies velocity_commands = F(u) (deadzone -> expo -> scale -> max_velocity -> '
+        'acceleration/jerk limits) on board; republishing u unchanged as /cmd_vel reproduces the '
+        'recorded command. Missing or stale samples are NaN; age = timing/control_monotonic - '
+        'timing/base_command_monotonic.',
+    'base_command_axes': 'x forward, y left, yaw counter-clockwise (normalized, dimensionless)',
+    'base_measured_velocity': 'not recorded: no odometry/base feedback on this link',
+}
+
+
+def append_base_command(batch, sample, f=None, first=False):
+    """Per-frame chassis command row. Absent key = this episode has no base link at all."""
+    if 'base_cmd' not in sample:
+        return False
+    batch.append('base/command', sample['base_cmd'], 'float32')
+    batch.append('timing/base_command_monotonic', sample['base_cmd_t'], 'float64')
+    if first and f is not None:
+        f.attrs.update(BASE_COMMAND_ATTRS)
+    return True
+
 
 class CameraPairer:
     """Consume capture buffers in order, never duplicating an image."""
@@ -321,6 +345,7 @@ class Episode:
                     if 'leader_raw' in sample:
                         batch.append('leader/raw_qpos', sample['leader_raw'], 'float32')
                         batch.append('timing/gripper_target_saturated', sample['gripper_saturated'], 'bool')
+                    append_base_command(batch, sample, f, self.frames == 0)
                     for name_, frame in zip(cam_names, pair):
                         if 'jpeg' in frame:
                             jpeg=np.frombuffer(frame['jpeg'],dtype=np.uint8)
@@ -424,6 +449,10 @@ class Episode:
             fields.update(leader_raw='float32', gripper_target_saturated='bool')
         if 'network_rtt_ms' in batch[0]:
             fields.update(network_rtt_ms='float64', network_clock_uncertainty_ms='float64')
+        if 'base_cmd' in batch[0]:
+            # control.py puts both keys on every sample once the base link is enabled,
+            # exactly because this picks the columns from the first sample of the batch.
+            fields.update(base_cmd='float32', base_cmd_t='float64')
         for key, dtype in fields.items():
             source_key = 'gripper_saturated' if key == 'gripper_target_saturated' else key
             self.append_batch(f, 'control/'+key, [sample[source_key] for sample in batch], dtype)
@@ -541,6 +570,30 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
                 report['issues'].append('网络时钟映射误差界超过阈值')
         if 'control/gripper_target_saturated' in f:
             report['gripper_target_saturated_samples'] = int(f['control/gripper_target_saturated'][:].sum())
+        if 'base/command' in f:
+            # 底盘手柄指令：缺失帧和超龄帧各算一条 issue（存的是归一化手柄量 u，不是实测速度）。
+            command = np.asarray(f['base/command'][:], dtype=float)
+            present = np.isfinite(command).all(axis=1)
+            report['base_command_frames'] = int(len(command))
+            report['base_command_frames_missing'] = int((~present).sum())
+            stale = 0
+            if 'timing/base_command_monotonic' in f and 'timing/control_monotonic' in f:
+                stamps = np.asarray(f['timing/base_command_monotonic'][:], dtype=float)
+                control = np.asarray(f['timing/control_monotonic'][:], dtype=float)
+                if len(stamps) == len(control):
+                    ages = (control - stamps) * 1000
+                    usable = present & np.isfinite(ages)
+                    if usable.any():
+                        # metrics() 不能见 NaN：状态报告用 allow_nan=False 写盘。
+                        report['base_command_age_ms'] = metrics(ages[usable])
+                    stale = int((usable & (ages > cfg.get('base_command_max_age_s', .3) * 1000)).sum())
+                    report['base_command_frames_stale'] = stale
+            if report['base_command_frames_missing']:
+                report['issues'].append('底盘手柄指令缺失 %d 帧（共 %d 帧）' %
+                                        (report['base_command_frames_missing'], len(command)))
+            if stale:
+                report['issues'].append('底盘手柄指令超龄 %d 帧（阈值 %.0f ms）' %
+                                        (stale, cfg.get('base_command_max_age_s', .3) * 1000))
         if n and (not np.isfinite(f['action'][:]).all() or not np.isfinite(f['observations/qpos'][:]).all()):
             report['issues'].append('动作/状态有 NaN 或 Inf')
     return report

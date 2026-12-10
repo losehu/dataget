@@ -19,7 +19,7 @@ class Samples:
         self.diagnostic=diagnostic
     def add(self,sample):
         result=dict(sample)
-        for name in ['state','action','leader','leader_raw','state_times','leader_times']:
+        for name in ['state','action','leader','leader_raw','base_cmd','state_times','leader_times']:
             if name in result:result[name]=np.asarray(result[name],dtype=float)
         if any(result[name].shape!=(7,) or not np.isfinite(result[name]).all() for name in ['state','action']):
             raise ValueError('Invalid control sample')

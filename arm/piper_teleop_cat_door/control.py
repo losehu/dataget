@@ -26,6 +26,28 @@ def require_capture(cameras):
     return cameras.latest()
 
 
+def base_reader():
+    """Shared-memory reader for the chassis joystick command, or None when disabled.
+
+    A missing/broken base_velocity.json, a missing base_feed.py or any other failure
+    must leave the collector exactly as it was before this feature existed.
+    """
+    try:
+        import base_feed
+        return base_feed.reader_for_app(Path(__file__).resolve().parent)
+    except Exception:                                   # noqa: BLE001
+        return None
+
+
+def base_sample(reader, now):
+    """(u, t) for one control sample: NaN when there is no fresh joystick command."""
+    try:
+        u, stamp = reader.sample(now)
+    except Exception:                                   # noqa: BLE001
+        u, stamp = (np.nan,) * 3, np.nan
+    return np.asarray(u, dtype=np.float32), float(stamp)
+
+
 class HomingFeedbackGuard:
     """Keep startup transients out of progress and zero-settling decisions.
 
@@ -181,6 +203,10 @@ class Controller:
         self.leader_anchor_source = 'native_control_frames'
         self.latest_leader_raw = None
         self.gripper_saturated = False
+        # Operator's chassis joystick command, read from shared memory written by a separate
+        # process (base_feed.py). None = not enabled -> no base columns at all. Missing data
+        # is NaN; this path never raises and never blocks the control loop.
+        self.base = base_reader()
         self.error = None
         self.episode = None
         self.history = collections.deque(maxlen=500)
@@ -784,6 +810,10 @@ class Controller:
                                   'state_times': state_times, 'leader_times': leader_times,
                                   'leader_hold': self.leader_holding, 'leader_link_response': link_response,
                                   'leader_raw': last_leader_raw.copy(), 'gripper_saturated': self.gripper_saturated}
+                        if self.base is not None:
+                            # Every sample carries both keys (NaN when the link is down):
+                            # the writer picks its columns from the first sample of a batch.
+                            sample['base_cmd'], sample['base_cmd_t'] = base_sample(self.base, now)
                         if remote:
                             link = get_link()
                             sample.update(network_rtt_ms=link.last_rpc_rtt_ms,
@@ -840,6 +870,7 @@ class PassiveSampler:
         self.stop = threading.Event()
         self.history, self.lock = collections.deque(maxlen=500), threading.Lock()
         self.episode, self.error, self.ready = None, None, True
+        self.base = base_reader()
         self.ui_heartbeat = types.SimpleNamespace(value=time.monotonic())
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -861,6 +892,8 @@ class PassiveSampler:
                 now = time.monotonic()
                 sample = {'t': now, 't_send': now, 'state': state, 'action': np.zeros(7),
                           'leader': leader, 'state_times': state_times, 'leader_times': leader_times}
+                if self.base is not None:
+                    sample['base_cmd'], sample['base_cmd_t'] = base_sample(self.base, now)
                 with self.lock:
                     self.history.append(sample)
                 if self.episode is not None and not self.episode.stop.is_set():

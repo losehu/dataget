@@ -1,0 +1,31 @@
+# 只给底盘手柄采集用：ARM -> LubanCat(usb0) -> X1W 工控机。
+# 两跳都只用 id_x1w_base，host key 全部钉死在 known_hosts-x1w-base。
+# base_velocity.json 的 source_command 就是：
+#   /usr/bin/ssh -F /home/arm/.ssh/config-x1w-base -T x1w-ipc-feed
+
+Host x1w-ipc-feed
+    HostName 192.168.99.106
+    User galileo
+    IdentityFile /home/arm/.ssh/id_x1w_base
+    IdentitiesOnly yes
+    UserKnownHostsFile /home/arm/.ssh/known_hosts-x1w-base
+    StrictHostKeyChecking yes
+    BatchMode yes
+    RequestTTY no
+    ConnectTimeout 10
+    ServerAliveInterval 5
+    ServerAliveCountMax 2
+    # Cat 上那把钥匙是 command="nc ... 192.168.99.106 22" 的强制命令，
+    # 它本身就是到工控机 22 口的管道，所以这里不能用 -W（restrict 已禁端口转发）。
+    ProxyCommand /usr/bin/ssh -F /home/arm/.ssh/config-x1w-base -T x1w-cat-jump
+
+Host x1w-cat-jump
+    HostName 192.168.56.1
+    User cat
+    IdentityFile /home/arm/.ssh/id_x1w_base
+    IdentitiesOnly yes
+    UserKnownHostsFile /home/arm/.ssh/known_hosts-x1w-base
+    StrictHostKeyChecking yes
+    BatchMode yes
+    RequestTTY no
+    ConnectTimeout 10

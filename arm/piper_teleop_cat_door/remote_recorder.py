@@ -42,7 +42,9 @@ class RemoteEpisode:
         self.thread.start()
     def mapped(self,sample,offset):
         output={}
-        times={'t','t_send','state_times','leader_times','leader_link_response'}
+        # base_cmd_t must be in here: everything in this set is shifted into the LubanCat
+        # clock, and a timestamp left out would put two clocks in one file.
+        times={'t','t_send','state_times','leader_times','leader_link_response','base_cmd_t'}
         for name,value in sample.items():
             if name in times:value=np.asarray(value)+offset
             if isinstance(value,np.ndarray):value=value.tolist()
