@@ -182,6 +182,18 @@ rsync -a cat/piper_wired_node/ cat@<cat-ip>:/home/cat/piper_wired_node/
 接口名不持久（只插一个适配器时它就是 `can0`），所以用 `piper-wired-can-up.py` 按序列号
 把它改名成 `piper_can`，1 Mbps。
 
+**改完代码要重启哪个服务**：写 HDF5 的是 `piper-cat-video.service`
+（`wired_video_node.py` → `preview_service.py` → `local_recorder.py` → `recorder.py`），
+不是 `piper-cat-node.service`。所以动了 `recorder.py` / `local_recorder.py` /
+`preview_service.py` / `camera_roles.py` 之后，只重启 `piper-cat-node` 是**没有效果**的 ——
+旧代码还在那个开机起来的 video 进程内存里。2026-12-10 实测踩过：`recorder.py` 里的
+`control/base_cmd` 门控换好了、配置也是 `false`、`piper-cat-node` 也重启了，录出来的文件里
+那两列照旧在写，直到重启 `piper-cat-video` 才真的关掉。核对办法：
+`ps -o lstart= -p $(pgrep -f wired_video_node.py)` 的启动时间必须晚于文件 mtime。
+重启它要在 **ARM 采集界面关闭、且 `raw/` 里没有 `*.partial.hdf5`** 的时候做，
+相机管线会断几秒，之后 ARM 采集程序要重新启动。
+动了 `wired_node.py` / `wired_common.py` / `wired_route.py` 才是重启 `piper-cat-node`。
+
 ## 6. `cat/system-config/`：调度与中断配置
 
 ```sh
