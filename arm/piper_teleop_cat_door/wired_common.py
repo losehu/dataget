@@ -25,7 +25,7 @@ def mit_frame_ok(data):
     kd = ((b[5] << 4) | (b[6] >> 4)) * 10.0 / 4095 - 5.0
     torque = (((b[6] & 0xF) << 8) | b[7]) * 32.0 / 4095 - 16.0
     return abs(pos) <= 6.2832 and kp <= 300.0 and -0.01 <= kd <= 5.0 and abs(torque) <= 8.0
-ROOT = Path('/home/arm/piper_teleop_cat')  # door copy: share network.json/link.key with original
+ROOT = Path(__file__).resolve().parent.parent / 'piper_teleop_cat'  # door copy: share network.json/link.key with original
 
 
 def config():

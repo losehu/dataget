@@ -159,6 +159,9 @@ def build_collector_layout(app, cfg):
         tk.Button(actions, text=label, command=function, bg=colour, fg=button_text,
                   font=('Sans', 11, 'bold'), padx=12, pady=6).pack(side='left', padx=(0, 6))
     tk.Button(actions, text='待审', command=app.review_pending, padx=8, pady=6).pack(side='right', padx=(6, 0))
+    if not app.diagnostic_seconds:
+        tk.Button(actions, text='配置视角', command=app.configure_views, padx=8, pady=6).pack(
+            side='right', padx=(6, 0))
     details_button = tk.Button(actions, text='详情', font=('Sans', 11), padx=10, pady=6)
     details_button.pack(side='right')
     tk.Label(actions, text='清场、支撑双臂、闭合主夹爪；回位 J1=-90°，其余0°', bg=BG, fg='#aab8ca',

@@ -1,0 +1,526 @@
+"""Dependency staging for PiPER. Run from a trusted checkout.
+
+On an offline target with populated, signed apt indices:
+  python3 -m deploy.deps plan --role cat --output /tmp/cat.json [--deb-dir /vendor]
+On a connected host, with the same vendor .deb files if supplied:
+  python3 -m deploy.deps bundle --role cat --plan /tmp/cat.json --offline-dir /media/cache
+Back on the target, after staging the application source:
+  sudo python3 -m deploy.deps prepare --role cat --offline-dir /media/cache --offline --destination /tmp/stage
+
+Plans are relative to the installed packages, Ubuntu release and running kernel.
+Use a fresh plan after an image change. Missing BSP headers, MPP packages or
+apt indices require the vendor's matching packages or updated apt indices.
+Treat the plan and bundle like installer media: transfer them via a trusted
+channel. Checksums protect against corruption, not replacement of the manifest.
+ARM bundles require a Linux x86_64 host with Python and pip. A connected
+prepare can instead download directly and needs no prebuilt bundle.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import unquote, urlparse
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parents[1]
+DRIVER = ROOT / 'cat/uvc-driver'
+REQUIREMENTS = ROOT / 'arm/requirements.txt'
+SDK = ROOT / 'cat/piper_wired_node/tools/realsense_sdk_wheel.json'
+PY_VERSION = '3.10.18'
+PY_ARCHIVE = 'Python-' + PY_VERSION + '.tar.xz'
+COMMON = 'ca-certificates network-manager iproute2 usbutils openssh-client kmod udev sudo'
+ARM = ('sshfs fuse3 libusb-1.0-0 libgl1 python3-pip python3-tk python3-pil '
+       'python3-pil.imagetk')
+BUILD_PYTHON = ('build-essential tk-dev libbz2-dev liblzma-dev libffi-dev libssl-dev '
+                'libsqlite3-dev libreadline-dev zlib1g-dev libgdbm-dev uuid-dev xz-utils')
+CAT = ('openssh-server python3-numpy python3-pil python3-msgpack libhdf5-103-1 '
+       'build-essential patch librockchip-mpp-dev libjpeg-turbo8-dev libusb-1.0-0 '
+       'libelf-dev libssl-dev bc flex bison v4l-utils')
+APT = ['apt-get', '-y', '--no-remove', '--no-install-recommends', '--no-upgrade']
+
+
+def run(*cmd, capture=False, env=None, **kwargs):
+    result = subprocess.run([str(arg) for arg in cmd], check=True, text=True,
+                            env={**os.environ, 'LC_ALL': 'C', 'DEBIAN_FRONTEND': 'noninteractive',
+                                 **(env or {})}, stdout=subprocess.PIPE if capture else None, **kwargs)
+    return result.stdout
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as src:
+        for block in iter(lambda: src.read(1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def fetch(url, path, expected=None):
+    if urlparse(url).scheme not in (('https', 'http') if expected else ('https',)):
+        raise ValueError('Unsupported download URL: ' + url)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+    try:
+        with urlopen(url, timeout=90) as response, tmp.open('wb') as out:
+            if not expected and urlparse(response.geturl()).scheme != 'https':
+                raise ValueError('Insecure redirect: ' + url)
+            shutil.copyfileobj(response, out)
+        if expected and digest(tmp) != expected:
+            raise ValueError('SHA256 mismatch: ' + path.name)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def machine(role):
+    arch = run('dpkg', '--print-architecture', capture=True).strip()
+    if arch != {'arm': 'amd64', 'cat': 'arm64'}[role]:
+        raise RuntimeError('Unsupported target architecture for ' + role + ': ' + arch)
+    release = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
+                   if '=' in line)
+    version = release['VERSION_ID'].strip('"')
+    if (release['ID'].strip('"') != 'ubuntu' or
+            version not in (('22.04', '24.04') if role == 'arm' else ('22.04',))):
+        raise RuntimeError('Expected Ubuntu 22.04 Cat or Ubuntu 22.04/24.04 ARM')
+    return dict(role=role, arch=arch, release=version, kernel=platform.release())
+
+
+def packages(target):
+    deps = COMMON.split()
+    if target['role'] == 'cat':
+        deps += CAT.split()
+        if not (Path('/lib/modules') / target['kernel'] / 'build/Makefile').is_file():
+            deps.append('linux-headers-' + target['kernel'])
+    else:
+        deps += ARM.split()
+        if target['release'] == '22.04':
+            deps += ['python3.10', 'python3.10-venv', 'libglib2.0-0']
+        else:
+            deps.append('libglib2.0-0t64')
+            if not shutil.which('python3.10'):
+                deps += BUILD_PYTHON.split()
+    return deps
+
+
+def debs(directory):
+    if directory is None:
+        return []
+    if not directory.is_dir():
+        raise ValueError('Missing deb directory: ' + str(directory))
+    return sorted(path.resolve() for path in directory.glob('*.deb'))
+
+
+def apt_targets(names, files):
+    # Ubuntu's resolver may not know the BSP package's name until the local
+    # .deb is processed. Pass its absolute file name only, not a second request.
+    local = {run('dpkg-deb', '-f', p, 'Package', capture=True).strip() for p in files}
+    if any(name.startswith('linux-headers-') for name in local):
+        # Some vendor packages name the board rather than uname -r.
+        # build_cat checks the resolved path and the module vermagic.
+        names = [name for name in names if not name.startswith('linux-headers-')]
+    return [name for name in names if name not in local] + files
+
+
+def apt_downloads(output, vendor_files=()):
+    # apt-get --print-uris usually provides MD5 only. Use SHA256 from the
+    # target's signed apt indices, including epochs encoded as %3a.
+    wanted = {}
+    for line in output.splitlines():
+        if not line.startswith("'"):
+            continue
+        url, name, *_ = shlex.split(line)
+        if url.startswith('file:'):
+            local = Path(unquote(urlparse(url).path)).resolve()
+            if local not in vendor_files:
+                raise ValueError('Include local apt packages via --deb-dir: ' + str(local))
+            continue
+        if Path(name).name != name or not name.endswith('.deb'):
+            raise ValueError('Bad .deb filename: ' + name)
+        package, version, arch = unquote(name[:-4]).split('_')
+        wanted[(package, version, arch)] = dict(name=name, url=url)
+    if not wanted:
+        return []
+    specs = [pkg + '=' + ver for pkg, ver, _ in wanted]
+    records = run('apt-cache', 'show', *specs, capture=True)
+    for paragraph in records.split('\n\n'):
+        info = dict(line.split(': ', 1) for line in paragraph.splitlines()
+                    if not line.startswith(' ') and ': ' in line)
+        item = wanted.get((info.get('Package'), info.get('Version'), info.get('Architecture')))
+        if item and info.get('SHA256'):
+            item['sha256'] = info['SHA256']
+    for item in wanted.values():
+        if not re.fullmatch('[0-9a-f]{64}', item.get('sha256', '')):
+            raise RuntimeError('Missing apt SHA256: ' + item['name'])
+    return list(wanted.values())
+
+
+def plan(role, vendor=None):
+    target = machine(role)
+    names, files = packages(target), debs(vendor)
+    with tempfile.TemporaryDirectory() as cache:
+        Path(cache, 'partial').mkdir()
+        output = run(*APT, '--print-uris', '--download-only', '-o', 'Debug::NoLocking=1',
+                     '-o', 'Dir::Cache::archives=' + cache, 'install', *apt_targets(names, files),
+                     capture=True)
+    return dict(target=target, packages=names, downloads=apt_downloads(output, files),
+                vendor={p.name: digest(p) for p in files})
+
+
+def upstream():
+    script = (DRIVER / 'build_piper_uvc.sh').read_text()
+    commit = re.search(r'^COMMIT=([a-f0-9]{40})$', script, re.M)[1]
+    base = f'https://raw.githubusercontent.com/LubanCat/kernel/{commit}/drivers/media/usb/uvc/'
+    for row in (DRIVER / 'upstream.sha256').read_text().splitlines():
+        expected, name = row.split()
+        yield base + name, name, expected
+
+
+def assets(target, folder):
+    if target['role'] == 'cat':
+        sdk = json.loads(SDK.read_text())
+        fetch(sdk['url'], folder / sdk['filename'], sdk['sha256'])
+        for url, name, expected in upstream():
+            fetch(url, folder / 'upstream' / name, expected)
+        return
+    if 'tk-dev' in target['packages']:
+        fetch(f'https://www.python.org/ftp/python/{PY_VERSION}/{PY_ARCHIVE}', folder / PY_ARCHIVE,
+              os.environ.get('PIPER_PYTHON_SHA256'))
+    if platform.machine() not in ('amd64', 'x86_64') or sys.platform != 'linux':
+        raise RuntimeError('Build ARM wheels on a Linux x86_64 host with pip')
+    glibc = 35 if target['release'] == '22.04' else 39
+    platforms = [f'manylinux_2_{v}_x86_64' for v in range(glibc, 4, -1)]
+    platforms += ['manylinux2014_x86_64', 'manylinux2010_x86_64', 'manylinux1_x86_64', 'linux_x86_64']
+    tags = [arg for tag in platforms for arg in ('--platform', tag)]
+    run(sys.executable, '-m', 'pip', '--isolated', '--disable-pip-version-check', 'download', '--only-binary=:all:', *tags,
+        '--python-version', '3.10', '--implementation', 'cp', '--abi', 'cp310',
+        '-r', REQUIREMENTS, '--dest', folder / 'wheels')
+
+
+def inventory(folder):
+    return {str(p.relative_to(folder)): digest(p) for p in sorted(folder.rglob('*'))
+            if p.is_file() and p != folder / 'manifest.json'}
+
+
+def bundle(spec, offline_dir, vendor=None):
+    role = spec['target']['role']
+    dest = offline_dir / role
+    offline_dir.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        raise FileExistsError('Choose a fresh bundle directory: ' + str(dest))
+    with tempfile.TemporaryDirectory(dir=offline_dir) as temp:
+        folder = Path(temp) / role
+        archives = folder / 'debs'
+        archives.mkdir(parents=True)
+        provided = debs(vendor)
+        if {p.name: digest(p) for p in provided} != spec['vendor']:
+            raise ValueError('Vendor packages do not match the target plan')
+        for p in provided:
+            shutil.copyfile(p, archives / p.name)
+        for row in spec['downloads']:
+            if (Path(row['name']).name != row['name'] or not row['name'].endswith('.deb')
+                    or not re.fullmatch('[0-9a-f]{64}', row['sha256'])):
+                raise ValueError('Invalid apt download plan')
+            fetch(row['url'], archives / row['name'], row['sha256'])
+        assets(dict(spec['target'], packages=spec['packages']), folder)
+        manifest = dict(target=spec['target'], packages=spec['packages'], files=inventory(folder),
+                        requirements=digest(REQUIREMENTS) if role == 'arm' else None)
+        (folder / 'manifest.json').write_text(json.dumps(manifest, indent=2))
+        folder.rename(dest)
+    print('Prepared dependencies for this specific target:', dest)
+    print('manifest.json SHA256:', digest(dest / 'manifest.json'))
+
+
+def verify_bundle(folder, target, expected=None):
+    if expected and digest(folder / 'manifest.json') != expected:
+        raise ValueError('Unexpected offline manifest SHA256')
+    if folder.is_symlink() or any(path.is_symlink() for path in folder.rglob('*')):
+        raise ValueError('Offline media cannot contain symlinks')
+    meta = json.loads((folder / 'manifest.json').read_text())
+    if meta['target'] != target:
+        raise ValueError('Offline bundle architecture, release, kernel or role mismatch')
+    if meta['files'] != inventory(folder):
+        raise ValueError('Offline bundle missing or changed files')
+    if set(packages(target)) - set(meta['packages']):
+        raise ValueError('Target dependencies changed, regenerate the plan and bundle')
+    if target['role'] == 'arm' and meta['requirements'] != digest(REQUIREMENTS):
+        raise ValueError('ARM requirements changed, rebuild the wheelhouse')
+    return meta['packages']
+
+
+def install_packages(names, files, offline):
+    args = APT.copy()
+    if offline:
+        # The plan was resolved without upgrading requested packages. Its
+        # transitive dependencies, however, may require newer versions. Here
+        # each such .deb becomes an explicit apt target, so --no-upgrade
+        # would wrongly prevent installing the versions in the plan.
+        args.remove('--no-upgrade')
+        # apt can resolve absolute local .debs and the dpkg status database,
+        # but must not try network mirrors, even if a dependency is missing.
+        args += ['-o', 'Dir::Etc::sourcelist=/dev/null', '-o', 'Dir::Etc::sourceparts=-',
+                 '-o', 'Dir::Cache::pkgcache=', '-o', 'Dir::Cache::srcpkgcache=']
+    run(*args, 'install', *apt_targets(names, files))
+
+
+def system_files(role, destination):
+    """Mapping consumed by the installer's backup/atomic replacement step."""
+    if role != 'cat':
+        return {}
+    build = Path(destination) / '.piper-build'
+    root = '/opt/piper-cat-rgb-uvc/'
+    files = {
+        root + 'piper_uvc.ko': (build / 'uvc/build/piper_uvc.ko', 0o600),
+        root + 'camera_bindings.py': (DRIVER / 'camera_bindings.py', 0o600),
+        '/etc/systemd/system/piper-cat-rgb-uvc.service': (DRIVER / 'piper-cat-rgb-uvc.service', 0o644),
+    }
+    for name in ('usb_status', 'uvc-work', 'bulk_queue_probe'):
+        files['/opt/piper-camera-monitor/' + name] = (build / 'monitor' / name, 0o755)
+    return files
+
+
+def build_cat(dest, folder, kernel):
+    node = dest / 'piper_wired_node'
+    tools = node / 'tools'
+    build = dest / '.piper-build'
+    sdk = json.loads(SDK.read_text())
+    wheel = folder / sdk['filename']
+    if digest(wheel) != sdk['sha256']:
+        raise ValueError('RealSense wheel SHA256 mismatch')
+    headers = Path('/lib/modules') / kernel / 'build'
+    if not (headers / 'Makefile').is_file():
+        raise RuntimeError('Missing matching LubanCat kernel headers: ' + str(headers))
+    if not Path('/usr/include/rockchip/rk_mpi.h').is_file():
+        raise RuntimeError('Install matching RK3588 librockchip-mpp-dev headers and library')
+    if not Path('/usr/include/jpeglib.h').is_file():
+        raise RuntimeError('Missing libjpeg-turbo8-dev headers')
+    uvc = build / 'uvc'
+    uvc.mkdir(parents=True)
+    for name in ('upstream.sha256', 'piper_uvc.patch', 'build_piper_uvc.sh'):
+        shutil.copyfile(DRIVER / name, uvc / name)
+    (uvc / 'upstream').mkdir()
+    for _, name, expected in upstream():
+        file = folder / 'upstream' / name
+        if digest(file) != expected:
+            raise ValueError('UVC source SHA256 mismatch: ' + name)
+        shutil.copyfile(file, uvc / 'upstream' / name)
+    # The SDK is imported directly by wired_video_node, not installed with pip.
+    # Refuse a dirty staging tree rather than merging two ABI versions.
+    if (tools / 'realsense_sdk').exists() or (tools / wheel.name).exists():
+        raise FileExistsError('Use a clean source staging directory: ' + str(tools))
+    shutil.copyfile(wheel, tools / wheel.name)
+    try:
+        run('/usr/bin/python3', '-I', tools / 'unpack_realsense_sdk.py')
+    finally:
+        (tools / wheel.name).unlink(missing_ok=True)
+    run('/usr/bin/python3', '-I', '-c',
+        "import sys; sys.path[:0] = sys.argv[1:]; import native_hdf5, numpy, msgpack, PIL, pyrealsense2;"
+        " assert pyrealsense2.__file__.startswith(sys.argv[1] + '/')",
+        tools / 'realsense_sdk', node)
+    run('sh', uvc / 'build_piper_uvc.sh', env={'KDIR': str(headers), 'PIPER_OFFLINE': '1'})
+    kmod = uvc / 'build/piper_uvc.ko'
+    vermagic = run('modinfo', '-F', 'vermagic', kmod, capture=True).split()
+    if not vermagic or vermagic[0] != kernel:
+        raise RuntimeError('piper_uvc.ko does not match running kernel ' + kernel)
+    run('sh', node / 'build_v4l2_capture.sh')
+    monitor = build / 'monitor/src'
+    shutil.copytree(ROOT / 'cat/system-config/opt/piper-camera-monitor/src', monitor)
+    run('sh', monitor / 'build.sh')
+    for path, _ in system_files('cat', dest).values():
+        if not path.is_file() or not path.stat().st_size:
+            raise RuntimeError('Missing build output: ' + str(path))
+    linked = run('ldd', node / 'v4l2_capture', capture=True)
+    if 'not found' in linked or 'librockchip_mpp' not in linked or 'libjpeg' not in linked:
+        raise RuntimeError('MPP or JPEG linkage failed: ' + linked)
+
+
+def python310(folder, build):
+    exe = shutil.which('python3.10')
+    if exe:
+        return Path(exe)
+    # Ubuntu 24.04 no longer includes CPython 3.10. Use a private prefix,
+    # never alter /usr/bin/python3 or update-alternatives.
+    root = Path('/opt/piper-python')
+    root.mkdir(parents=True, exist_ok=True)
+    prefix = root / PY_VERSION
+    exe = prefix / 'bin/python3.10'
+    if exe.is_file():
+        return exe
+    if prefix.exists():
+        raise FileExistsError('Incomplete CPython installation: ' + str(prefix))
+    build.mkdir(parents=True)
+    run('tar', '--no-same-owner', '-xf', folder / PY_ARCHIVE, '-C', build)
+    source = build / ('Python-' + PY_VERSION)
+    run('./configure', '--prefix=' + str(prefix), '--with-ensurepip=install', cwd=source)
+    run('make', '-j' + str(min(os.cpu_count() or 2, 6)), cwd=source)
+    try:
+        run('make', 'altinstall', cwd=source)
+        run(exe, '-I', '-c', 'import tkinter, ssl, sqlite3, ctypes, venv, lzma, bz2')
+    except BaseException:
+        shutil.rmtree(prefix, ignore_errors=True)
+        raise
+    return exe
+
+
+ARM_CHECK = """
+import sys, importlib.metadata as metadata
+if sys.version_info[:2] != (3, 10):
+    raise RuntimeError('Python 3.10 required')
+for pin in sys.argv[1:]:
+    name, version = pin.split('==')
+    if metadata.version(name) != version:
+        raise RuntimeError('Environment requires ' + pin)
+import tkinter, can, numpy, cv2, h5py, msgpack, PIL.ImageTk, pyrealsense2, av, pyarrow.parquet
+from piper_sdk.protocol.protocol_v3.piper_protocol_v3 import C_PiperParserV3
+"""
+
+
+def prepare_arm(dest, folder, user, home):
+    account = pwd.getpwnam(user)
+    if account.pw_uid == 0 or not home.samefile(account.pw_dir):
+        raise ValueError('Expected target user and matching non-root home')
+    base = home / 'piper_teleop_cat'
+    active = base / '.venv-py310'
+    pins = [line.strip() for line in REQUIREMENTS.read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith('#')]
+
+    def as_user(*cmd):
+        # Never execute a user-writable interpreter or pip package as root.
+        subprocess.run([str(arg) for arg in cmd], check=True, cwd=home, user=account.pw_uid,
+                       group=account.pw_gid, extra_groups=[], env=dict(
+                           HOME=str(home), USER=user, PATH='/usr/bin:/bin', LC_ALL='C.UTF-8',
+                           PIP_CONFIG_FILE='/dev/null', PIP_DISABLE_PIP_VERSION_CHECK='1'))
+
+    def check(venv):
+        python = venv / 'bin/python'
+        as_user(python, '-I', '-c', ARM_CHECK, *pins)
+        as_user(python, '-I', '-m', 'pip', 'check')
+
+    if active.exists() or active.is_symlink():
+        try:
+            check(active)
+        except (subprocess.CalledProcessError, OSError) as error:
+            raise RuntimeError('Existing ARM venv failed validation and was preserved: ' + str(active)) from error
+        return
+    exe = python310(folder, dest / '.piper-build/python')
+    as_user('/usr/bin/mkdir', '-p', base)
+    # A venv cannot safely be moved after installation (absolute shebangs).
+    # Build at its final versioned path and publish a symlink only after checks.
+    venv = base / ('.venv-py310-' + os.urandom(8).hex())
+    as_user('/usr/bin/mkdir', '-m', '755', venv)
+    try:
+        as_user(exe, '-I', '-m', 'venv', venv)
+        with tempfile.TemporaryDirectory(dir='/tmp') as td:
+            temp = Path(td)
+            temp.chmod(0o755)
+            wheels = []
+            for src in sorted((folder / 'wheels').glob('*.whl')):
+                item = temp / src.name
+                shutil.copyfile(src, item)
+                item.chmod(0o644)
+                wheels.append(item)
+            if not wheels:
+                raise RuntimeError('No ARM wheels found')
+            as_user(venv / 'bin/python', '-I', '-m', 'pip', 'install',
+                    '--no-index', '--no-deps', *wheels)
+        check(venv)
+        as_user('/usr/bin/ln', '-sT', venv.name, active)
+    except BaseException:
+        as_user('/usr/bin/python3', '-I', '-c', 'import sys, shutil; shutil.rmtree(sys.argv[1])', venv)
+        raise
+
+
+def prepare(args):
+    if os.geteuid() != 0:
+        raise PermissionError('Run prepare as root on the target machine')
+    target = machine(args.role)
+    if args.action == 'prepare':
+        dest = args.destination.resolve()
+        if not (dest / ('piper_wired_node' if args.role == 'cat' else 'piper_teleop_cat_door')).is_dir():
+            raise ValueError('Stage the application source in --destination first')
+    if args.offline:
+        folder = args.offline_dir / args.role
+        names = verify_bundle(folder, target, args.manifest_sha256)
+        files = debs(folder / 'debs') if (folder / 'debs').exists() else []
+        install_packages(names, files, offline=True)
+    else:
+        run('apt-get', 'update')
+        names = packages(target)
+        install_packages(names, debs(args.deb_dir), offline=False)
+    if args.action == 'bootstrap':
+        if args.role == 'arm':
+            run('/usr/bin/python3', '-I', '-c', 'import tkinter, PIL.ImageTk')
+        return
+
+    def build(cache):
+        if args.role == 'cat':
+            build_cat(dest, cache, target['kernel'])
+        else:
+            prepare_arm(dest, cache, args.user, args.home)
+
+    if args.offline:
+        build(folder)
+    else:
+        args.offline_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=args.offline_dir, prefix='online-' + args.role + '-') as td:
+            assets(dict(target, packages=names), Path(td))
+            build(Path(td))
+
+
+def absolute(value):
+    path = Path(value)
+    if not path.is_absolute():
+        raise argparse.ArgumentTypeError('Expected absolute path')
+    return path
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    actions = parser.add_subparsers(dest='action', required=True)
+    for name in ('plan', 'bundle', 'bootstrap', 'prepare'):
+        p = actions.add_parser(name)
+        p.add_argument('--role', required=True, choices=('arm', 'cat'))
+        p.add_argument('--deb-dir', type=absolute)
+        if name != 'plan':
+            p.add_argument('--offline-dir', type=absolute, required=True)
+        if name == 'plan':
+            p.add_argument('--output', type=absolute, required=True)
+        elif name == 'bundle':
+            p.add_argument('--plan', type=absolute, help='JSON from plan, default: resolve on this machine')
+        else:
+            p.add_argument('--offline', action='store_true')
+            p.add_argument('--manifest-sha256', help='Expected SHA256 from the trusted bundle host')
+            if name == 'prepare':
+                p.add_argument('--destination', type=absolute, required=True)
+                p.add_argument('--user', default='arm')
+                p.add_argument('--home', type=absolute, default=Path('/home/arm'))
+    args = parser.parse_args(argv)
+    if args.action == 'plan':
+        args.output.write_text(json.dumps(plan(args.role, args.deb_dir), indent=2))
+        print('plan SHA256:', digest(args.output))
+    elif args.action == 'bundle':
+        spec = json.loads(args.plan.read_text()) if args.plan else plan(args.role, args.deb_dir)
+        if spec['target']['role'] != args.role:
+            parser.error('Wrong role in target plan')
+        bundle(spec, args.offline_dir, args.deb_dir)
+    else:
+        if args.manifest_sha256 and not args.offline:
+            parser.error('--manifest-sha256 requires --offline')
+        if args.deb_dir and args.offline:
+            parser.error('Include vendor debs during plan and bundle, not offline prepare')
+        prepare(args)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as e:
+        sys.exit('Dependency preparation failed: ' + str(e))

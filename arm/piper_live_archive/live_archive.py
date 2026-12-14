@@ -91,7 +91,7 @@ def mounted_peer():
     if len(matches) == 1:
         kind, source = matches[0]
         if kind == 'fuse.sshfs' and source.startswith('cat@'):
-            return source[4:].split(':', 1)[0]
+            return source.split('@', 1)[1].split(':', 1)[0]
     return None
 
 

@@ -4,9 +4,12 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import re
 import stat
+import tempfile
 import subprocess
 import sys
 import time
@@ -20,7 +23,8 @@ CAN = Path('/sys/class/net/piper_can/statistics/tx_packets')
 BOOT = Path('/proc/sys/kernel/random/boot_id')
 STOCK = 'uvcvideo'
 PATCHED = 'piper_uvc'
-PORTS = {'cam0': '2-1.4', 'cam1': '2-1.1', 'cam2': '2-1.2'}
+ROLES = {'cam0', 'cam1', 'cam2'}
+KERNEL_NOTES = Path('/sys/kernel/notes')
 PARAMETERS = ('clock', 'hwtimestamps', 'nodrop', 'quirks', 'timeout', 'trace')
 LOCK = Path('/run/lock/piper-cat-rgb-uvc.lock')
 
@@ -37,15 +41,56 @@ def set_binding(driver, action, interface):
 def read_state(path, *, across_boots=False):
     state = json.loads(path.read_text())
     if across_boots:
-        notes = hashlib.sha256(Path('/sys/kernel/notes').read_bytes()).hexdigest()
+        notes = hashlib.sha256(KERNEL_NOTES.read_bytes()).hexdigest()
         if state['kernel_release'] != subprocess.check_output(['uname', '-r'], text=True).strip() or \
            state['kernel_notes_sha256'] != notes:
             raise RuntimeError('Installed PiPER UVC module is for another kernel build')
     elif state['boot_id'] != BOOT.read_text().strip():
         raise RuntimeError('Camera identity record belongs to another boot')
-    if {r['role']: r['port'] for r in state['cameras']} != PORTS:
-        raise RuntimeError('Camera roles differ from the verified three-camera layout')
+    validate_layout(state['cameras'])
     return sorted(state['cameras'], key=lambda row: int(row['minor']))
+
+
+def validate_layout(cameras):
+    if (len(cameras) != 3 or {r['role'] for r in cameras} != ROLES
+            or any(len({r[key] for r in cameras}) != 3 for key in ('port', 'serial'))
+            or any(not r['serial'] or not re.fullmatch(r'\d+-\d+(?:\.\d+)*', r['port']) for r in cameras)):
+        raise ValueError('Expected three distinct registered D435i cameras and USB ports')
+
+
+def register(config, path):
+    """Record an explicitly assigned, verified layout without touching any driver."""
+    require_no_camera_session()
+    cfg = json.loads(config.read_text())
+    cameras = [dict(role=row['name'], serial=row['serial'], factory_serial=row['factory_serial'],
+                    port=row['usb_path']) for row in cfg['cameras']]
+    validate_layout(cameras)
+    if len({r['factory_serial'] for r in cameras if r['factory_serial']}) != 3:
+        raise ValueError('Missing or duplicate factory serial')
+    for row in cameras:
+        control, stream = verify_camera(row)
+        if binding(control) not in (STOCK, PATCHED) or binding(control) != binding(stream):
+            raise RuntimeError('RGB driver not ready at ' + control)
+        require_rgb_unused(control)
+        nodes = [node for node in (USB/control/'video4linux').glob('video*')
+                 if (node/'index').read_text().strip() == '0']
+        if len(nodes) != 1:
+            raise RuntimeError('Expected one RGB video capture node at ' + control)
+        row['minor'] = int((nodes[0]/'dev').read_text().strip().split(':')[1])
+    if len({r['minor'] for r in cameras}) != 3:
+        raise ValueError('RGB video device numbers overlap')
+    state = dict(cameras=cameras, boot_id=BOOT.read_text().strip(),
+                 kernel_release=os.uname().release,
+                 kernel_notes_sha256=hashlib.sha256(KERNEL_NOTES.read_bytes()).hexdigest())
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as output:
+        temp = Path(output.name)
+        try:
+            json.dump(state, output, indent=2)
+            output.flush()
+            os.fsync(output.fileno())
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
 def verify_camera(record, *, require_usb3=True):
@@ -53,8 +98,10 @@ def verify_camera(record, *, require_usb3=True):
     values = [(dev / name).read_text().strip() for name in ('idVendor', 'idProduct', 'serial')]
     if values != ['8086', '0b3a', record['serial']]:
         raise RuntimeError(f"Identity or USB 3 link changed on {record['role']} at {dev.name}")
-    if require_usb3 and (dev / 'speed').read_text().strip() != '5000':
-        raise RuntimeError(f"{record['role']} does not have its original USB 3 link")
+    if require_usb3:
+        speed = float((dev / 'speed').read_text())
+        if not math.isfinite(speed) or speed < 5000:
+            raise RuntimeError(f"{record['role']} does not have its original USB 3 link")
     return dev.name + ':1.3', dev.name + ':1.4'
 
 
@@ -124,7 +171,8 @@ def switch(cameras, module):
 
 def load_driver(module):
     params = Path('/sys/module') / STOCK / 'parameters'
-    settings = [f'{name}={(params / name).read_text().strip()}' for name in PARAMETERS]
+    settings = [f'{name}={(params / name).read_text().strip()}' for name in PARAMETERS
+                if (params / name).is_file()]
     subprocess.run(['insmod', str(module), *settings], check=True)
 
 
@@ -251,11 +299,17 @@ def status(cameras):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('switch', 'restore', 'status', 'start', 'rebind', 'watch'))
+    parser.add_argument('action', choices=('switch', 'restore', 'status', 'start', 'rebind', 'watch', 'register'))
     parser.add_argument('state', type=Path)
     parser.add_argument('--module', type=Path)
+    parser.add_argument('--config', type=Path, default=Path('/home/cat/piper_wired_node/config.json'))
     parser.add_argument('--across-boots', action='store_true')
     args = parser.parse_args()
+    if args.action == 'register':
+        with LOCK.open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            register(args.config, args.state)
+        return
     cameras = read_state(args.state, across_boots=args.across_boots)
     if args.action in ('switch', 'start'):
         if args.module is None:

@@ -1,0 +1,112 @@
+# 首装依赖与离线包
+
+目标是让联网的 ARM 主机代替无法访问公网的 LubanCat 下载文件。命令均在同一版完整仓库的根目录执行，使用系统 Python。示例用可移动介质挂载点 `/media/usb`，也可以把文件经已核验身份的 SSH 通道传输。所有目录参数使用绝对路径。
+
+| 角色 | 支持的系统 | 构建位置 |
+| --- | --- | --- |
+| `arm` | x86_64 主机，Ubuntu 22.04 或 24.04 | ARM 主机，Python 3.10 虚拟环境 |
+| `cat` | RK3588 LubanCat，arm64，Ubuntu 22.04 厂商系统 | Cat 本机，用当前内核对应的头文件编译驱动 |
+
+两端都要有可启动系统、Python 3、APT、dpkg 和管理员权限。首装介质需同时携带**完整项目源码**和**对应目标机的依赖目录**。依赖包不包含操作系统、USB gadget 固件、SSH 凭据、机器人标定或运行数据。尚未配置 RNDIS 的新板可在本机终端或串口上先导出清单，用移动介质传输。如果使用安装向导远程部署，需先让 ARM 能通过有线链路登录 Cat。
+
+## 一、用 Cat 的清单在联网 ARM 上制包
+
+1. 在离线 Cat 上导出计划。此操作只使用本机已安装包状态和本机 APT 索引，不更新软件源、不安装任何包。
+
+   ```bash
+   mkdir -p /media/usb/piper-plan
+   /usr/bin/python3 -m deploy.deps plan --role cat \
+       --output /media/usb/piper-plan/cat.json
+   ```
+
+   记录命令输出的 `plan SHA256`。清单包含目标内核、系统版本、架构、依赖名和缺少的 deb 下载地址及 SHA256。若配置了私有软件源，按私有配置管理清单。
+
+   如果 APT 找不到 `librockchip-mpp-dev` 或与 `uname -r` 匹配的内核头，将厂商提供并验证过的 arm64 或 all 架构 deb 连同对应运行库放入独立的 `/media/usb/vendor-cat/`。将 `--deb-dir /media/usb/vendor-cat` 同时追加到本步骤和下一步的命令。脚本会请求安装该目录顶层的所有 deb，请只放本机需要的软件包。若当前系统已有匹配的 `/lib/modules/$(uname -r)/build/Makefile`，无需再下载内核头。
+
+2. 将介质接入联网 ARM。对照 Cat 显示的摘要，再运行下载。
+
+   ```bash
+   sha256sum /media/usb/piper-plan/cat.json
+   /usr/bin/python3 -m deploy.deps bundle --role cat \
+       --plan /media/usb/piper-plan/cat.json \
+       --offline-dir /media/usb/piper-deps
+   ```
+
+   ARM 按 Cat 指定的版本和架构下载，不会在 ARM 上安装这些 deb。工具同时下载固定版本的 RealSense SDK wheel 和 12 个 UVC 上游源文件。供应商 deb 通过文件名及 SHA256 与计划核对。全部下载完成后生成 `/media/usb/piper-deps/cat/manifest.json`，请把输出的 **manifest.json SHA256** 单独保存。已有 `cat/` 不会被覆盖，重新打包时请换新目录。
+
+3. 将整个 `piper-deps/cat/` 连同完整源码带回 Cat。给安装向导的离线包路径填写父目录 `/media/usb/piper-deps`。Cat 端 CLI 执行时也要使用该目录在 **Cat 本机**的实际路径。仅需安装系统依赖时，在 Cat 上执行以下命令，并把摘要变量换成制包机保存的值。
+
+   ```bash
+   CAT_SHA256='替换成制包机显示的64位摘要'
+   sudo /usr/bin/python3 -m deploy.deps bootstrap --role cat \
+       --offline-dir /media/usb/piper-deps --offline --manifest-sha256 "$CAT_SHA256"
+   ```
+
+   正常向导会在准备阶段安装依赖。已能登录 Cat 时可跳过单独的 `bootstrap`。离线安装不再传入 `--deb-dir`，所需厂商包已经随离线包复制。
+
+### 清单导出或下载失败
+
+- `Unable to locate package` 通常说明 Cat 镜像没有完整的 APT 索引，或厂商源没有对应版本。可以在目标系统临时联网执行 `sudo apt-get update` 后重新导出，也可以通过受信任的同版镜像提供匹配的索引或一整套缺少的本地 deb，并使用 `--deb-dir`。仅凭一台联网的 x86 主机，无法推断厂商内核头和板上已安装的包。
+- 下载报 404 或校验失败时，请更新目标系统的索引并重新导出。不要手工替换为其他版本的文件。离线包是相对于目标镜像已装包的增量，已经安装且满足要求的包通常不会再次下载。重新刷机、切换内核或更换目标主机后请重新导出。
+- 缺少 BSP、SDK、驱动源或所需 wheel 时会停止。请保留终端中的包名或报错路径，以便补齐后重试。
+
+## 二、ARM 首装和 ARM 离线包
+
+若 ARM 能联网，首次打开安装界面前可先装系统 GUI 和其他系统依赖。该命令还会验证系统 Python 能导入 Tk 和 PIL.ImageTk。
+
+```bash
+sudo /usr/bin/python3 -m deploy.deps bootstrap --role arm --offline-dir /var/cache/piper-deps
+```
+
+若 ARM 也离线，在**目标 ARM** 导出清单，在另一台具备 Python 3 和 pip 的联网 Linux x86_64 机器上制包。两种角色可以共用同一父目录。
+
+```bash
+# 目标 ARM
+mkdir -p /media/usb/piper-plan
+/usr/bin/python3 -m deploy.deps plan --role arm --output /media/usb/piper-plan/arm.json
+
+# 联网的 Linux x86_64 制包机
+sha256sum /media/usb/piper-plan/arm.json
+/usr/bin/python3 -m deploy.deps bundle --role arm \
+    --plan /media/usb/piper-plan/arm.json --offline-dir /media/usb/piper-deps
+
+# 回到目标 ARM
+ARM_SHA256='替换成ARM制包时显示的64位摘要'
+sudo /usr/bin/python3 -m deploy.deps bootstrap --role arm \
+    --offline-dir /media/usb/piper-deps --offline --manifest-sha256 "$ARM_SHA256"
+```
+
+系统包包含 `python3-tk`、`python3-pil`、`python3-pil.imagetk`、`openssh-client`、SSHFS、网络及 USB 工具。采集环境另按 `arm/requirements.txt` 下载 CPython 3.10 的二进制 wheel。Ubuntu 24.04 缺少 Python 3.10 时会额外下载官方 CPython 3.10.18 源码和构建依赖，准备阶段安装到 `/opt/piper-python/3.10.18`。系统 Python 不会被替换。
+
+## 三、直接调用依赖准备模块
+
+通常由安装向导负责下列步骤。手动检查依赖或构建时，先暂存对应角色的项目源码。以下示例在 Cat 上执行，`CAT_SHA256` 沿用第一节的值。
+
+```bash
+STAGE=$(sudo mktemp -d /var/tmp/piper-stage.XXXXXXXX)
+sudo /usr/bin/python3 -c 'from deploy.layout import stage_sources; from pathlib import Path; import sys; stage_sources("cat", Path(sys.argv[1]))' "$STAGE"
+sudo /usr/bin/python3 -m deploy.deps prepare --role cat --destination "$STAGE" \
+    --offline-dir /media/usb/piper-deps --offline --manifest-sha256 "$CAT_SHA256"
+```
+
+ARM 端同样使用新暂存目录。
+
+```bash
+STAGE=$(sudo mktemp -d /var/tmp/piper-stage.XXXXXXXX)
+sudo /usr/bin/python3 -c 'from deploy.layout import stage_sources; from pathlib import Path; import sys; stage_sources("arm", Path(sys.argv[1]))' "$STAGE"
+sudo /usr/bin/python3 -m deploy.deps prepare --role arm --user arm --home /home/arm \
+    --destination "$STAGE" --offline-dir /media/usb/piper-deps --offline --manifest-sha256 "$ARM_SHA256"
+```
+
+目标机可联网时，去掉 `--offline` 和 `--manifest-sha256 "$..."`，将 `--offline-dir` 指向本机可写的临时下载目录。联网准备会执行 APT 更新、安装并下载所需资源，不会顺带生成可复用的离线包。联网时也可以通过 `--deb-dir` 补齐厂商软件包。
+
+- Cat 使用系统 Python，实测导入 SDK、numpy、PIL、msgpack 和项目的原生 HDF5 绑定。随后检查内核模块版本、MPP 和 JPEG 的动态链接，构建 `v4l2_capture`、`piper_uvc.ko` 和三个监控程序。构建结果位于暂存目录。安装器再根据 `system_files()` 的路径和权限安装系统文件。此步骤不启动控制服务、不重绑摄像头。
+- ARM 使用普通用户权限创建独立的版本目录，验证导入、版本及 `pip check` 后发布 `~/piper_teleop_cat/.venv-py310` 软链接。若已有环境，验证通过就复用，失败则保留原目录并报告错误。
+- `bootstrap` 和 `prepare` 会修改系统软件包状态。系统包、私有 Python 和新建的虚拟环境不在项目文件回退日志内。构建成功也不能证明相机、USB 链路或机械臂已通过现场验收。
+
+## 四、校验范围
+
+- APT 下载依据目标机已经验证过的软件源索引，读取精确版本的 SHA256。工具不会仅依赖 `--print-uris` 可能提供的 MD5。预置厂商 deb 的来源由提供者确认。
+- RealSense SDK 和 UVC 上游源码的预期摘要固定在仓库中。ARM wheel 由 pip 按固定版本要求解析，CPython 源码默认从 python.org 经 HTTPS 下载。若另有经核验的 CPython 源码 SHA256，可在制包或联网准备进程中设置 `PIPER_PYTHON_SHA256`。默认仓库没有为每个 ARM wheel 和 CPython 压缩包预置独立摘要。
+- 离线安装检查角色、系统版本、架构、内核、文件集合和每个文件的 SHA256，拒绝符号链接。ARM 还会核对 `requirements.txt`。离线模式不运行 APT 更新，禁用 APT 网络源和 pip 索引，缺少驱动源文件会直接终止。
+- 文件摘要只能检测相对于清单的变化。为防止整个介质及清单一并被替换，请从独立可信渠道核对制包机保存的摘要，并使用 `--manifest-sha256`。仓库源码和安装介质都必须来自可信来源。

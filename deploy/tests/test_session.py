@@ -1,0 +1,167 @@
+"""Desktop integration checks. All device access, SSH and privileged operations are fake."""
+import argparse
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+from deploy import session, transport
+from deploy.tests.test_layout import pair
+
+
+class Sessions(unittest.TestCase):
+    def make(self):
+        current = object.__new__(session.Session)
+        current.tag='20260101-094101-12345678'
+        current.log=Mock()
+        current.board=Mock()
+        current.host=session.USB
+        current.rebind=False
+        current.preview_worker=None
+        current.roles=[]
+        current.pending=False
+        current.options={}
+        current.rndis=pair()['rndis']
+        current.setup_usb=Mock()
+        current.open=Mock()
+        current.inventory=Mock(return_value={'arm':[],'cat':[]})
+        current.step=Mock(return_value={'warnings':[]})
+        return current
+
+    def test_first_boot_ethernet_before_arm_usb(self):
+        s=self.make()
+        s.host='192.168.1.9'
+        history=[]
+        s.setup_usb.side_effect=lambda:history.append('arm USB')
+        s.step.side_effect=lambda role,action,**kw:history.append(role+' '+action)
+        with patch.object(transport.Board,'read_key',return_value=s.board.host_key):
+            s.connect()
+        self.assertEqual(history,['arm begin','cat begin','cat network','arm USB'])
+        self.assertTrue(s.pending)
+        self.assertEqual(s.roles,['arm','cat'])
+
+    def test_management_host_mismatch_cannot_install(self):
+        s=self.make()
+        with patch.object(transport.Board,'read_key',return_value='another board'):
+            with self.assertRaisesRegex(RuntimeError,'指纹'):
+                s.connect()
+        s.inventory.assert_not_called()
+        s.cancel()
+        self.assertFalse(s.pending)
+        self.assertEqual([c.args[0] for c in s.step.call_args_list if c.args[1]=='rollback'],['arm','cat'])
+
+    def test_no_auto_selection_when_ambiguous(self):
+        with self.assertRaises(ValueError):
+            session.select([{'serial':'1'},{'serial':'2'}])
+        with self.assertRaises(ValueError):
+            session.select([{'serial':'1'},{'serial':'1'}],'1')
+        with self.assertRaises(ValueError):
+            transport.host_ip('192.168.56.1; whoami')
+
+    def test_camera_only_does_not_regenerate_keys(self):
+        s=self.make()
+        s.rebind=True
+        plan=pair()
+        s.install(plan)
+        self.assertNotIn('link',plan)
+        self.assertEqual([(c.args[0], c.args[1]) for c in s.step.call_args_list],
+                         [('cat','apply'),('arm','apply'),('cat','verify'),('arm','verify'),
+                          ('cat','commit'),('arm','commit')])
+
+    def test_failed_verification_cannot_commit(self):
+        s=self.make()
+        s.roles=['arm','cat']
+        s.pending=True
+        def fake(role,action,**kw):
+            if action=='verify' and role=='arm':
+                raise RuntimeError('camera time out')
+            return {'warnings':[]}
+        s.step.side_effect=fake
+        with self.assertRaisesRegex(RuntimeError,'time out'):
+            s.install(pair())
+        self.assertTrue(s.pending)
+        s.cancel()
+        actions=[c.args[1] for c in s.step.call_args_list]
+        self.assertNotIn('commit',actions)
+        self.assertEqual(actions.count('rollback'),2)
+
+    def test_cancel_does_not_roll_back_before_both_prechecks(self):
+        cmd=Mock(side_effect=[{},ValueError('backup')])
+        with self.assertRaisesRegex(RuntimeError,'backup'):
+            session.rollback_pair(cmd,['arm','cat'],'tag',print)
+        self.assertEqual([c.args[1] for c in cmd.call_args_list],['precheck','precheck'])
+
+    def test_source_bundle_excludes_runtime_secrets(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            for name in ['cat/link.key','cat/logs/state.py','arm/.venv-py310/other.py',
+                         'arm/home_planner.py','cat/.env','arm/config.json','cat/node.py']:
+                file=root/name
+                file.parent.mkdir(exist_ok=True,parents=True)
+                file.touch()
+            self.assertEqual(set(transport.deploy_files(root)),
+                             {Path('cat/node.py'),Path('arm/config.json'),Path('install.sh')})
+
+    def test_askpass_is_private_and_single_use(self):
+        import socket
+        with tempfile.TemporaryDirectory() as td:
+            with transport.askpass(Path(td),'test-value') as env:
+                self.assertNotIn('test-value',str(env))
+                self.assertNotIn('test-value',Path(env['SSH_ASKPASS']).read_text())
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.connect(env['PIPER_ASK_SOCKET'])
+                    self.assertEqual(sock.recv(128),b'test-value\n')
+            self.assertFalse(Path(env['PIPER_ASK_SOCKET']).exists())
+
+
+@unittest.skipUnless(os.environ.get('PIPER_TEST_TK')=='1','Run with PIPER_TEST_TK=1 inside an X session')
+class Views(unittest.TestCase):
+    def test_three_live_views_and_rebinding(self):
+        from deploy import gui
+        import tkinter as tk
+        root=tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        plan=pair()
+        saved={'assignments':plan['assignments'],'base':False,'rndis_serial':None,
+               'arm_serial':plan['arm_can']['id_serial'],'cat_serial':plan['cat_can']['serial']}
+        with patch.object(gui.devices,'scan',return_value={'rndis':[plan['rndis']]}), \
+                patch.object(session,'previous',return_value=saved):
+            w=gui.Wizard(root,argparse.Namespace(offline_dir='',vendor='',rebind=True))
+        self.assertEqual(w.step,0)
+        w.job=Mock()
+        w.show_devices(dict(cameras=list(reversed(plan['cameras'])),arm=[plan['arm_can']],cat=[plan['cat_can']]))
+        self.assertEqual(w.step,1)
+        stream=io.BytesIO()
+        gui.Image.new('RGB',(12,8),'blue').save(stream,format='JPEG')
+        for i,c in enumerate(w.view_cards):
+            serial=plan['cameras'][i]['factory_serial']
+            self.assertEqual(c['mapping'][c['dev'].get()],serial)
+            w.frame(dict(factory_serial=serial,jpeg=base64.b64encode(stream.getvalue())))
+            with patch.object(c['picture'],'winfo_width',return_value=160), \
+                    patch.object(c['picture'],'winfo_height',return_value=90):
+                w.draw(c)
+            self.assertIn('image',c)
+        first,second,_=w.view_cards
+        first['dev'].set(second['dev'].get())
+        with patch.object(gui.messagebox,'showwarning') as warn:
+            w.install()
+            warn.assert_called_once()
+        second['dev'].set(next(k for k,v in second['mapping'].items() if v==plan['cameras'][0]['factory_serial']))
+        first['rot'].set('270°')
+        w.work=lambda title,fn,callback:fn()
+        w.install()
+        args=w.job.make_plan.call_args.args
+        self.assertEqual(args[:2],('NEW-A','NEW-C'))
+        self.assertEqual(args[2]['cam0']['rotation'],270)
+        self.assertEqual(args[2]['cam0']['factory_serial'],plan['cameras'][1]['factory_serial'])
+        w.job.install.assert_called_once()
+
+
+if __name__=='__main__':
+    unittest.main()

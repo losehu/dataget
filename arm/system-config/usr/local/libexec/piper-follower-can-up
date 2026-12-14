@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-serial=002E00474648570C20303731
+serial=${PIPER_LOCAL_FOLLOWER_SERIAL:?Set the USB serial for explicit local-only use}
 device=
 for path in /sys/class/net/can*; do
   [[ -e "$path" ]] || continue

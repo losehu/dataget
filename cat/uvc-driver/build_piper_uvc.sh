@@ -33,6 +33,10 @@ FILES="Makefile uvc_driver.c uvc_queue.c uvc_v4l2.c uvc_video.c uvc_ctrl.c \
 
 mkdir -p upstream
 for f in $FILES; do
+    if [ ! -f "upstream/$f" ] && [ "${PIPER_OFFLINE:-0}" = 1 ]; then
+        echo "Missing offline UVC source: $f" >&2
+        exit 1
+    fi
     [ -f "upstream/$f" ] || curl -sSfL -o "upstream/$f" "$BASE/$f"
 done
 # The patch applies to these exact bytes; a silent upstream change must not build.

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from monitor import (CAMERA_PORTS, CAT_DATA, LOG_ROOT, TRIGGER, Sources, compact,
+from monitor import (camera_ports, usb_hubs, CAT_DATA, LOG_ROOT, TRIGGER, Sources, compact,
                      net_counters, preview_tcp, publish, stamp)
 
 TRACE = Path('/sys/kernel/tracing/instances')
@@ -153,13 +153,14 @@ def counters(path, keys):
 
 def sample(now, targets):
     usb = {}
-    for name in ('2-1', *CAMERA_PORTS):
+    ports = camera_ports().values()
+    for name in (*usb_hubs(ports), *ports):
         path = Path('/sys/bus/usb/devices')/name
         usb[name] = counters(path, ('speed','devnum','power/runtime_status','power/usb3_hardware_lpm_u1',
                                     'power/usb3_hardware_lpm_u2'))
     stats = {}
     for driver in ('uvcvideo', 'piper_uvc'):
-        for path in (Path('/sys/kernel/debug/usb') / driver).glob('2-*-4/stats'):
+        for path in (Path('/sys/kernel/debug/usb') / driver).glob('*-*-4/stats'):
             stats[path.parent.name] = read(path)
     net = {dev:net_counters(dev) for dev in ('usb0','eth0','eth1')}
     preview = preview_tcp('sport')

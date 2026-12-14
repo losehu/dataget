@@ -21,6 +21,13 @@ from camera_modes import verify_mode
 from transport_profiles import endpoint_profiles
 
 
+def physical_usb_port(path):
+    matches = re.findall(r'/(\d+-[\d.]+):\d+\.\d+', path)
+    if not matches:
+        raise RuntimeError('无法识别 RealSense USB 端口：' + path)
+    return matches[-1]
+
+
 def factory_identities(required_rgb=0):
     driver = os.environ.get('PIPER_RGB_DRIVER')
     if driver and required_rgb:
@@ -38,10 +45,9 @@ def factory_identities(required_rgb=0):
     for device in rs.context().query_devices():
         serial=device.get_info(rs.camera_info.serial_number)
         port=device.get_info(rs.camera_info.physical_port)
-        matches=re.findall(r'/(\d+-[\d.]+):\d+\.\d+', port)
-        if not matches or serial in identities:
+        if serial in identities:
             raise RuntimeError('无法唯一识别 RealSense 出厂序列号: '+serial)
-        identities[serial]=matches[-1]
+        identities[serial]=physical_usb_port(port)
     return identities
 
 
@@ -57,7 +63,7 @@ def read_exact(stream, count):
     return b''.join(chunks)
 
 
-def camera_device(camera, identities=None):
+def camera_device(camera, identities=None, *, check_driver=True):
     serial = camera['serial']
     usb_path = camera.get('usb_path')
     if camera.get('factory_serial'):
@@ -69,17 +75,24 @@ def camera_device(camera, identities=None):
         parent = Path('/sys/bus/usb/devices')/usb_path
         if ((parent/'idVendor').read_text().strip(), (parent/'idProduct').read_text().strip()) != ('8086', '0b3a'):
             raise RuntimeError('USB camera path does not contain the configured RealSense: '+usb_path)
+        if camera.get('usb_path') and camera.get('factory_serial') and (parent/'serial').read_text().strip() != serial:
+            raise RuntimeError('出厂序列号与 USB 序列号不匹配，请重新登记相机：' + serial)
+    failures = []
     for path in sorted(glob.glob('/sys/class/video4linux/*')):
-        props = subprocess.check_output(['udevadm', 'info', '-q', 'property', '-p', path], text=True)
         device_path = os.path.realpath(path+'/device')
-        identity_matches = (device_path.endswith('/'+usb_path+':1.3') if usb_path else
-                            'ID_SERIAL_SHORT='+serial in props.splitlines())
-        if not identity_matches:
+        # Probe only the matching USB RGB interface. Other nodes can still
+        # be settling after a reconnect and may not have a udev database row.
+        if not device_path.endswith(':1.3'):
             continue
-        # RealSense RGB is the UVC interface 1.3, not the IR/depth stream.
-        if not os.path.realpath(path+'/device').endswith(':1.3'):
-            continue
-        expected_driver = os.environ.get('PIPER_RGB_DRIVER')
+        if usb_path:
+            if not device_path.endswith('/'+usb_path+':1.3'):
+                continue
+        else:
+            props = subprocess.check_output(['udevadm', 'info', '-q', 'property', '-p', path],
+                                            text=True, timeout=3)
+            if 'ID_SERIAL_SHORT='+serial not in props.splitlines():
+                continue
+        expected_driver = os.environ.get('PIPER_RGB_DRIVER') if check_driver else None
         if expected_driver and (Path(path) / 'device' / 'driver').resolve().name != expected_driver:
             continue
         device = '/dev/'+os.path.basename(path)
@@ -89,7 +102,10 @@ def camera_device(camera, identities=None):
             info = json.loads(result.stdout)
             if info['capture'] and 'YUYV' in info['formats']:
                 return device
-    raise RuntimeError('Cannot find RealSense RGB capture device: '+serial)
+        elif result.stderr:
+            failures.append(device + ': ' + result.stderr.strip()[:200])
+    detail = '；'.join(failures)
+    raise RuntimeError('找不到可用的 RealSense RGB 设备 ' + serial + ('：' + detail if detail else ''))
 
 
 def main():

@@ -1,7 +1,20 @@
 # PiPER 遥操数据采集：ARM + LubanCat
 
-PiPER 机械臂遥操数据采集系统的**全部源码与系统配置**。按本文从零装一套新的
-ARM + LubanCat，就能复现现在这套在跑的采集链路（含实时调度、中断绑核、相机驱动与硬件编码）。
+## 一键部署开门版
+
+在接主臂的 **Ubuntu 22.04 / 24.04 x86_64 桌面主机（ARM）** 上，用普通账户在仓库根目录启动中文部署助手。
+
+```bash
+./install.sh
+```
+
+已有离线包时运行 `./install.sh --offline-dir /media/usb/piper-deps`，把示例路径换成离线包父目录的绝对路径。
+
+Cat 使用 RK3588 LubanCat 厂商版 Ubuntu 22.04。可通过已有 USB RNDIS 登录，或先填写临时管理网线的 IPv4 地址。两端需要有 sudo 权限的普通账户，Cat 需要开启 SSH。助手按实际序列号配对，在实时预览中选择三路相机视角，采集使用 USB RNDIS。安装过程不启动跟随。手动启动跟随时仍有原来的基础回位。
+
+**先读 [部署与回退说明](deploy/README.md) 和 [离线依赖说明](deploy/OFFLINE.md)。** 下文保留原设备的架构、手工部署资料与实测记录。USB RNDIS 和 CAN 序列号规则已改为模板，**不要把模板直接复制到系统目录**。全新硬件仍需现场验收。
+
+## 系统结构
 
 ```
 ARM 主机 (x86_64, Ubuntu 24.04/6.8)        LubanCat (RK3588, Ubuntu 22.04, 6.1.84)
@@ -13,15 +26,15 @@ ARM 主机 (x86_64, Ubuntu 24.04/6.8)        LubanCat (RK3588, Ubuntu 22.04, 6.1
                               或网线 ──→      eth1 192.168.1.3  (ARM 侧 eno1 192.168.1.1)
 ```
 
-两条链路只能二选一，由两端配置里的 `connection_profile` 指定（`usb_rndis` / `ethernet`），
-不会自动切换。固定 IP 和网口名写死在 `transport_profiles.py` 里，两端必须对得上。
+部署助手使用 `usb_rndis`。保留的千兆网线采集模式需要另行绑定两端的直连网卡，程序不会自动切换链路。图中的网口名为原机示例。
 
 ## 仓库目录
 
 | 目录 | 部署位置 | 内容 |
 |---|---|---|
-| `arm/piper_teleop_cat_door/` | ARM `~/piper_teleop_cat_door/` | **采集程序（当前在用的就是它）**：开门 MIT 助力版 + 从臂回零规划 + 边录边传状态条。说明见其中 `README_MIT助力.txt` |
-| `arm/piper_teleop_cat/` | ARM `~/piper_teleop_cat/` | **不是程序，只有共享配置**：`network.json`（开门版把 `transport_profiles.ROOT` 写死指到这里）、`network.arm.json`、RNDIS udev 规则。`link.key` 和 venv 也放这个目录，见二、四-1 |
+| `install.sh`、`deploy/` | 在 ARM 桌面启动 | 中文部署助手、离线制包和回退工具 |
+| `arm/piper_teleop_cat_door/` | ARM `~/piper_teleop_cat_door/` | 开门版采集程序，含两档跟随和边录边传状态条。助手部署时关闭从臂回零轨迹规划 |
+| `arm/piper_teleop_cat/` | ARM `~/piper_teleop_cat/` | 共享网络配置和 udev 模板。安装后 `link.key` 和 venv 也放在这个目录 |
 | `arm/piper_live_archive/` | ARM `~/piper_live_archive/` | 边录边传：采集时把已审核数据搬到 ARM 并腾出 LubanCat 空间（见六） |
 | `arm/system-config/` | ARM `/` | systemd 单元、udev 规则、NetworkManager 配置、`/usr/local/sbin`、`/usr/local/libexec` |
 | `arm/desktop/` | ARM `~/桌面/` | 桌面启动器（采集程序自己的 `.desktop` 在程序目录里） |
@@ -35,10 +48,9 @@ ARM 主机 (x86_64, Ubuntu 24.04/6.8)        LubanCat (RK3588, Ubuntu 22.04, 6.1
 
 ---
 
-# 一、部署顺序
+# 一、手工部署资料
 
-换一套新机器时照这个顺序走。**每一步做完立刻跑它的核对命令**——这套系统少装一个单元
-不会报错，只会在几十条数据之后偶尔冒一条质检异常，很难回头查。
+下表用于查阅各组件的关系。新机器请先用 [部署助手](deploy/README.md) 完成配对和安装。助手已生成本机配置、规则和密钥，部署后请勿再执行旧版整目录复制、密钥生成或历史补丁操作。下文路径以旧机账户 `arm`、`cat` 为例。
 
 | # | 做什么 | 在哪 | 章节 |
 |---|---|---|---|
@@ -60,7 +72,7 @@ ARM 与 LubanCat 之间接 USB（Type-C，走 gadget）或千兆网线。
 
 ---
 
-# 二、部署前要自己准备的东西（不在仓库里）
+# 二、由部署助手生成或构建的文件
 
 ## 1. `link.key`：ARM↔LubanCat 链路 HMAC 密钥（必需）
 
@@ -69,7 +81,7 @@ ARM 与 LubanCat 之间接 USB（Type-C，走 gadget）或千兆网线。
 ```sh
 head -c 32 /dev/urandom > link.key
 chmod 600 link.key
-# 拷到 ARM  ~/piper_teleop_cat/link.key（采集程序通过写死的 ROOT 读这里）
+# 拷到 ARM  ~/piper_teleop_cat/link.key（开门版共用这个目录）
 # 拷到 Cat  /home/cat/piper_wired_node/link.key
 ```
 
@@ -82,8 +94,8 @@ chmod 600 link.key
 | 文件 | 内容 | 怎么来 |
 |---|---|---|
 | `storage_key` | 挂 LubanCat 数据目录用的 SSH 私钥 | `ssh-keygen -t ed25519 -f storage_key -N ""`，公钥追加到 Cat 的 `~cat/.ssh/authorized_keys` |
-| `storage_known_hosts` | 对应的 LubanCat 主机公钥 | `ssh-keyscan 192.168.56.1 > storage_known_hosts` |
-| `storage_transport` | 当前链路（`ethernet` / `usb_rndis`） | 由 `piper-cat-storage-transport` 自动写入 |
+| `storage_known_hosts` | 对应的 LubanCat 主机公钥 | 通过 Cat 本机核对主机指纹后登记 |
+| `storage_transport` | 当前链路（`ethernet` / `usb_rndis`） | 助手写入 `usb_rndis`，缺少此文件会回落到 `ethernet` |
 
 ## 3. 构建产物（可重建，所以不入库）
 
@@ -92,11 +104,10 @@ chmod 600 link.key
 | LubanCat `v4l2_capture` | `cat/piper_wired_node/build_v4l2_capture.sh` |
 | LubanCat `/opt/piper-cat-rgb-uvc/piper_uvc.ko` | `cat/uvc-driver/build_piper_uvc.sh` |
 | LubanCat `/opt/piper-camera-monitor/{usb_status,uvc-work}` | `cat/system-config/opt/piper-camera-monitor/src/build.sh` |
-| ARM `tools/realsense_sdk/` | 按 `tools/realsense_sdk_wheel.json` 的 URL 下载 wheel（校验 sha256），再跑 `tools/unpack_realsense_sdk.py` |
+| Cat `piper_wired_node/tools/realsense_sdk/` | 按 Cat 的 `tools/realsense_sdk_wheel.json` 获取并校验 wheel，再运行同目录的 `unpack_realsense_sdk.py` |
 | ARM venv `~/piper_teleop_cat/.venv-py310` | `arm/requirements.txt` |
 
-`cameras.json` 也不入库：它是运行时状态不是配置，`camera_bindings.py` 自己探测端口、角色、
-序列号和设备号后写进去。
+助手使用 Cat 上的 RealSense SDK 查询 D435i 出厂序列号与内参，实际取流使用 V4L2。相机视角由操作员在预览中指定，助手将相同配置写到两端，再执行 `camera_bindings.py register`，生成本机的 `/opt/piper-cat-rgb-uvc/cameras.json`。这一步必须在启动驱动绑定服务前完成。
 
 ---
 
@@ -104,8 +115,7 @@ chmod 600 link.key
 
 ## 1. 系统包
 
-见 `cat/requirements-system.txt`。要点：**不用 venv，全部跑系统 python3**（3.10.12）；
-**不装 h5py**（`native_hdf5.py` 用 ctypes 直接调系统 `libhdf5_serial.so.103`）。
+完整依赖见 [首装依赖与离线包](deploy/OFFLINE.md)。Cat 使用系统 Python 3.10，另需上面列出的本地 RealSense SDK。HDF5 可用 `native_hdf5.py` 直接调用系统库。下面只列部分系统包。
 
 ```sh
 sudo apt install python3-numpy python3-pil python3-msgpack \
@@ -147,16 +157,15 @@ sudo systemctl restart NetworkManager
   所以其他 UVC 设备照常由内核自带的 `uvcvideo` 接管。
 
 ```sh
-cd cat/uvc-driver && ./build_piper_uvc.sh      # 产出 build/piper_uvc.ko，安装步骤见脚本开头注释
+cd cat/uvc-driver && ./build_piper_uvc.sh      # 产出 build/piper_uvc.ko，先登记相机再启用服务
 ```
 
 补丁是针对 LubanCat 内核某个固定 commit 的 12 个上游文件，构建脚本先按 sha256 校验再打补丁。
-**下载上游源码需要外网，LubanCat 本机没有**：先在有外网的机器上跑一次，把
-`cat/uvc-driver/upstream/` 整个拷过去，再在 LubanCat 上编译（需要对应内核头）。
+Cat 无法联网时，可按 [离线制包](deploy/OFFLINE.md) 在 ARM 上下载上游源码，再在 Cat 上使用与当前内核匹配的头文件编译。
 
 `piper-cat-rgb-uvc.service` 负责开机加载 `.ko` 并把三个 RGB 接口从 `uvcvideo` 解绑、重绑到它。
 
-不想用它时删掉那个 drop-in 即可退回自带 `uvcvideo`（相机能识别，但三路 720p 同时采集会重新丢帧）。
+首次预览可使用系统 `uvcvideo`。正式采集保留驱动检查，三路 720p 同时采集需要加深接收队列。
 
 ## 4. `v4l2_capture`：取帧 + 硬件 JPEG
 
@@ -170,17 +179,12 @@ cd /home/cat/piper_wired_node && ./build_v4l2_capture.sh
 
 ## 5. 程序目录
 
-```sh
-rsync -a cat/piper_wired_node/ cat@<cat-ip>:/home/cat/piper_wired_node/
-```
-
-然后改 `/home/cat/piper_wired_node/network.json`：
+助手根据实际设备生成 `~/piper_wired_node/network.json`。重点核对以下两项。
 
 - `can_serial`：从臂 USB-CAN 适配器的序列号（**换适配器必须改**）
 - `connection_profile`：`usb_rndis` 或 `ethernet`，要和 ARM 侧一致
 
-接口名不持久（只插一个适配器时它就是 `can0`），所以用 `piper-wired-can-up.py` 按序列号
-把它改名成 `piper_can`，1 Mbps。
+接口名在重启后可能变化。两台机器上的 `piper-wired-can-up.py` 读取各自的 `/etc/piper/can.json`，核对 USB 序列号和 udev 身份。助手为 Cat 配置 `piper_can`，速率为 1 Mbps。
 
 **改完代码要重启哪个服务**：写 HDF5 的是 `piper-cat-video.service`
 （`wired_video_node.py` → `preview_service.py` → `local_recorder.py` → `recorder.py`），
@@ -195,6 +199,8 @@ rsync -a cat/piper_wired_node/ cat@<cat-ip>:/home/cat/piper_wired_node/
 动了 `wired_node.py` / `wired_common.py` / `wired_route.py` 才是重启 `piper-cat-node`。
 
 ## 6. `cat/system-config/`：调度与中断配置
+
+以下命令仅用于查阅旧机部署顺序。新装需要先生成本机 CAN 绑定、相机登记文件和对应账户的权限规则。
 
 ```sh
 sudo cp -r cat/system-config/etc/* /etc/
@@ -238,6 +244,8 @@ sudo reboot        # system.conf.d 的 CPUAffinity 要重启后才对所有进�
 
 ## 1. Python 环境
 
+下例适用于系统源提供 Python 3.10 的旧主机。Ubuntu 24.04 可通过助手构建独立的 3.10 环境，详见 [离线依赖说明](deploy/OFFLINE.md)。
+
 ```sh
 sudo apt install python3.10 python3.10-venv python3-tk sshfs
 python3.10 -m venv ~/piper_teleop_cat/.venv-py310
@@ -248,57 +256,23 @@ python3.10 -m venv ~/piper_teleop_cat/.venv-py310
 
 ## 2. 网络
 
+`70-piper-cat-rndis.rules` 中的 `__RNDIS_SERIAL__` 由部署助手根据本机识别的 LubanCat USB gadget 序列号填入。生成的规则将对应网口命名为 `piperusb0`，ARM 的共享 `network.json` 同时记录 `rndis_serial`。换板后重新配对，不要沿用旧机规则。
+
+可在 ARM 上只读核对检测到的设备和实际生效的规则。
+
 ```sh
-sudo cp arm/system-config/etc/NetworkManager/system-connections/piper-direct-rndis.nmconnection \
-        /etc/NetworkManager/system-connections/
-sudo chmod 600 /etc/NetworkManager/system-connections/piper-direct-rndis.nmconnection
-sudo cp arm/system-config/etc/udev/rules.d/70-piper-cat-rndis.rules /etc/udev/rules.d/
-sudo udevadm control --reload
-sudo systemctl restart NetworkManager
+python3 -m deploy.devices scan
+cat /etc/udev/rules.d/70-piper-cat-rndis.rules
+ip -4 addr show piperusb0
 ```
 
-`70-piper-cat-rndis.rules` 按 **LubanCat gadget 的 USB 序列号**把网口改名成 `piperusb0`：
-
-```
-ACTION=="add", SUBSYSTEM=="net", ATTRS{idVendor}=="2207", ATTRS{idProduct}=="0019", \
-  ATTRS{serial}=="fb9ecc9d8a464705", NAME="piperusb0"
-```
-
-**换 LubanCat 必须改这里的 serial**，否则网口不会改名、`validate_arm_device()` 会报
-「连接方式与固定 IP / 网口不匹配」。新机器的序列号：
-`udevadm info -a /sys/class/net/<新网口> | grep serial`。
-
-走网线时，ARM 侧网口名必须是 `transport_profiles.py` 里写死的 `eno1`、IP `192.168.1.1`。
-网卡名不一样（例如 `enp128s31f6`）就改 `transport_profiles.py`，或用 udev 规则改名。
+临时 SSH 管理网线不会自动成为采集链路。保留的千兆直连模式使用绑定的网口名和 MAC 地址。
 
 ## 3. 程序目录
 
-```sh
-rsync -a arm/piper_teleop_cat/      arm@<arm-ip>:~/piper_teleop_cat/      # 只有共享配置，没有程序
-rsync -a arm/piper_teleop_cat_door/ arm@<arm-ip>:~/piper_teleop_cat_door/ # 采集程序本体
-```
+两个目录都要保留。程序在 `~/piper_teleop_cat_door/`，共享网络配置、`link.key`、Python 环境和窗口锁在 `~/piper_teleop_cat/`。助手根据实际账户和设备生成配置。手工更新时请保留已生成的 `config.json`、`network.json` 及密钥。
 
-**两个目录都要**：程序在 `piper_teleop_cat_door/`，但它共用 `piper_teleop_cat/` 里的
-`network.json`、`link.key` 和 venv——`transport_profiles.py` 里写死了
-`ROOT = Path('/home/arm/piper_teleop_cat')`，`start.sh` 用那边的 `.venv-py310` 和 `.app.lock`
-（所以同一台机器上两个采集窗口不会同时打开）。换路径的话这三处要一起改。
-
-改 `~/piper_teleop_cat_door/config.json`：`adapter_serials`（主臂适配器）、`remote_adapter_serial`
-（从臂适配器，要和 Cat 的 `network.json` 一致）、`data_root`。
-改 `~/piper_teleop_cat/network.json` 的 `connection_profile`，和 Cat 保持一致。
-`transport_profiles.py` 里两个 profile 的 `interface` 名（现在是 `enp128s31f6` / `piperusb0`）
-按本机网卡改。
-
-> `teleop.py` 每次「启动跟随」都会重写 `config.json`，所以这些东西都单独放文件：MIT 参数在
-> `mit_assist.json` / `mit_assist_filtered.json`（每次启动跟随重新读，改完不用重启），
-> 回零规划在 `home_plan.json`（同上），边录边传在 `live_archive.json`（只在启动时读一次）。
-
-**`robot_model/` 不在仓库里**（22 MB 的 URDF + 网格，属于本机 CAD 资产）。回零规划要用它：
-把 `x1w_piper_l_wedge_urdf.zip` 解压成 `~/piper_teleop_cat_door/robot_model/x1w_piper_l_model/`。
-没有它时把 `home_plan.json` 的 `enabled` 设成 `false`，其余功能照常。
-
-> `live_archive_ui.py` 是 `arm/piper_live_archive/live_archive_ui.py` 的副本，由
-> `patch_live_archive.py` 放进来并保持同步；`teleop.py` 里那 4 行调用也是它插的（见六-边录边传）。
+MIT 参数来自 `mit_assist.json` 和 `mit_assist_filtered.json`，边录边传设置来自 `live_archive.json`。助手关闭 `home_plan.json` 中的轨迹规划，省略规划器和模型。手动点击「回位并启动跟随」仍会执行双臂基础回位。
 
 ### 开门版的两档跟随与计数
 
@@ -309,7 +283,7 @@ rsync -a arm/piper_teleop_cat_door/ arm@<arm-ip>:~/piper_teleop_cat_door/ # 采�
 | 硬 · 开门 MIT | `door`（默认） | 加载原开门版的 `mit_assist_filtered.json`，支持在线调参 |
 | 软 · 原版位置 | `standard` | 沿用原版采集程序的固件位置模式，关闭 MIT 助力和在线调参 |
 
-两档共用当前连接、夹爪标定、回零流程和运动限制。「软」是原版模式的名称，实际手感需在现场确认。
+两档共用当前连接、夹爪标定、基础回位流程和运动限制。「软」是原版模式的名称，实际手感需在现场确认。
 左上角的「累计采集」统计该数据集已通过和带问题保留的唯一编号，归档后仍然计数。
 「本次」统计本窗口审查保留数，「板上」只统计 LubanCat 仍有文件的保留数。丢弃、待审、预留和缺失均不计入累计。
 历史待审可用「待审」按钮继续处理。未登记的文件不自动分配新编号。
@@ -361,18 +335,13 @@ MIT 在线调参重新检查接管误差，反馈过期触发保护。遥测记�
 
 ## 4. CAN
 
-```sh
-sudo cp arm/system-config/etc/udev/rules.d/9*-piper-*-can.rules /etc/udev/rules.d/
-sudo install -m 755 arm/system-config/usr/local/libexec/piper-calibration-can0-up.py /usr/local/libexec/
-sudo install -m 755 arm/system-config/usr/local/libexec/piper-follower-can-up /usr/local/libexec/
-sudo cp arm/system-config/etc/systemd/system/piper-leader-can-up.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now piper-leader-can-up
-```
+`91-piper-leader-can.rules` 的 `__CAN_SERIAL__` 由部署助手填入。主臂的 `piper-leader-can-up` 与 Cat 端共用一份接口初始化脚本，各自读取本机的 `/etc/piper/can.json`。助手会同步应用层绑定。本版不安装 `90-piper-follower-can.rules`，遥操的从臂连接 Cat。
 
-`piper-leader-can-up` 按序列号认主臂适配器并把它拉成 1 Mbps 的 `can0`，**只配置接口，不发任何
-机器人命令**。`piper-follower-can-up` / `90-piper-follower-can.rules` 是给本机直连从臂（`can1`）
-用的，纯遥操采集不需要。
+```sh
+cat /etc/udev/rules.d/91-piper-leader-can.rules
+sudo cat /etc/piper/can.json
+systemctl show -p Result piper-leader-can-up
+```
 
 ## 5. `arm/system-config/`：实时调度
 
@@ -463,11 +432,12 @@ ip -4 addr show usb0                                           # 192.168.56.1/24
 ## ARM
 
 ```sh
-systemctl is-active piper-arm-rt piper-cat-storage piper-leader-can-up
+systemctl is-active piper-arm-rt piper-cat-storage
+systemctl show -p Result piper-leader-can-up    # 一次性服务，完成后检查 Result=success
 grep -o 'preempt=full' /proc/cmdline    # Secure Boot 机器必须有；否则 sudo cat /sys/kernel/debug/sched/preempt 应显示 (full)
 mountpoint /mnt/piper_cat               # 数据盘已挂上
 ip -4 addr show piperusb0               # 192.168.56.100/24
-ip -d link show can0 | grep -o 'bitrate 1000000'
+ip -d link show type can              # 核对 /etc/piper/can.json 中绑定的接口及速率
 ls /dev/shm/piper-rt-threads/ | wc -l   # 平时应接近 0；堆了一堆就是 piper-arm-rt 没在跑
 ```
 
@@ -544,7 +514,10 @@ ARM 报的 SHA-256 等于**本次会话读这个文件时**算出来的那个（
 重复可以人工删，两边都没了找不回来。实测：把 `discarded/` 设成只读让第二个文件删不掉，
 ARM 两个文件都在、告警挂住、同一条连接继续搬下一条。
 
-### 装
+### 手工配置归档的历史示例
+
+助手已安装归档程序和独立受限密钥。当前界面已包含归档状态条，无需运行 `patch_live_archive.py`。请勿在已部署的机器上重复生成密钥。
+
 ```bash
 # ARM
 mkdir -p ~/piper_live_archive && cp arm/piper_live_archive/*.py ~/piper_live_archive/ && chmod 755 ~/piper_live_archive/*.py
@@ -552,7 +525,6 @@ d=~/.config/piper-live-archive; mkdir -p $d && chmod 700 $d
 ssh-keygen -t ed25519 -N "" -C piper-live-archive@arm -f $d/id_ed25519
 k=$(ssh cat@192.168.56.1 'cat /etc/ssh/ssh_host_ed25519_key.pub' | cut -d" " -f1,2)   # 或在 Cat 上看
 printf '192.168.56.1 %s\n192.168.1.3 %s\n' "$k" "$k" > $d/known_hosts
-~/piper_live_archive/patch_live_archive.py ~/piper_teleop_cat_door --rate 20   # 改 teleop.py（留 .bak_prelivearchive）
 
 # LubanCat
 mkdir -p ~/piper_archive && cp cat/piper_archive/archive_serve.py ~/piper_archive/ && chmod 755 ~/piper_archive/archive_serve.py
@@ -568,7 +540,7 @@ K
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `enabled` | `true` | 关掉：`patch_live_archive.py ~/piper_teleop_cat_door --disable`，重启程序 |
+| `enabled` | `true` | 设为 `false` 后重启采集程序即可关闭 |
 | `rate_mb_s` | `12` | 不录制时的上限。18 GB 约 25 分钟。**不要调回 20**：2026-12-09 实测带积压全速跑时，即使录制期间已完全暂停，相邻 episode 的 `frame_to_write` p50 仍从 89 ms 抬到 120 ms、p95 从 195 ms 抬到 644-892 ms（相机仍 0 丢帧，但 12-08 出现三路同时丢帧时 p95 是 1.1-1.9 s，余量已经不多） |
 | `rate_recording_mb_s` | `0` | 正在录制时的上限，`0` = 完全停。**必须保持 0**：2026-12-09 实测开到 10 MB/s 后 `frame_to_write` p95 中位数从 0.24 s 涨到 0.80-0.90 s（max 2.06 s），虽然相机 0 丢帧，但这正是 12-08 掉帧前的特征 |
 | `quiet_s` | `5` | 录制结束后再等几秒才恢复 |
@@ -641,7 +613,7 @@ K
 | `LubanCat 相机状态未及时刷新：camX（20x ms）` | 心跳门限卡在边界 | 见六-4 |
 | `控制样本间隔异常 N 次（最大 >15 ms）` | `piper-arm-rt` 没装 / 没跑，或内核抢占不是 full | 见五-ARM |
 | `等待 LubanCat 相机绑定修复驱动超时` | `piper_uvc` 没编译 / 没绑上 | 见三-3 |
-| `USB-CAN 序列号不匹配，拒绝控制` | 换了适配器没改配置 | 改 ARM `config.json` / Cat `network.json` 里的序列号 |
+| `USB-CAN 序列号不匹配，拒绝控制` | 换了适配器没改配置 | 通过部署助手重新选择适配器并同步两端配置 |
 | `连接方式与固定 IP / 网口不匹配` | 网口名或 IP 和 `transport_profiles.py` 对不上 | 见四-2 |
 | `Invalid link key` | 两端 `link.key` 不同，或长度不是 32 字节 | 见二-1 |
 

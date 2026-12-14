@@ -8,13 +8,15 @@ import re
 import signal
 import time
 
-from monitor import Sources, compact, publish, stamp
+from monitor import Sources, compact, publish, stamp, camera_ports, usb_hubs
 
 TRACE = Path('/sys/kernel/tracing')
 OUTPUT = Path('/var/log/piper-camera-monitor/usb-controller')
 UVC = Path('/var/log/piper-camera-monitor/uvc-history')
 XHCI = Path('/sys/kernel/debug/usb/xhci/xhci-hcd.8.auto')
-CAMERAS = {'2-1.1': 'cam1', '2-1.2': 'cam2', '2-1.4': 'cam0', '2-1': 'hub'}
+USB_ROOTS = {port.split('.')[0] for port in camera_ports().values()}
+RPM_FILTER = ' || '.join([f'name ~ "{port}*"' for port in sorted(USB_ROOTS)] +
+                         ['name ~ "xhci-hcd*"', 'name == "fc400000.usb"'])
 RULES = {
     # xhci_handle_event takes the event ring TRB containing the real completion code.
     # xhci_handle_transfer logs the endpoint ring TRB and carries different fields.
@@ -31,8 +33,8 @@ RULES = {
     'xhci-hcd/xhci_handle_cmd_reset_dev': '',
     'xhci-hcd/xhci_handle_cmd_stop_ep': '',
     'xhci-hcd/xhci_dbg_cancel_urb': '',
-    'rpm/rpm_suspend': 'name ~ "2-1*" || name ~ "xhci-hcd*" || name == "fc400000.usb"',
-    'rpm/rpm_resume': 'name ~ "2-1*" || name ~ "xhci-hcd*" || name == "fc400000.usb"',
+    'rpm/rpm_suspend': RPM_FILTER,
+    'rpm/rpm_resume': RPM_FILTER,
 }
 LINE = re.compile(r'\[(\d+)\]\s+\S+\s+(\d+\.\d+):\s+(\w+):\s+(.*)')
 GIVEBACK = re.compile(r'^ep(\d+)(in|out)-(\w+): urb \S+ pipe \d+ slot (\d+) length (\d+)/(\d+)')
@@ -47,12 +49,14 @@ def stop(*unused):
 
 def topology():
     slots, ports = {}, {}
+    cameras = {port: name for name, port in camera_ports().items()}
+    cameras.update(dict.fromkeys(usb_hubs(cameras), 'hub'))
     for f in (XHCI / 'devices').glob('*/name'):
         try:
             path = f.read_text().strip()
         except FileNotFoundError:
             continue
-        slots[int(f.parent.name, 16)] = [path, CAMERAS.get(path)]
+        slots[int(f.parent.name, 16)] = [path, cameras.get(path)]
     for f in (XHCI / 'ports').glob('*/portsc'):
         try:
             ports[f.parent.name] = f.read_text().strip()

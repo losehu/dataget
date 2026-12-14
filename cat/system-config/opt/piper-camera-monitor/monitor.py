@@ -15,8 +15,10 @@ import subprocess
 import time
 
 
-MINORS = {17: 'cam0', 5: 'cam1', 11: 'cam2'}
-CAMERA_PORTS = ('2-1.4', '2-1.1', '2-1.2')
+MINORS = {}
+CAMERA_IDS = ('cam0', 'cam1', 'cam2')
+CAMERA_STATE = Path('/opt/piper-cat-rgb-uvc/cameras.json')
+USB_DEVICES = Path('/sys/bus/usb/devices')
 TRIGGER = Path('/run/piper-camera-monitor/trigger.json')
 LOG_ROOT = Path('/var/log/piper-camera-monitor')
 CAT_DATA = Path('/home/cat/Piper网线遥操数据')
@@ -74,8 +76,36 @@ def publish(path, payload):
     tmp.replace(path)
 
 
+def camera_ports():
+    """Resolve camera IDs by USB serial after a port or video minor change."""
+    try:
+        rows = json.loads(CAMERA_STATE.read_text())['cameras']
+        role = {r['serial']: r['role'] for r in rows}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    if len(role) != 3 or set(role.values()) != set(CAMERA_IDS):
+        return {}
+    found = {}
+    for device in USB_DEVICES.glob('*-*'):
+        if ':' in device.name:
+            continue
+        try:
+            name = role.get((device/'serial').read_text().strip())
+        except OSError:
+            continue
+        if name:
+            if name in found:
+                return {}
+            found[name] = device.name
+    return found
+
+
+def usb_hubs(ports):
+    return {port.rsplit('.', 1)[0] for port in ports if '.' in port}
+
+
 def camera_minors():
-    ports = {f'{port}:1.3': f'cam{i}' for i, port in enumerate(CAMERA_PORTS)}
+    ports = {f'{port}:1.3': name for name, port in camera_ports().items()}
     found = {}
     for device in Path('/sys/class/video4linux').glob('video*'):
         try:
@@ -372,6 +402,22 @@ class CatMonitor:
                             incidents_saved=self.saved, latest_usb_tick=self.usb_latest)
 
 
+def _monitor_usb(sources, ports):
+    sources.stop_child('usb')
+    buses = {p.split('-', 1)[0] for p in ports.values()}
+    # The usb_status helper is bound to one bus. Keep V4L2 diagnostics
+    # running independently if one camera disconnects or changes buses.
+    if len(ports) != 3 or len(buses) != 1:
+        return
+    device = Path('/dev') / f'usbmon{buses.pop()}'
+    for _ in range(20):
+        if device.exists():
+            sources.start('usb', [str(Path(__file__).with_name('usb_status')), str(device),
+                                  *(ports[name] for name in CAMERA_IDS)])
+            break
+        time.sleep(.05)
+
+
 def run_cat(directory):
     archive = Archive(directory, 'timeline')
     monitor = CatMonitor(archive)
@@ -381,22 +427,15 @@ def run_cat(directory):
     loaded_before = usb_module.exists()
     trace_fd = None
     try:
-        buses = {p.split('-', 1)[0] for p in CAMERA_PORTS}
-        if len(buses) != 1:
-            raise RuntimeError('Configured cameras do not share the recorded bus')
-        device = Path('/dev') / f'usbmon{buses.pop()}'
         if not loaded_before:
             subprocess.run(['/sbin/modprobe', 'usbmon'], check=True)
-        for _ in range(20):
-            if device.exists():
-                break
-            time.sleep(.05)
+        ports = camera_ports()
         MINORS.clear()
         MINORS.update(camera_minors())
         root.mkdir()
         trace_fd = setup_trace(root)
         sources.add('trace', trace_fd)
-        sources.start('usb', [str(Path(__file__).with_name('usb_status')), str(device), *CAMERA_PORTS])
+        _monitor_usb(sources, ports)
         sources.start('journal', ['journalctl', '-b', '-f', '-n', '0', '-q', '--no-pager', '-o', 'short-monotonic',
                                   '_SYSTEMD_UNIT=piper-cat-video.service', '+', '_TRANSPORT=kernel'])
         (root / 'tracing_on').write_text('1')
@@ -416,6 +455,10 @@ def run_cat(directory):
             if consume_checkpoint():
                 monitor.trigger('requested_diagnostic_snapshot')
             if now >= scan_at:
+                updated = camera_ports()
+                if ports != updated:
+                    ports = updated
+                    _monitor_usb(sources, ports)
                 current = camera_minors()
                 if current != MINORS:
                     condition = ' || '.join(f'minor == {minor}' for minor in current) or 'minor == -1'
@@ -501,7 +544,7 @@ class StatusCapture:
                 acquisition = msg.get('acquisition') or {}
                 cameras = {k:[v.get('number'),v.get('arrival_t'),v.get('t')]
                            for k,v in acquisition.get('cameras', {}).items()
-                           if k in MINORS.values()}
+                           if k in CAMERA_IDS}
                 arm_wall = seconds + fraction/self.stamp_scale
                 arm_mono = arm_wall - time.time() + time.monotonic()
                 yield [arm_wall, msg.get('remote_time'), acquisition.get('t'), acquisition.get('error'),

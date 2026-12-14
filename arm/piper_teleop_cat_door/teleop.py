@@ -159,6 +159,26 @@ class App:
         self.status.set(reason)
         self._submit_library('取消预留', lambda: self.library.cancel(idx, reason), lambda _: None)
 
+    def configure_views(self):
+        if self.diagnostic_seconds or not self.idle_for_setup() or self.switching_transport:
+            return
+        if self.control and self.control.guard.is_alive():
+            self.status.set('等待控制进程完全退出后再设置视角。')
+            return
+        installer = Path.home()/'.local/share/piper-installer/install.sh'
+        if not installer.is_file():
+            self.status.set('请从完整安装包运行 ./install.sh --rebind')
+            return
+        if not messagebox.askokcancel('配置视角', '关闭采集窗口并打开视角设置？请等待归档结束后再连接。'):
+            return
+        import subprocess
+        try:
+            subprocess.Popen(['/bin/bash',str(installer),'--rebind'],start_new_session=True)
+        except OSError as error:
+            self.status.set('部署助手启动失败：'+str(error))
+            return
+        self.close()
+
     def change_camera_mode(self, unused=None):
         requested=next(name for name,mode in MODES.items() if mode['label']==self.mode_label.get())
         if requested==self.mode_name:
@@ -368,15 +388,15 @@ class App:
                 if any(enabled):
                     raise RuntimeError(reader.channel + ' 复位后未确认全部失能，请继续支撑。')
             if unverified:
-                return '从臂复位检查完成；can0 没有状态反馈，未复位也未确认主臂恢复。已配置主从时可点“恢复主臂拖动”。'
+                return '从臂复位检查完成；主臂没有状态反馈，未复位也未确认主臂恢复。已配置主从时可点“恢复主臂拖动”。'
             return '解除急停已核对。保持支撑；接着配置主从。'
         self.operation(op)
 
     def restore_leader(self):
         if not self.idle_for_setup():
             return
-        if not messagebox.askokcancel('恢复 can0 主臂拖动',
-                '请先支撑 can0 主臂，并确认已点过“配置主从”。\n本操作使用厂家“恢复主臂零力拖动”指令，会改变主臂电机工作模式。\n只操作 can0；不回零，不启动 can1 跟随。'):
+        if not messagebox.askokcancel('恢复 主臂拖动',
+                '请先支撑主臂，并确认已点过“配置主从”。\n本操作使用厂家“恢复主臂零力拖动”指令，会改变主臂电机工作模式。\n只操作主臂，不回零，也不启动从臂跟随。'):
             return
         def op():
             firmware = query_firmware(self.cfg['leader'])
@@ -389,16 +409,16 @@ class App:
                     return '恢复主臂拖动已取消，请保持支撑。'
                 try:
                     self.leader.vector(leader=True)
-                    return '已确认 can0 主臂关节和夹爪控制流恢复。先对齐两臂，再启动跟随。'
+                    return '已确认 主臂关节和夹爪控制流恢复。先对齐两臂，再启动跟随。'
                 except RuntimeError:
                     time.sleep(.05)
-            return 'can0 固件查询有回复，但恢复拖动后仍无主臂数据；本次未启动从臂，请保留此状态继续排查。'
+            return '主臂固件查询有回复，但恢复拖动后仍无主臂数据；本次未启动从臂，请保留此状态继续排查。'
         self.operation(op)
 
     def prepare(self):
         if not self.idle_for_setup():
             return
-        if not messagebox.askokcancel('配置主从', '两臂须分别接 can0/can1，彼此不能再有 CAN 直连线。\n支撑两臂，确认从臂工作区无碰撞。\n将 can0 设置为厂家示教输入臂，can1 为输出臂。\n此设置会改变控制模式；不会自动启动跟随。'):
+        if not messagebox.askokcancel('配置主从', '主臂须接 ARM，从臂须接 LubanCat，彼此不能再有 CAN 直连线。\n支撑两臂，确认从臂工作区无碰撞。\n将主臂设置为厂家示教输入臂，从臂为输出臂。\n此设置会改变控制模式；不会自动启动跟随。'):
             return
         def op():
             self.follower.status()
@@ -411,15 +431,15 @@ class App:
                     query_firmware(self.cfg['leader'])
             else:
                 if status[1]:
-                    raise RuntimeError('can0 仍在急停/故障，先支撑并解除急停。')
-            self.log('operator_requested_roles', leader='can0', follower='can1')
+                    raise RuntimeError('主臂仍在急停/故障，先支撑并解除急停。')
+            self.log('operator_requested_roles', leader=self.cfg['leader'], follower=self.cfg['follower'])
             for channel, role in ((self.cfg['follower'], 0xFC), (self.cfg['leader'], 0xFA)):
                 with open_bus(channel=channel, interface='socketcan') as bus:
                     self.setup_command(lambda: transmit(bus, 0x470, [role, 0, 0, 0, 0, 0, 0, 0]))
             time.sleep(1)
             try:
                 self.leader.vector(leader=True)
-                return '已收到 can0 主臂控制帧。对齐两臂姿态（差≤5°），必要时设置夹爪闭合基准，再点“启动跟随”。'
+                return '已收到 主臂控制帧。对齐两臂姿态（差≤5°），必要时设置夹爪闭合基准，再点“启动跟随”。'
             except RuntimeError:
                 return '角色配置已发送，尚未确认主臂控制流。保持支撑，点“恢复主臂拖动”；未恢复前不能启动跟随。'
         self.operation(op)
@@ -427,7 +447,7 @@ class App:
     def gripper_zero(self):
         if not self.idle_for_setup():
             return
-        if not messagebox.askokcancel('软件夹爪基准', '请先用手把 can0 主臂夹爪完全闭合，再点确定。\n仅保存采集软件的闭合偏移，不写入机械臂硬件零点。'):
+        if not messagebox.askokcancel('软件夹爪基准', '请先用手把 主臂夹爪完全闭合，再点确定。\n仅保存采集软件的闭合偏移，不写入机械臂硬件零点。'):
             return
         try:
             try:
