@@ -1,4 +1,4 @@
-"""Verified ARM-only postprocessing of locally archived episodes, never Cat files.
+"""ARM verification and optional postprocessing of local copies, never Cat files.
 
 A durable job names one immutable, already acknowledged archive member.
 The original hard link survives until both file and checksum are durable.
@@ -84,6 +84,9 @@ def reviewed(batch, job):
 
 def import_batch(batch, state=STATE, *, allow_h264=False):
     """Explicit opt-in for an existing, closed live archive."""
+    import h5py
+    from video_episode import FORMAT
+
     status = state / 'status.json'
     if status.exists():
         active = read(status)
@@ -100,19 +103,27 @@ def import_batch(batch, state=STATE, *, allow_h264=False):
             if not line.endswith('\n'):
                 continue
             event = json.loads(line)
-            if event.get('dest') == str(batch) and event.get('event') == 'moved':
+            if (event.get('dest') == str(batch) and event.get('event') == 'moved'
+                    and not event.get('cat_hevc')):
                 receipts.update((event['id'], event['status'], name) for name in event['files'])
     for row in doc['episodes']:
         if (row['status'] in FINAL and MEMBER.fullmatch(row['file'])
                 and (row['id'], row['status'], row['file']) in receipts):
             previous = batch / '.h264' / (Path(row['file']).stem + '.done')
+            if (batch / '.hevc' / previous.name).exists():
+                continue
             if previous.exists():
                 if not allow_h264:
                     continue
                 old = read(previous)
-                check(old['sha256'] == sums[row['file']] or
-                      (batch / '.hevc' / previous.name).exists(), 'H.264 source checksum mismatch')
+                check(old['sha256'] == sums[row['file']], 'H.264 source checksum mismatch')
             if previous.exists() == allow_h264:
+                # Older move receipts did not include a codec. Never queue an
+                # already encoded HEVC episode, even without a packer receipt.
+                source, _ = paths(batch, row)
+                with h5py.File(source, 'r') as f:
+                    if f.attrs.get('archive_format') == FORMAT:
+                        continue
                 enqueue(batch, row, sums[row['file']], allow_h264=allow_h264)
 
 
@@ -204,7 +215,10 @@ def parent_alive(pid):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--root', type=Path)
+    mode.add_argument('--verify-cat', nargs=4, metavar=('PATH', 'ID', 'FRAMES', 'STATUS'),
+                      help='read-only verification before Cat deletion')
     parser.add_argument('--state-dir', default=STATE, type=Path)
     parser.add_argument('--parent-pid', type=int)
     parser.add_argument('--enqueue', type=Path, action='append', default=[],
@@ -219,6 +233,14 @@ def main():
     cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else []
     if len(cpus) >= 8 and not args.allow_h264:
         os.sched_setaffinity(0, cpus[-min(12, len(cpus) // 2):])
+    if args.verify_cat:
+        from video_episode import verify_cat
+        path, episode_id, frames, status = args.verify_cat
+        source = Path(path).resolve(strict=True)
+        check(not source.is_relative_to('/mnt/piper_cat'), 'local archive required')
+        result = verify_cat(source, int(episode_id), int(frames), status)
+        print('cat_hevc' if result else 'legacy')
+        return 0
     state = args.state_dir
     state.mkdir(parents=True, exist_ok=True)
     root = args.root.resolve()

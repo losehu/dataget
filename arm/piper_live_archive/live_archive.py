@@ -11,8 +11,8 @@ Per episode (same rules as the skill's migrate.py):
   * pending + *.aborted.* -> copy only (once), never delete;
   * anything pending, writing or with a *.partial.* file is left alone.
 A source file is deleted only after: ARM-received SHA-256 == SHA-256 LubanCat computed
-while reading it == SHA-256 re-read from the fsynced ARM copy, sizes match, and LubanCat
-re-checks that the manifest entry and file stat signatures did not change.
+while reading it == SHA-256 re-read from the fsynced ARM copy, sizes match, all Cat
+H.265 streams pass a full decode, and LubanCat re-checks the manifest and file stats.
 
 LubanCat pauses sending while recording (*.partial.hdf5 present) and for quiet_s after;
 otherwise it is limited to rate_mb_s. Status for the UI: ~/.cache/piper-live-archive/status.json
@@ -36,6 +36,8 @@ import sys
 import time
 
 HOME = Path.home()
+VIDEO_PYTHON = HOME / 'piper_teleop_cat/.venv-py310/bin/python'
+VIDEO_SCRIPT = Path(__file__).with_name('video_archive.py')
 STATE = HOME / '.cache' / 'piper-live-archive'
 KEY = HOME / '.config' / 'piper-live-archive' / 'id_ed25519'
 KNOWN = HOME / '.config' / 'piper-live-archive' / 'known_hosts'
@@ -210,10 +212,11 @@ class Archiver:
         self.copied_path = self.root / '.live_archive_copied_only.json'
         self.copied = json.loads(self.copied_path.read_text()) if self.copied_path.exists() else {}
         self.retry_after = {}
+        self.verify_errors = {}
         self.status = dict(state='starting', since=now_iso(), pid=os.getpid(), moved=0, copied_only=0,
                            by_status={}, bytes=0, dest=None, current=None, cat_free=None, cat_total=None,
                            backlog_episodes=None, backlog_bytes=None, error=None, recording=False,
-                           unconfirmed=[], warning=None)
+                           unconfirmed=[], warning=None, cat_hevc_verified=0)
         self.last_status = 0
         self.log = (STATE / 'log.jsonl').open('a')
 
@@ -276,8 +279,6 @@ class Archiver:
             if not (move or copy_only):
                 continue
             backlog += sum(s[2] for s in files.values())
-            if time.monotonic() < self.retry_after.get(key, 0):
-                continue
             work.append((key, entry, files, move))
         return work, backlog
 
@@ -339,11 +340,65 @@ class Archiver:
         self.status['bytes'] += got
         return head['sha']
 
+    def verify_video(self, entry):
+        """Inspect the local copy in the video venv, outside the UI and SSH processes."""
+        path = self.dest / entry['file']
+        frames = entry.get('frames', 0)
+        cmd = [str(VIDEO_PYTHON), '-B', str(VIDEO_SCRIPT), '--verify-cat', str(path),
+               str(entry['id']), str(frames), entry['status']]
+        self.publish(force=True, state='verifying', current=None, verifying_id=entry['id'])
+        # Allow long episodes time to decode, but never block the rest of the queue forever.
+        deadline = time.monotonic() + 120 + min(max(int(frames), 0) / 15, 7200)
+        before = path.stat()
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True,
+                              env=dict(os.environ, OPENBLAS_NUM_THREADS='1',
+                                       OMP_NUM_THREADS='1', MKL_NUM_THREADS='1')) as proc:
+            try:
+                while True:
+                    if stop:
+                        raise KeyboardInterrupt
+                    if time.monotonic() > deadline:
+                        raise TimeoutError('视频校验超时')
+                    try:
+                        out, err = proc.communicate(timeout=2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        self.publish()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
+        if proc.returncode or out.strip() not in (b'legacy', b'cat_hevc'):
+            detail = err.decode(errors='replace').strip().splitlines()
+            raise ValueError(detail[-1][:250] if detail else '视频校验进程异常退出')
+        after = path.stat()
+        if (not os.path.samestat(before, after) or before.st_size != after.st_size
+                or before.st_ctime_ns != after.st_ctime_ns or before.st_mtime_ns != after.st_mtime_ns):
+            raise ValueError('校验期间文件变动')
+        return out.strip() == b'cat_hevc'
+
     def move_episode(self, remote, key, entry, files, move):
         sums = {}
+        cat_hevc = False
         try:
             for rel, s in sorted(files.items()):
                 sums[rel] = self.fetch(remote, rel, s)
+            if move:
+                # Never infer the codec from the current camera setting. Old JPEG
+                # backlog and new hardware video may be present in the same batch.
+                try:
+                    cat_hevc = self.verify_video(entry)
+                except Exception as exc:
+                    reason = '%s: %s' % (type(exc).__name__, exc)
+                    self.verify_errors[key] = reason
+                    self.note(event='video_verify_failed', id=entry['id'], error=reason)
+                    raise RemoteError(dict(error='视频校验失败，Cat 原件保留：' + reason)) from exc
+                else:
+                    self.verify_errors.pop(key, None)
+                finally:
+                    self.publish(force=True, verifying_id=None, state='transferring',
+                                 video_verify_errors=self.verify_errors.copy())
             self.record(entry, sums)
         except BaseException:
             # Nothing was deleted yet, so drop our half-done copy and let a later snapshot
@@ -355,12 +410,14 @@ class Archiver:
             if rep is None:                 # delete outcome unknown; copy kept, warned, skip
                 return
             self.status['moved'] += 1
+            if cat_hevc:
+                self.status['cat_hevc_verified'] += 1
             st = entry['status']
             self.status['by_status'][st] = self.status['by_status'].get(st, 0) + 1
             self.publish(force=True, cat_free=rep.get('free'))
             # Only queue confirmed moves. Never change the original digest
             # used by the Cat delete protocol or roll back after its ACK.
-            if getattr(self.o, 'compress_hevc', False) is True:
+            if not cat_hevc and getattr(self.o, 'compress_hevc', False) is True:
                 try:
                     from video_archive import enqueue
                     enqueue(self.dest, entry, sums[entry['file']])
@@ -372,6 +429,7 @@ class Archiver:
             write_json(self.copied_path, self.copied)
             self.status['copied_only'] += 1
         self.note(event='moved' if move else 'copied_only', id=entry['id'], status=entry['status'],
+                  cat_hevc=cat_hevc,
                   bytes=sum(s[2] for s in files.values()), files=sorted(files), dest=str(self.dest))
 
     def delete(self, remote, entry, files, sums):
@@ -460,11 +518,9 @@ class Archiver:
             return
         self.next_compressor = now + 30
         try:
-            python = HOME / 'piper_teleop_cat/.venv-py310/bin/python'
-            script = Path(__file__).with_name('video_archive.py')
             with (STATE / 'hevc-worker.log').open('a') as log:
                 self.compressor = subprocess.Popen(
-                    [str(python), '-Bu', str(script), '--root', str(self.root),
+                    [str(VIDEO_PYTHON), '-Bu', str(VIDEO_SCRIPT), '--root', str(self.root),
                      '--state-dir', str(STATE), '--parent-pid', str(os.getpid())],
                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
                     env=dict(os.environ, OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1'))
@@ -476,6 +532,7 @@ class Archiver:
     def run(self):
         remote = None
         backoff = 1
+        result = 0
         while not stop:
             try:
                 self.maintain_compressor()
@@ -490,18 +547,27 @@ class Archiver:
                     self.publish(force=True, error=None, peer=peer)
                     backoff = 1
                 snap = remote.rpc(op='snapshot')
-                work, backlog = self.eligible(snap)
+                pending, backlog = self.eligible(snap)
+                # Backoff affects scheduling only. A failed video still occupies
+                # space on Cat and must never be reported as a drained queue.
+                now = time.monotonic()
+                work = next((job for job in pending if now >= self.retry_after.get(job[0], 0)), None)
                 self.publish(force=True, error=None, cat_free=snap['free'], cat_total=snap['total'],
-                             recording=snap['recording'], backlog_episodes=len(work), backlog_bytes=backlog,
+                             recording=snap['recording'], backlog_episodes=len(pending), backlog_bytes=backlog,
                              current=None, state='paused_recording' if snap['recording'] and work and self.o.rate_recording_mb_s <= 0
                              else ('waiting' if not work else 'transferring'))
                 if not work:
                     if self.o.once or (self.o.drain_when_parent_gone and self.parent_gone()):
-                        self.note(event='drained_exit')
+                        if pending:
+                            result = 1
+                            self.note(event='incomplete_exit', pending=[job[0] for job in pending])
+                            self.publish(force=True, error='仍有 %d 条归档暂缓，下次启动时重试' % len(pending))
+                        else:
+                            self.note(event='drained_exit')
                         break
                     time.sleep(self.o.poll_s)
                     continue
-                key, entry, files, move = work[0]
+                key, entry, files, move = work
                 try:
                     self.move_episode(remote, key, entry, files, move)
                 except RemoteError as e:
@@ -524,6 +590,7 @@ class Archiver:
         for leftover in (self.dest.rglob('*.copying') if self.dest else ()):
             leftover.unlink()
         self.publish(force=True, state='stopped', current=None)
+        return result
 
     def parent_gone(self):
         pid = self.o.parent_pid
@@ -584,8 +651,7 @@ def main():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    Archiver(o).run()
-    return 0
+    return Archiver(o).run()
 
 
 if __name__ == '__main__':

@@ -20,6 +20,7 @@ STATUS = Path.home() / '.cache' / 'piper-live-archive' / 'status.json'
 BG = '#101827'
 LABELS = {'starting': '启动中', 'waiting': '空闲（无可传条目）', 'waiting_storage': '等待 LubanCat 挂载',
           'transferring': '传输中', 'paused_recording': '录制中已暂停', 'paused_quiet': '录制刚结束，等待中',
+          'verifying': '校验视频',
           'stopped': '已停止', 'error': '异常', 'not_installed': '未安装'}
 
 
@@ -119,6 +120,8 @@ def _tick(app):
         text, color = '边录边传：状态超过 30 秒未更新', '#ffdc8c'
     else:
         name = LABELS.get(status.get('state'), status.get('state', '?'))
+        if status.get('state') == 'verifying' and status.get('verifying_id'):
+            name += ' #%s' % status['verifying_id']
         parts = ['边录边传 ' + name]
         current = status.get('current')
         if isinstance(current, dict) and current.get('rel'):
@@ -131,9 +134,11 @@ def _tick(app):
             parts.append('待传 %d 条 / %s%s' % (backlog, human(status.get('backlog_bytes')),
                                              '（%d 秒前）' % age if age > 10 else ''))
         parts.append('本次已搬 %d 条 %s' % (status.get('moved', 0), human(status.get('bytes'))))
+        if status.get('cat_hevc_verified'):
+            parts.append('Cat 硬编 H.265 已验 %d 条' % status['cat_hevc_verified'])
         pack = status.get('hevc') or {}
-        if pack:
-            label = 'H.265 CRF 21 · 已压 %d 条' % pack.get('done', 0)
+        if pack.get('queued') or pack.get('done'):
+            label = 'ARM H.265 CRF 21 · 已压 %d 条' % pack.get('done', 0)
             if pack.get('queued'):
                 label += ' · 待压 %d 条' % pack['queued']
             parts.append(label)
@@ -153,6 +158,10 @@ def _tick(app):
         if problem:
             color = '#ff7777'
             text = 'H.265 异常 · 原件保留：' + str(problem)[:80] + '  |  ' + text
+        failures = status.get('video_verify_errors')
+        if failures:
+            color = '#ff7777'
+            text = '视频校验失败 #%s，Cat 原件保留  |  ' % '、'.join(list(failures)[:5]) + text
         if status.get('unconfirmed'):
             # Never cleared while the archiver runs: these episodes still need a human.
             text += '  |  ⚠ %d 条删除未确认（%s），ARM 副本已保留：%s' % (

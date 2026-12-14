@@ -5,7 +5,7 @@
 | 角色 | 支持的系统 | 构建位置 |
 | --- | --- | --- |
 | `arm` | x86_64 主机，Ubuntu 22.04 或 24.04 | ARM 主机，Python 3.10 虚拟环境 |
-| `cat` | RK3588 LubanCat，arm64，Ubuntu 22.04 厂商系统 | Cat 本机，用当前内核对应的头文件编译驱动 |
+| `cat` | RK3588 LubanCat，arm64，Ubuntu 22.04 厂商系统 | Cat 本机。DCXIN 用系统 UVC，D435i 需当前内核对应的头文件编译驱动 |
 
 两端都要有可启动系统、Python 3、APT、dpkg 和管理员权限。首装介质需同时携带**完整项目源码**和**对应目标机的依赖目录**。依赖包不包含操作系统、USB gadget 固件、SSH 凭据、机器人标定或运行数据。尚未配置 RNDIS 的新板可在本机终端或串口上先导出清单，用移动介质传输。如果使用安装向导远程部署，需先让 ARM 能通过有线链路登录 Cat。
 
@@ -21,7 +21,11 @@
 
    记录命令输出的 `plan SHA256`。清单包含目标内核、系统版本、架构、依赖名和缺少的 deb 下载地址及 SHA256。若配置了私有软件源，按私有配置管理清单。
 
-   如果 APT 找不到 `librockchip-mpp-dev` 或与 `uname -r` 匹配的内核头，将厂商提供并验证过的 arm64 或 all 架构 deb 连同对应运行库放入独立的 `/media/usb/vendor-cat/`。将 `--deb-dir /media/usb/vendor-cat` 同时追加到本步骤和下一步的命令。脚本会请求安装该目录顶层的所有 deb，请只放本机需要的软件包。若当前系统已有匹配的 `/lib/modules/$(uname -r)/build/Makefile`，无需再下载内核头。
+   如果 APT 找不到 `librockchip-mpp-dev`、DCXIN 的 `gstreamer1.0-rockchip1` 或 D435i 与 `uname -r` 匹配的内核头，将厂商提供并验证过的 arm64 或 all 架构 deb 连同对应运行库放入独立的 `/media/usb/vendor-cat/`。将 `--deb-dir /media/usb/vendor-cat` 同时追加到本步骤和下一步的命令。脚本会请求安装该目录顶层的所有 deb，请只放本机需要的软件包。若当前系统已有匹配的 `/lib/modules/$(uname -r)/build/Makefile`，无需再下载内核头。
+
+   连接 DCXIN 后重新生成离线清单。安装器会加入 `gstreamer1.0-tools`、`gstreamer1.0-rockchip1` 及 `gstreamer1.0-plugins-base`、`gstreamer1.0-plugins-good` 和 `gstreamer1.0-plugins-bad`。升级前的离线包如果缺少这些依赖名，安装器会要求重新制包。
+
+   Cat 的 `/usr/bin/ffmpeg` 和 `/usr/bin/ffprobe` 都已可执行时，安装器会保留这两个程序，包括厂商直接安装的版本。请勿另加 `ffmpeg` 的 deb。缺少工具时，清单会加入 Ubuntu 的 `ffmpeg` 包。制包后如果这两项工具的安装状态变化，请重新生成清单和安装包。
 
 2. 将介质接入联网 ARM。对照 Cat 显示的摘要，再运行下载。
 
@@ -85,11 +89,11 @@ sudo /usr/bin/python3 -m deploy.deps bootstrap --role arm \
 ```bash
 STAGE=$(sudo mktemp -d /var/tmp/piper-stage.XXXXXXXX)
 sudo /usr/bin/python3 -c 'from deploy.layout import stage_sources; from pathlib import Path; import sys; stage_sources("cat", Path(sys.argv[1]))' "$STAGE"
-sudo /usr/bin/python3 -m deploy.deps prepare --role cat --destination "$STAGE" \
+sudo /usr/bin/python3 -m deploy.deps prepare --role cat --user cat --destination "$STAGE" \
     --offline-dir /media/usb/piper-deps --offline --manifest-sha256 "$CAT_SHA256"
 ```
 
-ARM 端同样使用新暂存目录。
+`--user cat` 指运行视频服务的普通账户。账户名不同时请替换，图形助手会自动使用部署账户。ARM 端同样使用新暂存目录。
 
 ```bash
 STAGE=$(sudo mktemp -d /var/tmp/piper-stage.XXXXXXXX)
@@ -100,7 +104,9 @@ sudo /usr/bin/python3 -m deploy.deps prepare --role arm --user arm --home /home/
 
 目标机可联网时，去掉 `--offline` 和 `--manifest-sha256 "$..."`，将 `--offline-dir` 指向本机可写的临时下载目录。联网准备会执行 APT 更新、安装并下载所需资源，不会顺带生成可复用的离线包。联网时也可以通过 `--deb-dir` 补齐厂商软件包。
 
-- Cat 使用系统 Python，实测导入 SDK、numpy、PIL、msgpack 和项目的原生 HDF5 绑定。随后检查内核模块版本、MPP 和 JPEG 的动态链接，构建 `v4l2_capture`、`piper_uvc.ko` 和三个监控程序。构建结果位于暂存目录。安装器再根据 `system_files()` 的路径和权限安装系统文件。此步骤不启动控制服务、不重绑摄像头。
+- Cat 使用系统 Python。DCXIN 完整安装会以视频服务账户和 `video` 附加组验证 `/dev/mpp_service` 读写权限与 `gst-launch-1.0`。安装器逐项运行 `gst-inspect-1.0`，检查 `fdsrc`、`jpegparse`、`capssetter`、`mppjpegdec`、`mpph265enc`、`h265parse`、`fdsink`。D435i 按原流程检查 RealSense SDK、原生 HDF5 绑定及内核模块版本，编译 `piper_uvc.ko`。
+- H.265 由 GStreamer 的 MPP 插件硬编。FFmpeg 只做 `-c:v copy` 重封装和全范围标记修正，普通 Ubuntu 版即可。预检要求 `ffmpeg -hide_banner -bsfs` 包含 `hevc_metadata`，并验证 `ffprobe -version`。在 Cat 仓库根目录可以单独运行 `sudo /usr/bin/python3 -B -c "from deploy.deps import check_cat_hevc; check_cat_hevc('cat')"` 复核本节的硬编依赖，账户名按实际修改。该命令不会安装软件包。
+- 两类相机都构建 `v4l2_capture` 和三个监控程序，检查 MPP 和 JPEG 的动态链接。安装器根据 `system_files()` 的路径和权限安装暂存目录里的构建结果。预检不会打开相机、启动控制服务或重绑摄像头，验收时还需实际录制并核对三路帧数。
 - ARM 使用普通用户权限创建独立的版本目录，验证导入、版本及 `pip check` 后发布 `~/piper_teleop_cat/.venv-py310` 软链接。若已有环境，验证通过就复用，失败则保留原目录并报告错误。
 - `bootstrap` 和 `prepare` 会修改系统软件包状态。系统包、私有 Python 和新建的虚拟环境不在项目文件回退日志内。构建成功也不能证明相机、USB 链路或机械臂已通过现场验收。
 

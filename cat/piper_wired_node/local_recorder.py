@@ -2,6 +2,7 @@
 from collections import deque
 import copy
 import json
+import os
 from pathlib import Path
 import threading
 import time
@@ -12,6 +13,19 @@ from local_capture import local_event
 from recorder import Episode, QualityAbort
 
 DATA=Path('/home/cat/Piper网线遥操数据')
+
+
+def recording_codec(cfg, profile):
+    """The local service chooses the encoder from its negotiated camera set."""
+    cameras = cfg['cameras']
+    if (profile != 'usb_rndis' or (cfg['width'], cfg['height'], cfg['fps']) != (1280, 720, 30)
+            or len(cameras) != 3 or not all(c.get('identity_method') == 'uvc_port'
+                                            and c.get('pixel_format') == 'MJPG' for c in cameras)):
+        return 'mjpeg'
+    codec = os.environ.get('PIPER_CAT_CODEC', 'rk3588_mpp')
+    if codec not in ('mjpeg', 'rk3588_mpp'):
+        raise ValueError('无效的 LubanCat 录制编码配置 PIPER_CAT_CODEC')
+    return codec
 
 
 class Samples:
@@ -80,6 +94,7 @@ class LocalRecorder:
                 # HDF5 config_json and individual image datasets must describe the
                 # exact same binding as the running capture and preview.
                 cfg['cameras'] = copy.deepcopy(self.cameras.cfg['cameras'])
+                cfg['recording_codec'] = recording_codec(self.cameras.cfg, self.profile)
                 relative=Path(cfg['data_root']).relative_to('/mnt/piper_cat')
                 destination=(DATA/relative).resolve()
                 if not destination.is_relative_to(DATA.resolve()):raise ValueError('Invalid data path')

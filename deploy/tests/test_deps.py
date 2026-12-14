@@ -13,6 +13,7 @@ from deploy import deps
 
 
 CAT = dict(role='cat', arch='arm64', release='22.04', kernel='6.1.84-rk3588')
+DCXIN = dict(CAT, camera='dcxin')
 ARM = dict(role='arm', arch='amd64', release='24.04', kernel='6.8-test')
 
 
@@ -43,6 +44,96 @@ class Dependencies(unittest.TestCase):
         self.assertIn('linux-headers-' + CAT['kernel'], cat)
         self.assertNotIn('python3-pip', cat)
         self.assertNotIn('python3-h5py', cat)
+        hevc = {'gstreamer1.0-tools', 'gstreamer1.0-rockchip1', 'gstreamer1.0-plugins-base',
+                'gstreamer1.0-plugins-good', 'gstreamer1.0-plugins-bad'}
+        self.assertTrue(hevc <= set(deps.packages(DCXIN)))
+        self.assertFalse(hevc.intersection(cat))
+        self.assertFalse(hevc.intersection(arm))
+        self.assertNotIn('linux-headers-' + CAT['kernel'], deps.packages(DCXIN))
+
+    def test_preserve_vendor_ffmpeg_while_supporting_clean_images(self):
+        with patch.object(deps, 'ffmpeg_tools_present', return_value=False):
+            names = deps.packages(DCXIN)
+            self.assertIn('ffmpeg', names)
+            self.assertNotIn('ffmpeg', deps.packages(ARM))
+            self.assertNotIn('ffmpeg', deps.packages(CAT))
+            deps.bundle(dict(target=DCXIN, packages=names, vendor={}, downloads=[]), self.tmp)
+            self.assertEqual(deps.verify_bundle(self.tmp/'cat', DCXIN), names)
+        with patch.object(deps, 'ffmpeg_tools_present', return_value=True):
+            names = deps.packages(DCXIN)
+            self.assertNotIn('ffmpeg', names)
+            with self.assertRaisesRegex(ValueError, 'regenerate'):
+                deps.verify_bundle(self.tmp/'cat', DCXIN)
+            self.run.return_value = 'ffmpeg'
+            with self.assertRaisesRegex(ValueError, 'ffmpeg'):
+                deps.apt_targets(names, [self.tmp/'ffmpeg.deb'])
+
+    def test_dcxin_offline_and_online_check_hardware_as_target_user(self):
+        self.run.return_value = ''
+        stage = self.tmp / 'stage'
+        (stage / 'piper_wired_node').mkdir(parents=True)
+        args = ['prepare', '--role', 'cat', '--offline-dir', str(self.tmp), '--destination', str(stage)]
+        with patch.object(deps.os, 'geteuid', return_value=0), patch.object(deps, 'machine', return_value=DCXIN), \
+                patch.object(deps, 'build_cat') as build, patch.object(deps, 'check_cat_hevc') as check:
+            spec = deps.plan('cat')
+            self.assertIn('gstreamer1.0-rockchip1', self.run.call_args.args)
+            deps.bundle(spec, self.tmp)
+            self.assertEqual(deps.verify_bundle(self.tmp/'cat', DCXIN), deps.packages(DCXIN))
+            deps.main([*args, '--offline', '--user', 'board'])
+            check.assert_called_once_with('board')
+            build.assert_called_once_with(stage.resolve(), self.tmp/'cat', CAT['kernel'], standard_uvc=True)
+            self.assertIn('gstreamer1.0-rockchip1', self.run.call_args.args)
+            self.assertIn('Dir::Etc::sourcelist=/dev/null', self.run.call_args.args)
+            check.reset_mock()
+            build.reset_mock()
+            check.side_effect = RuntimeError('mpph265enc unavailable')
+            with self.assertRaisesRegex(RuntimeError, 'mpph265enc'):
+                deps.main(args)
+            check.assert_called_once_with('cat')
+            build.assert_not_called()
+            self.assertIn('gstreamer1.0-rockchip1', self.run.call_args.args)
+            manifest = self.tmp/'cat/manifest.json'
+            data = json.loads(manifest.read_text())
+            data['packages'].remove('gstreamer1.0-rockchip1')
+            manifest.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, 'regenerate'):
+                deps.verify_bundle(self.tmp/'cat', DCXIN)
+
+    def test_hevc_probe_checks_individual_elements_and_device_as_service_user(self):
+        account = SimpleNamespace(pw_uid=1123, pw_gid=1124, pw_dir='/home/board')
+        with patch.object(deps.pwd, 'getpwnam', return_value=account), \
+                patch.object(deps.grp, 'getgrnam', return_value=SimpleNamespace(gr_gid=44)):
+            self.proc.return_value = SimpleNamespace(stdout='Bitstream filters:\nhevc_metadata\n')
+            deps.check_cat_hevc('board')
+            commands = [call.args[0] for call in self.proc.call_args_list]
+            self.assertIn(['/usr/bin/test', '-r', '/dev/mpp_service'], commands)
+            self.assertIn(['/usr/bin/test', '-w', '/dev/mpp_service'], commands)
+            self.assertIn(['/usr/bin/gst-launch-1.0', '--version'], commands)
+            self.assertEqual([cmd[1:] for cmd in commands if cmd[0] == '/usr/bin/gst-inspect-1.0'],
+                             [[name] for name in deps.HEVC_ELEMENTS])
+            self.assertTrue({'fdsrc', 'jpegparse', 'capssetter', 'mppjpegdec', 'mpph265enc', 'h265parse',
+                             'fdsink'} <= set(deps.HEVC_ELEMENTS))
+            self.assertIn(['/usr/bin/ffprobe', '-version'], commands)
+            self.assertIn(['/usr/bin/ffmpeg', '-hide_banner', '-bsfs'], commands)
+            for call in self.proc.call_args_list:
+                self.assertEqual(call.kwargs['user'], 1123)
+                self.assertEqual(call.kwargs['group'], 1124)
+                self.assertEqual(call.kwargs['extra_groups'], [44])
+
+            def fail_encoder(cmd, **kwargs):
+                if cmd == ['/usr/bin/gst-inspect-1.0', 'mpph265enc']:
+                    raise subprocess.CalledProcessError(1, cmd, stderr='No such element')
+                return SimpleNamespace(stdout='')
+
+            self.proc.return_value = SimpleNamespace(stdout='other_hevc_metadata')
+            with self.assertRaisesRegex(RuntimeError, 'hevc_metadata'):
+                deps.check_cat_hevc('board')
+            self.proc.side_effect = fail_encoder
+            with self.assertRaisesRegex(RuntimeError, 'mpph265enc.*No such element'):
+                deps.check_cat_hevc('board')
+            account.pw_uid = 0
+            with self.assertRaisesRegex(ValueError, 'non-root'):
+                deps.check_cat_hevc('root')
 
     def test_sha_from_target_index_not_weak_apt_output(self):
         text = """Reading package lists
@@ -174,7 +265,7 @@ class Dependencies(unittest.TestCase):
         with patch.object(layout, 'ROOT', remote):
             layout.stage_sources('cat', stage)
         node = stage / 'piper_wired_node'
-        for rel in ('tools/realsense_sdk_wheel.json', 'tools/unpack_realsense_sdk.py',
+        for rel in ('tools/realsense_sdk_wheel.json', 'tools/unpack_realsense_sdk.py', 'hardware_hevc.py',
                     'native_hdf5.py', 'v4l2_capture.c', 'build_v4l2_capture.sh'):
             self.assertTrue((node / rel).is_file(), rel)
         extension = node / 'tools/realsense_sdk/pyrealsense2/ext.so'
@@ -188,6 +279,7 @@ class Dependencies(unittest.TestCase):
                        for path, value, mode in layout.application('cat', plan, home, stage)}
         self.assertEqual(outputs[extension.relative_to(stage)][0], extension)
         self.assertEqual(outputs[Path('piper_wired_node/v4l2_capture')][1], 0o755)
+        self.assertIn(Path('piper_wired_node/hardware_hevc.py'), outputs)
         self.assertIn(Path('piper_archive/archive_serve.py'), outputs)
 
     def test_cat_build_and_driver_kernel_validation(self):

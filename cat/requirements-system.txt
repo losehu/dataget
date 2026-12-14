@@ -7,6 +7,16 @@
 # 一条命令装齐（不要用 pip 去升级这三个包：系统 python 的包被换掉会连带影响相机服务）：
 #   sudo apt install python3-numpy python3-pil python3-msgpack
 #
+# DCXIN 完整安装另需 RK3588 的 GStreamer MPP 插件。在 Cat 上使用厂商源或同版厂商 deb。
+#   sudo apt install gstreamer1.0-tools gstreamer1.0-rockchip1 \
+#       gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+# 三路 DCXIN 通过 USB RNDIS 录制 1280×720、30 fps 时，Cat 默认使用 MPP 硬解 MJPEG、硬编 H.265。
+# 正式部署前检查视频服务账户可读写 /dev/mpp_service，并逐项检查插件。
+#   for name in fdsrc jpegparse capssetter mppjpegdec mpph265enc h265parse fdsink; do gst-inspect-1.0 "$name" >/dev/null || exit 1; done
+# 仅缺少 /usr/bin/ffmpeg 或 /usr/bin/ffprobe 时安装 ffmpeg 包，保留两者都可用的厂商版本。
+#   /usr/bin/ffmpeg -hide_banner -bsfs | grep -w hevc_metadata
+#   /usr/bin/ffprobe -version
+#
 # 这里**不装 h5py**。native_hdf5.py 用 ctypes 直接调系统的 libhdf5_serial.so.103 写 HDF5，
 # 所以只要运行库在就行（Ubuntu 自带；缺了就 sudo apt install libhdf5-103）：
 #   python3 -c "import ctypes.util; print(ctypes.util.find_library('hdf5_serial'))"
@@ -14,6 +24,6 @@
 # 编译需要的包：
 #   sudo apt install build-essential librockchip-mpp-dev   # v4l2_capture（硬件 JPEG）
 #   # libjpeg 头文件来自 libjpeg-turbo8-dev；装不上时按 build_v4l2_capture.sh 开头的说明解包 .deb
-#   sudo apt install linux-headers-$(uname -r)             # piper_uvc 内核模块
+#   sudo apt install linux-headers-$(uname -r)             # 仅 D435i 需要 piper_uvc 内核模块
 #
-# LubanCat 上不装 pyrealsense2：相机走 V4L2/UVC，身份核对由 ARM 侧完成。
+# DCXIN 使用系统 UVC。D435i 部署会将匹配的 RealSense SDK 解包到项目目录。

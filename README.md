@@ -14,7 +14,7 @@ Cat 使用 RK3588 LubanCat 厂商版 Ubuntu 22.04。可通过已有 USB RNDIS �
 
 已有 USB 开门版可用 `./install.sh --supplement` 单独补齐 X1W 底盘手柄采集、ARM 的完全抢占配置、ARM 到 Cat 的 UTC 对时。首次或更换工控机时打开「工控机设置」。全新设备选「完整安装」。请先退出采集，等归档完成。
 
-开门版支持 DCXIN USB 3 摄像头的原生 MJPEG。默认 1280×720、30 fps。相机给出的 USB 序列号可能相同，首次部署按物理端口绑定。日常需要换视角时，停止跟随和录制，点击采集窗口中的「相机视角」，对照实时画面调整视角和旋转，点击「保存并应用」。设置保存在 ARM 本地，下一次连接自动使用。
+开门版支持 DCXIN USB 3 摄像头的原生 MJPEG。默认 1280×720、30 fps，USB RNDIS 三路录制由 LubanCat 直接硬编 H.265。相机给出的 USB 序列号可能相同，首次部署按物理端口绑定。日常需要换视角时，停止跟随和录制，点击采集窗口中的「相机视角」，对照实时画面调整视角和旋转，点击「保存并应用」。设置保存在 ARM 本地，下一次连接自动使用。
 
 **先读 [部署与回退说明](deploy/README.md) 和 [离线依赖说明](deploy/OFFLINE.md)。** 下文保留原设备的架构、手工部署资料与实测记录。USB RNDIS 和 CAN 序列号规则已改为模板，**不要把模板直接复制到系统目录**。全新硬件仍需现场验收。
 
@@ -23,9 +23,9 @@ Cat 使用 RK3588 LubanCat 厂商版 Ubuntu 22.04。可通过已有 USB RNDIS �
 ```
 ARM 主机 (x86_64, Ubuntu 24.04/6.8)        LubanCat (RK3588, Ubuntu 22.04, 6.1.84)
 ├─ 采集界面 teleop.py (Tk)                 ├─ wired_node.py      控制端点：UDP→CAN，从臂反馈→UDP
-├─ 120 Hz 控制循环 control.py              ├─ preview_service.py 3×D435i 720p 采集 + 预览
-├─ can0 主臂 (gs_usb)                      ├─ v4l2_capture       取帧 + RK3588 硬件 JPEG
-├─ /mnt/piper_cat (sshfs) ← 录制写入       ├─ recorder.py        HDF5 落盘到 eMMC
+├─ 120 Hz 控制循环 control.py              ├─ preview_service.py 三路相机采集 + 预览
+├─ can0 主臂 (gs_usb)                      ├─ v4l2_capture       DCXIN 相机原生 MJPEG
+├─ /mnt/piper_cat (sshfs) ← 审核索引       ├─ recorder.py        MPP 硬编 → HDF5 / eMMC
 └─ piperusb0 192.168.56.100 ── USB ──→     └─ usb0 192.168.56.1 (dwc3 gadget, RNDIS)
                               或网线 ──→      eth1 192.168.1.3  (ARM 侧 eno1 192.168.1.1)
 ```
@@ -463,7 +463,7 @@ chrt -p <上面那个 tid>                        # SCHED_FIFO|SCHED_RESET_ON_FO
 
 `arm/piper_live_archive/` + `cat/piper_archive/`。采集程序启动时会自动拉起后台搬运进程，
 把**已审核**的 episode 从 LubanCat 搬到 ARM `~/采集数据归档/LubanCat_live_<时间>/`，
-搬完删 LubanCat 上的源文件，窗口底部有一行状态。LubanCat 的 eMMC 因此不会被录满。
+搬完删 LubanCat 上的源文件，窗口底部有一行状态。连续录制时仍需关注 eMMC 剩余空间，传输只在录制间隙推进。
 
 **为什么这样写**（2026-12-08 的事故：边录边用 `migrate.py` 迁数据，763–778 条写盘 p95 从
 0.22 s 涨到 1.1–1.9 s，763 三路相机同时各丢 1 帧）：
@@ -530,7 +530,7 @@ K
 | `rate_recording_mb_s` | `0` | 正在录制时的上限，`0` = 完全停。**必须保持 0**：2026-12-09 实测开到 10 MB/s 后 `frame_to_write` p95 中位数从 0.24 s 涨到 0.80-0.90 s（max 2.06 s），虽然相机 0 丢帧，但这正是 12-08 掉帧前的特征 |
 | `quiet_s` | `5` | 录制结束后再等几秒才恢复 |
 | `archive_root` | `~/采集数据归档` | 归档根目录 |
-| `compress_hevc` | 开门版 `true` | 已确认搬到 ARM 的新录制自动压成 H.265 CRF 21。设为 `false` 保留后续原件。 |
+| `compress_hevc` | 开门版 `true` | 仅控制 ARM 对旧格式 MJPEG 的补压。Cat 硬编 H.265 始终原样搬运、完整校验。 |
 
 `enabled` / 限速改完**要重启采集程序**（文件只在启动时读一次）。
 
@@ -548,13 +548,21 @@ K
 手工跑一趟（采集程序没开时）：`~/piper_live_archive/live_archive.py --settings ~/piper_teleop_cat_door/live_archive.json --once`。
 停采后一次性全量迁移仍可以用 skill `piper-cat-data-transfer` 里的 `migrate.py`，两者不要同时跑。
 
-### ARM 本地 H.265 归档
+### LubanCat 直接硬编 H.265
 
-LubanCat 仍然保存相机原生 MJPEG。数据先按上述流程完成原文件传输、落盘校验和 Cat 搬运确认。ARM 另起低优先级进程，只处理本地已确认搬运的文件。视频采用 libx265、CRF 21、fast、最大关键帧间隔 15 帧、yuv420p，保留原分辨率、帧率和传感器方向。这个步骤节省 ARM 归档空间，传输量和 Cat 采集时的写入量不变。
+USB RNDIS 开门版使用三路 DCXIN、1280×720、30 fps 时，Cat 默认按已配对的三路帧顺序编码。相机仍输出原生 MJPEG，预览和相机角色不变。GStreamer 的 `mppjpegdec` 硬解 JPEG，`mpph265enc` 硬编 HEVC，固定 QP 26、GOP 15。FFmpeg 用 `-c:v copy` 写入 MP4 并标注全范围色彩。硬件固定 QP 与软件 x265 的 CRF 是两种不同的质量控制方式。体积会随场景及运动变化。
+
+HDF5 的 `archive_encoder=rk3588_mpp` 标识硬编，每路 `video_rate_control=fixqp`、`video_qp=26`。Cat 逐块写入视频，收尾时确认视频头、帧数、尺寸和时长。此模式的 `timing/write_monotonic` 及 `frame_to_write_ms` 对应动作和时间戳批写，视频异步封装完成后才发布文件。硬编器出错会中止该条并报告错误，不能混写 JPEG。
+
+ARM 归档会在本机逐路解码并核对 SHA-256、帧数、顺序、时间戳及动作长度，全部成功后才请求 Cat 删除这一条。校验失败时保留 Cat 源文件。窗口底栏显示“Cat 硬编 H.265 已验”，搬运日志带 `cat_hevc=true`。ARM 原样保存硬编文件，LeRobot 原样提取 H.265 视频。录制期间暂停大文件传输的策略保持不变。
+
+部署助手会检查 GStreamer、Rockchip MPP、FFmpeg 和 ffprobe，详见 [离线部署说明](deploy/OFFLINE.md)。为防止旧归档程序误处理硬编文件，应先更新 ARM 并等旧搬运进程退出，再更新 Cat 的视频服务。仅需在关闭采集并确认无人使用视频后重启 `piper-cat-video`。如需回到相机 MJPEG 落盘，在该服务的 systemd 覆盖配置中将 `[Service]` 下的 `Environment=PIPER_CAT_CODEC=mjpeg` 生效。移除该设置可恢复硬编。
+
+其他分辨率、非三路或非 DCXIN 设备保留原录制方式。已确认搬到 ARM 的逐帧 JPEG 文件可由 `compress_hevc` 控制，在 ARM 用 libx265 CRF 21 后台压缩。已完成的 H.265 归档不会再次压缩。
 
 H.265 是有损压缩。每条仍是原名的单个 HDF5，`archive_format=piper_hevc_mp4_v1`。每个 `observations/images/<cam>` 是一维 uint8 的完整 MP4，帧数见该数据集的 `video_frames`。旧版逐帧 JPEG 的 `cv2.imdecode(ds[i], ...)` 不能用于该格式。动作、关节、底盘、控制流、视角、原始时间戳和审核状态保留在原路径。用解码后的第 i 帧匹配 `action[i]`，用 `timing` 下的原时间戳分析真实采集间隔。视频按名义帧率封装。
 
-每条先核对原始 SHA-256，再写临时文件，逐项核对非图像内容和元数据，并把每路视频全部回解，检查帧数、顺序、尺寸和时间。校验后才替换文件，持久化新的 `SHA256.json` 并核对摘要后才释放原件。失败时保留原文件或 `.hevc/*.original` 恢复链接，待下次运行重试。不要手工清空 `.hevc`。成功记录 `.hevc/*.done` 包含转换前后的大小和摘要。未确认搬运、待审、损坏或异常中断的数据不自动替换。已完整写入并明确手动作废的记录仍标为作废。
+对于需要 ARM 补压的旧格式，每条先核对原始 SHA-256，再写临时文件，逐项核对非图像内容和元数据，并把每路视频全部回解，检查帧数、顺序、尺寸和时间。校验后才替换文件，持久化新的 `SHA256.json` 并核对摘要后才释放原件。失败时保留原文件或 `.hevc/*.original` 恢复链接，待下次运行重试。不要手工清空 `.hevc`。成功记录 `.hevc/*.done` 包含转换前后的大小和摘要。未确认搬运、待审、损坏或异常中断的数据不自动替换。已完整写入并明确手动作废的记录仍标为作废。
 
 窗口底栏显示压缩进度。后台进程在传输结束后继续处理已入队文件。状态和日志位于 `~/.cache/piper-live-archive/hevc-status.json` 和 `hevc-worker.log`。已归档数据不会因安装更新而自动重写。要明确转换一个已关闭批次，可使用最后一行命令，需保留对应的 `log.jsonl` 搬运记录。
 

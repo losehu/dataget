@@ -1,5 +1,5 @@
 """Bounded-memory episode writer; partial/aborted files are never training episodes."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import datetime
 import gc
 import json
@@ -36,6 +36,33 @@ CONTROL_SAMPLE_STARTUP = 2.0
 
 class QualityAbort(RuntimeError):
     """Abort the episode only. Camera, control and storage failures remain fatal."""
+
+
+@contextmanager
+def _hardware_output(cfg, f):
+    """Keep encoder errors local to this episode. Storage errors propagate."""
+    try:
+        from hardware_hevc import HardwareHEVC, HardwareVideoError, hardware_enabled
+    except ImportError as error:
+        raise QualityAbort('LubanCat 硬件编码模块不可用：' + str(error)) from error
+    try:
+        if not hardware_enabled(cfg):
+            raise QualityAbort('LubanCat 硬件编码配置与采集模式不符')
+        writer = HardwareHEVC(cfg)
+        try:
+            writer.start(f)
+            yield writer
+        except BaseException:
+            # A teardown fault must not downgrade an earlier disk or camera error.
+            try:
+                writer.close()
+            except HardwareVideoError:
+                pass
+            raise
+        else:
+            writer.close()
+    except HardwareVideoError as error:
+        raise QualityAbort('LubanCat H.265 硬件编码失败：' + str(error)) from error
 
 
 def mark_arm_drops(report, dropped):
@@ -442,10 +469,13 @@ class Episode:
         skipped = 0
         first_anchor_delay = None
         created = False
+        camera_end = None
         public_config = self.cfg.copy()
         native_mjpeg = all(cam.get('pixel_format') == 'MJPG' for cam in self.cfg['cameras'])
+        hardware = native_mjpeg and self.cfg.get('recording_codec') == 'rk3588_mpp'
         if native_mjpeg:
-            public_config['camera_backend'] = 'remote_v4l2_mjpeg_passthrough'
+            public_config['camera_backend'] = ('remote_v4l2_mjpeg_rk3588_hevc' if hardware
+                                               else 'remote_v4l2_mjpeg_passthrough')
         if self.cfg.get('recording_host')=='cat':
             relative = Path(self.cfg['data_root']).relative_to('/home/cat/Piper网线遥操数据')
             public_config.update(storage_host='nvidia',data_root=str(Path('/mnt/piper_cat')/relative))
@@ -459,7 +489,7 @@ class Episode:
                 requested_wall = datetime.datetime.fromisoformat(self.cfg['record_requested_wall'])
                 elapsed = max(0.0, self.started - self.cfg['record_requested_monotonic'])
                 started_wall = requested_wall + datetime.timedelta(seconds=elapsed)
-            with h5py.File(partial, 'x') as f:
+            with h5py.File(partial, 'x') as f, ExitStack() as outputs:
                 created = True
                 f.attrs['quality_checked'] = False
                 f.attrs['image_action_export_limit_ms'] = self.cfg.get('max_image_action_skew_ms', 20)
@@ -493,9 +523,19 @@ class Episode:
                 if self.cfg.get('recording_host')=='cat':
                     f.attrs.update(time_alignment='LubanCat-local V4L2 capture and disk write; ARM control timestamps mapped into LubanCat monotonic clock; no hardware exposure synchronization',
                                    image_transport='local capture to local disk; network preview may skip frames')
+                writer = None
+                if hardware:
+                    writer = outputs.enter_context(_hardware_output(self.cfg, f))
+                    f.attrs.update(camera_backend=public_config['camera_backend'],
+                                   write_monotonic_semantics='HDF5 action and timing batch written. '
+                                   'HEVC video is asynchronous and finalized before episode publication.')
                 for name_ in cam_names:
-                    dataset=f.create_dataset('observations/images/'+name_,(0,),maxshape=(None,),
-                                             dtype=h5py.vlen_dtype(np.dtype('uint8')))
+                    key = 'observations/images/' + name_
+                    if writer is not None:
+                        dataset = f[key]
+                    else:
+                        dataset = f.create_dataset(key, (0,), maxshape=(None,),
+                                                   dtype=h5py.vlen_dtype(np.dtype('uint8')))
                     camera=next(c for c in self.cfg['cameras'] if c['name']==name_)
                     dataset.attrs.update(stored_image_attributes(camera))
                     dataset.attrs.update(capture_width=self.cfg['width'],capture_height=self.cfg['height'],capture_fps=self.cfg['fps'])
@@ -575,14 +615,16 @@ class Episode:
                     for name_, frame in zip(cam_names, pair):
                         if native_mjpeg and ('jpeg' not in frame or frame.get('capture_pixel_format') != 'MJPG'):
                             raise QualityAbort('缺少相机原生 MJPEG 帧')
-                        if 'jpeg' in frame:
-                            jpeg=np.frombuffer(frame['jpeg'],dtype=np.uint8)
+                        if writer is not None:
+                            writer.append(name_, frame['jpeg'])
+                        elif 'jpeg' in frame:
+                            batch.image(name_, np.frombuffer(frame['jpeg'], dtype=np.uint8))
                         else:
                             ok, jpeg = cv2.imencode('.jpg', cv2.cvtColor(frame['rgb'], cv2.COLOR_RGB2BGR),
                                                     [cv2.IMWRITE_JPEG_QUALITY, 95])
                             if not ok:
                                 raise RuntimeError('JPEG 编码失败')
-                        batch.image(name_, jpeg)
+                            batch.image(name_, jpeg)
                         batch.append('timing/' + name_ + '/capture_monotonic', frame['t'], 'float64')
                         batch.append('timing/' + name_ + '/arrival_monotonic', frame['arrival_t'], 'float64')
                         batch.append('timing/' + name_ + '/clock_global', frame['clock_valid'], 'bool')
@@ -608,9 +650,14 @@ class Episode:
                         require_storage(self.cfg)
                         self.drain_raw(f)
                         self.flush_frame_batch(root, f, batch)
+                        if writer is not None:
+                            writer.drain(f)
                         if time.monotonic() - last_sync >= 1:
                             _sync_episode_file(f, self.cfg)
                             last_sync = time.monotonic()
+                # Exclude preview-only frames arriving during MP4 finalization.
+                if writer is not None:
+                    camera_end = self.cameras.counter_snapshot()
                 # Keep the final one/two rows on Space, stop, or short diagnostics.
                 require_storage(self.cfg)
                 self.flush_frame_batch(root, f, batch)
@@ -622,6 +669,12 @@ class Episode:
                     raise (QualityAbort if self.abort_quality_only else RuntimeError)(self.abort_reason)
                 if self.frames < 2 and not self.discard_requested:
                     raise QualityAbort('不足两帧，未保存为训练数据')
+                if writer is not None:
+                    if not self.frames:
+                        raise QualityAbort('没有可封装的 H.265 视频帧')
+                    require_recording_space(root)
+                    writer.drain(f)
+                    writer.finish(f, self.frames)
                 if (self.cfg.get('recording_host') == 'cat' and not self.diagnostic
                         and not self.discard_requested and 'control/state_times' in f):
                     # Later control samples may contain feedback captured before
@@ -665,14 +718,15 @@ class Episode:
                 self.controller.request_stop('记录失败: ' + self.error)
         finally:
             if created:
-                self._quality_report(skipped, first_anchor_delay)
+                self._quality_report(skipped, first_anchor_delay, camera_end)
             else:
                 self.quality = {'issues': [self.error], 'fatal_error': self.error}
 
-    def _quality_report(self, skipped, first_anchor_delay):
+    def _quality_report(self, skipped, first_anchor_delay, camera_end=None):
         try:
-            report = inspect_quality(self.path, self.cfg, self.camera_start,
-                                     self.cameras.counter_snapshot(), self.error)
+            if camera_end is None:
+                camera_end = self.cameras.counter_snapshot()
+            report = inspect_quality(self.path, self.cfg, self.camera_start, camera_end, self.error)
             report.update(startup_skipped_frames=skipped, startup_delay_s=first_anchor_delay,
                           duplicate_samples=getattr(self.controller, 'duplicates', 0),
                           dropped_control_samples=self.dropped_samples,
@@ -881,6 +935,8 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
         if n and 'timing/write_monotonic' in f:
             delta = (f['timing/write_monotonic'][:] - f['timing/anchor_monotonic'][:]) * 1000
             report['frame_to_write_ms'] = metrics(delta)
+            if 'write_monotonic_semantics' in f.attrs:
+                report['write_monotonic_semantics'] = f.attrs['write_monotonic_semantics']
         if 'control/t' in f:
             deltas = np.diff(f['control/t'][:])
             # Control samples are paced by the link round trip; only that limit follows the profile.

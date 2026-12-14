@@ -95,6 +95,16 @@ def main():
         ui.tick(app)
         text = app.live_archive['bar'].text
         ok &= check('H.265 status', all(x in text for x in ('H.265 CRF 21', '已压 8 条', '待压 2 条')), text)
+        status(state='verifying', verifying_id=13, cat_hevc_verified=2, hevc=dict(done=0, queued=0))
+        ui.tick(app)
+        text = app.live_archive['bar'].text
+        ok &= check('Cat HEVC check excludes idle ARM compressor', '校验视频 #13' in text
+                    and 'Cat 硬编 H.265 已验 2 条' in text and 'CRF' not in text, text)
+        status(state='waiting', video_verify_errors={'13': 'MP4 SHA-256 mismatch'})
+        ui.tick(app)
+        text = app.live_archive['bar'].text
+        ok &= check('verification failure visible after moving on', app.live_archive['bar'].fg == '#ff7777'
+                    and 'Cat 原件保留' in text and '#13' in text, text)
         status(state='waiting', hevc=dict(done=8, queued=0, error='episode_000012 SHA-256'))
         ui.tick(app)
         text = app.live_archive['bar'].text

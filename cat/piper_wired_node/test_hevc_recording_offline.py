@@ -1,0 +1,169 @@
+"""Cat recorder and service boundary with synthetic paired frames, no device or MPP required."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from camera_roles import validate_recorded_camera_manifest
+import local_recorder
+import recorder
+
+
+def configuration():
+    cameras = []
+    for index in range(3):
+        port = '2-1.%d' % (index+1)
+        cameras.append(dict(name='cam%d' % index, role='view%d' % index, pixel_format='MJPG',
+                            usb_path=port, usb_vid='1bcf', usb_pid='2d50', identity_method='uvc_port',
+                            serial='dcxin-'+port, factory_serial='dcxin-'+port, preview_rotation_cw=index*90))
+    return dict(cameras=cameras, width=1280, height=720, fps=30, control_hz=120,
+                transport='usb_rndis', connection_profile='usb_rndis')
+
+
+class CodecSelection(unittest.TestCase):
+    def test_only_cat_selects_codec(self):
+        cfg = configuration()
+        for link, mode, local, requested, expected in [
+                ('usb_rndis', cfg, None, 'mjpeg', 'rk3588_mpp'),
+                ('usb_rndis', cfg, 'mjpeg', 'rk3588_mpp', 'mjpeg'),
+                ('ethernet', cfg, 'rk3588_mpp', 'rk3588_mpp', 'mjpeg'),
+                ('usb_rndis', dict(cfg, width=1920, height=1080), None, 'rk3588_mpp', 'mjpeg'),
+                ('usb_rndis', dict(cfg, fps=60), None, 'rk3588_mpp', 'mjpeg'),
+                ('usb_rndis', dict(cfg, cameras=cfg['cameras'][:2]), None, 'rk3588_mpp', 'mjpeg'),
+                ('usb_rndis', dict(cfg, cameras=[dict(name=str(i), serial=str(i)) for i in range(3)]),
+                 None, 'rk3588_mpp', 'mjpeg')]:
+            with self.subTest(mode=mode, link=link, local=local), patch.dict(os.environ), \
+                    patch.object(local_recorder, 'Episode') as build:
+                os.environ.pop('PIPER_CAT_CODEC', None)
+                if local:
+                    os.environ['PIPER_CAT_CODEC'] = local
+                client = dict(mode, data_root='/mnt/piper_cat', recording_codec=requested)
+                service = local_recorder.LocalRecorder(SimpleNamespace(cfg=mode), link)
+                service.command(dict(type='START', task='trial', request='a'*32, cfg=client, diagnostic=True))
+                self.assertEqual(build.call_args.args[0]['recording_codec'], expected)
+                self.assertEqual(client['recording_codec'], requested)
+        with patch.dict(os.environ, PIPER_CAT_CODEC='invalid'), self.assertRaises(ValueError):
+            local_recorder.recording_codec(cfg, 'usb_rndis')
+
+
+class EncoderFailure(RuntimeError):
+    pass
+
+
+class Recording(unittest.TestCase):
+    def record(self, count=5, error=None, phase='finish', discard=False, close_error=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = dict(configuration(), data_root=tmp.name, recording_codec='rk3588_mpp')
+        cams = SimpleNamespace(lock=threading.Lock(), counter_snapshot=lambda: {},
+                               buffers={cam['name']: [] for cam in cfg['cameras']})
+
+        def start(f):
+            f.attrs.update(image_encoding='HEVC', archive_format='piper_hevc_mp4_v1')
+            for name in cams.buffers:
+                f.create_dataset('observations/images/'+name, (0,), maxshape=(None,), dtype='uint8')
+
+        writer = self.writer = Mock()
+        writer.start.side_effect = start
+        writer.close.side_effect = close_error
+        if error is not None:
+            getattr(writer, phase).side_effect = error
+        module = SimpleNamespace(HardwareVideoError=EncoderFailure, hardware_enabled=lambda _: True,
+                                 HardwareHEVC=lambda _: writer)
+        controller = self.control = SimpleNamespace(request_stop=Mock())
+        controller.sample_before = lambda t: dict(
+            t=t-.002, t_send=t-.001, state=np.zeros(7), action=np.ones(7), leader=np.ones(7),
+            state_times=np.full(4, t-.003), leader_times=np.full(4, t-.004),
+            base_cmd=[.1, .2, .3], base_cmd_t=t-.005)
+        with patch.object(threading.Thread, 'start'):
+            ep = recorder.Episode(cfg, 'offline', cams, controller=controller, episode_id=3)
+        ep.started -= .5
+        self.inputs = []
+        for i in range(count):
+            stamp = ep.started + .01 + i / 30
+            for cam in cfg['cameras']:
+                name = cam['name']
+                frame = (name + '-%d' % i).encode()
+                self.inputs.append((name, frame))
+                cams.buffers[name].append(dict(t=stamp, arrival_t=stamp+.01, clock_valid=True,
+                    device_ms=stamp*1000, number=i, domain='test', jpeg=frame,
+                    capture_pixel_format='MJPG', usb_path=cam['usb_path'], usb_speed_mbps=5000))
+
+        def latest():
+            if ep.frames >= count:
+                ep.discard() if discard else ep.finish()
+            return {}
+
+        cams.latest = latest
+        with patch.dict(sys.modules, hardware_hevc=module):
+            ep.run()
+        writer.close.assert_called_once_with()
+        return ep
+
+    def test_pairing_metadata_and_short_tail(self):
+        ep = self.record()
+        self.assertIsNone(ep.error)
+        self.assertEqual(ep.quality['issues'], [])
+        self.assertEqual([c.args for c in self.writer.append.call_args_list], self.inputs)
+        self.assertEqual(self.writer.drain.call_count, 2)
+        self.assertEqual(self.writer.finish.call_args.args[1], 5)
+        self.assertTrue(ep.path.endswith('.pending.hdf5'))
+        with recorder.h5py.File(ep.path, 'r') as f:
+            self.assertTrue(f.attrs['complete'])
+            self.assertEqual(f.attrs['image_encoding'], 'HEVC')
+            self.assertIn('asynchronous', f.attrs['write_monotonic_semantics'])
+            self.assertEqual(f.attrs['write_monotonic_semantics'], ep.quality['write_monotonic_semantics'])
+            cfg = json.loads(f.attrs['config_json'])
+            self.assertEqual(cfg['camera_backend'], 'remote_v4l2_mjpeg_rk3588_hevc')
+            validate_recorded_camera_manifest(f, cfg)
+            for cam in cfg['cameras']:
+                name = cam['name']
+                ds = f['observations/images/'+name]
+                self.assertEqual(len(ds), 0)  # Only the injected encoder can write these bytes.
+                self.assertEqual(ds.attrs['capture_pixel_format'], 'MJPG')
+                self.assertEqual(ds.attrs['capture_usb_path'], cam['usb_path'])
+                np.testing.assert_equal(f['timing/'+name+'/frame_number'][:], np.arange(5))
+            for key in ['action', 'timestamp', 'timing/write_monotonic', 'base/command']:
+                self.assertEqual(len(f[key]), 5)
+
+    def test_encoding_error_aborts_only_the_episode(self):
+        for phase in ('start', 'append', 'drain', 'finish'):
+            with self.subTest(phase=phase):
+                ep = self.record(error=EncoderFailure('failed'), phase=phase)
+                self.control.request_stop.assert_not_called()
+                self.assertTrue(ep.quality_only)
+                self.assertIn('H.265', ep.error)
+                self.assertTrue(ep.path.endswith('.aborted.hdf5'))
+                self.assertFalse(list(Path(ep.path).parent.glob('*.pending.hdf5')))
+                with recorder.h5py.File(ep.path, 'r') as f:
+                    self.assertFalse(f.attrs['complete'])
+                    self.assertTrue(f.attrs['quality_only_abort'])
+
+    def test_storage_error_remains_fatal(self):
+        ep = self.record(error=OSError('disk full'), close_error=EncoderFailure('teardown'))
+        self.assertEqual(ep.error, 'disk full')
+        self.assertFalse(ep.quality_only)
+        self.control.request_stop.assert_called_once()
+        self.assertTrue(ep.path.endswith('.aborted.hdf5'))
+
+    def test_empty_discard_and_short_clip(self):
+        for n, discard in ((0, True), (0, False), (1, False)):
+            ep = self.record(count=n, discard=discard)
+            self.assertTrue(ep.quality_only)
+            self.assertTrue(ep.path.endswith('.aborted.hdf5'))
+            self.writer.finish.assert_not_called()
+        ep = self.record(discard=True)
+        self.assertIsNone(ep.error)
+        self.assertTrue(ep.quality['operator_discarded'])
+        self.assertEqual(self.writer.finish.call_args.args[1], 5)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -16,6 +16,7 @@ ARM bundles require a Linux x86_64 host with Python and pip. A connected
 prepare can instead download directly and needs no prebuilt bundle.
 """
 import argparse
+import grp
 import hashlib
 import json
 import os
@@ -45,6 +46,9 @@ BUILD_PYTHON = ('build-essential tk-dev libbz2-dev liblzma-dev libffi-dev libssl
 CAT = ('openssh-server netcat-openbsd python3-numpy python3-pil python3-msgpack libhdf5-103-1 '
        'build-essential patch librockchip-mpp-dev libjpeg-turbo8-dev libusb-1.0-0 '
        'libelf-dev libssl-dev bc flex bison v4l-utils')
+DCXIN_HEVC = ('gstreamer1.0-tools gstreamer1.0-rockchip1 '
+              'gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad')
+HEVC_ELEMENTS = ('fdsrc', 'jpegparse', 'capssetter', 'mppjpegdec', 'mpph265enc', 'h265parse', 'fdsink')
 APT = ['apt-get', '-y', '--no-remove', '--no-install-recommends', '--no-upgrade']
 
 
@@ -99,11 +103,21 @@ def machine(role):
     return target
 
 
+def ffmpeg_tools_present():
+    # Some BSP images install these binaries outside dpkg. Asking apt for the
+    # ffmpeg package would overwrite them even with --no-upgrade.
+    return all(Path(p).is_file() and os.access(p, os.X_OK) for p in ('/usr/bin/ffmpeg', '/usr/bin/ffprobe'))
+
+
 def packages(target):
     deps = COMMON.split()
     if target['role'] == 'cat':
         deps += CAT.split()
-        if target.get('camera') != 'dcxin' and not (Path('/lib/modules') / target['kernel'] / 'build/Makefile').is_file():
+        if target.get('camera') == 'dcxin':
+            deps += DCXIN_HEVC.split()
+            if not ffmpeg_tools_present():
+                deps.append('ffmpeg')
+        elif not (Path('/lib/modules') / target['kernel'] / 'build/Makefile').is_file():
             deps.append('linux-headers-' + target['kernel'])
     else:
         deps += ARM.split()
@@ -128,6 +142,8 @@ def apt_targets(names, files):
     # Ubuntu's resolver may not know the BSP package's name until the local
     # .deb is processed. Pass its absolute file name only, not a second request.
     local = {run('dpkg-deb', '-f', p, 'Package', capture=True).strip() for p in files}
+    if 'gstreamer1.0-rockchip1' in names and 'ffmpeg' in local and 'ffmpeg' not in names:
+        raise ValueError('Cat 已有 ffmpeg 和 ffprobe，请移除额外的 ffmpeg 软件包并重新制包')
     if any(name.startswith('linux-headers-') for name in local):
         # Some vendor packages name the board rather than uname -r.
         # build_cat checks the resolved path and the module vermagic.
@@ -256,7 +272,9 @@ def verify_bundle(folder, target, expected=None):
         raise ValueError('Offline bundle architecture, release, kernel or role mismatch')
     if meta['files'] != inventory(folder):
         raise ValueError('Offline bundle missing or changed files')
-    if set(packages(target)) - set(meta['packages']):
+    required = set(packages(target))
+    if (required - set(meta['packages']) or
+            (target.get('camera') == 'dcxin' and 'ffmpeg' in meta['packages'] and 'ffmpeg' not in required)):
         raise ValueError('Target dependencies changed, regenerate the plan and bundle')
     if target['role'] == 'arm' and meta['requirements'] != digest(REQUIREMENTS):
         raise ValueError('ARM requirements changed, rebuild the wheelhouse')
@@ -294,6 +312,40 @@ def system_files(role, destination):
     for name in ('usb_status', 'uvc-work', 'bulk_queue_probe'):
         files['/opt/piper-camera-monitor/' + name] = (build / 'monitor' / name, 0o755)
     return files
+
+
+def check_cat_hevc(user):
+    """Check the system GStreamer stack with the video service's privileges."""
+    try:
+        account = pwd.getpwnam(user)
+        video = grp.getgrnam('video').gr_gid
+    except KeyError as exc:
+        raise RuntimeError('Check the Cat video service account and video group') from exc
+    if not account.pw_uid:
+        raise ValueError('Expected non-root Cat video service user')
+    env = dict(HOME=account.pw_dir, USER=user, PATH='/usr/bin:/bin', LC_ALL='C.UTF-8')
+
+    def probe(label, *cmd):
+        try:
+            return subprocess.run(list(cmd), check=True, timeout=20, cwd='/', env=env, user=account.pw_uid,
+                                  group=account.pw_gid, extra_groups=[video], text=True, errors='replace',
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            detail = (getattr(exc, 'stderr', None) or str(exc))[-450:]
+            raise RuntimeError(f'Cat H.265 预检失败（{label}，账户 {user}） {detail}') from exc
+
+    for test in ('-r', '-w'):
+        probe('/dev/mpp_service', '/usr/bin/test', test, '/dev/mpp_service')
+    probe('gst-launch-1.0', '/usr/bin/gst-launch-1.0', '--version')
+    for name in HEVC_ELEMENTS:
+        probe(name, '/usr/bin/gst-inspect-1.0', name)
+    # The Rockchip GStreamer plugin encodes. A standard FFmpeg build can
+    # correct the full-range flag and remux MP4 without decoding the stream.
+    filters = probe('ffmpeg', '/usr/bin/ffmpeg', '-hide_banner', '-bsfs')
+    if 'hevc_metadata' not in filters.split():
+        raise RuntimeError('Cat H.265 预检失败，/usr/bin/ffmpeg 缺少 hevc_metadata，已保留现有程序')
+    probe('ffprobe', '/usr/bin/ffprobe', '-version')
+    print('Cat H.265 依赖预检通过。GStreamer MPP 硬编，FFmpeg 原样封装并修正全范围标识。')
 
 
 def build_cat(dest, folder, kernel, *, standard_uvc=False):
@@ -480,11 +532,12 @@ def prepare(args):
     def build(cache):
         if args.role == 'cat':
             if target.get('camera') == 'dcxin':
+                check_cat_hevc(args.user or 'cat')
                 build_cat(dest, cache, target['kernel'], standard_uvc=True)
             else:
                 build_cat(dest, cache, target['kernel'])
         else:
-            prepare_arm(dest, cache, args.user, args.home)
+            prepare_arm(dest, cache, args.user or 'arm', args.home)
 
     if args.offline:
         build(folder)
@@ -524,7 +577,7 @@ def main(argv=None):
             p.add_argument('--manifest-sha256', help='Expected SHA256 from the trusted bundle host')
             if name == 'prepare':
                 p.add_argument('--destination', type=absolute, required=True)
-                p.add_argument('--user', default='arm')
+                p.add_argument('--user', help='Target account (default: arm or cat, by role)')
                 p.add_argument('--home', type=absolute, default=Path('/home/arm'))
     args = parser.parse_args(argv)
     if args.action == 'plan':

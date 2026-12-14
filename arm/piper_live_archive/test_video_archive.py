@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
+import json
+import sys
 from pathlib import Path
 import tempfile
 from threading import Event
@@ -9,7 +11,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import av
 import h5py
+import numpy as np
 
 import video_archive as packer
 import video_episode as codec
@@ -20,6 +24,38 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def cat_payload(*, video_frames=3, corrupt=False, offset=0):
+    video = io.BytesIO()
+    with av.open(video, 'w', format='mp4') as mux:
+        stream = mux.add_stream('libx265', rate=30)
+        stream.width, stream.height, stream.pix_fmt = 128, 72, 'yuv420p'
+        stream.options = {'g': '15', 'x265-params': 'pools=none:frame-threads=1:log-level=error'}
+        for i in range(video_frames):
+            frame = av.VideoFrame.from_ndarray(np.full((72, 128, 3), i * 12, 'u1'), format='rgb24')
+            frame.pts = i + offset
+            mux.mux(stream.encode(frame))
+        mux.mux(stream.encode())
+    mp4 = video.getvalue()
+    payload = io.BytesIO()
+    names = ['cam0', 'cam1', 'cam2']
+    cfg = dict(width=128, height=72, fps=30, cameras=[dict(name=c) for c in names])
+    with h5py.File(payload, 'w') as f:
+        f.attrs.update(episode_id=1, review_status='accepted', complete=True, quality_checked=True,
+                       archive_format=codec.FORMAT, archive_encoder='rk3588_mpp',
+                       config_json=json.dumps(cfg), fps=30)
+        for key in ('action', 'leader/qpos', 'observations/qpos'):
+            f.create_dataset(key, shape=(3, 7))
+        for key in ('timestamp', 'timing/anchor_monotonic'):
+            f.create_dataset(key, data=np.arange(3)/30)
+        for cam in names:
+            f.create_dataset('timing/'+cam+'/capture_monotonic', data=np.arange(3)/30)
+            ds = f.create_dataset('observations/images/'+cam, data=np.frombuffer(mp4, 'u1'))
+            ds.attrs.update(video_codec='hevc', video_container='mp4', video_frames=3,
+                            video_sha256='0'*64 if corrupt and cam == 'cam2' else sha(mp4),
+                            video_pix_fmt='yuv420p', video_gop=15)
+    return payload.getvalue()
+
+
 class ArchivePackingTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -28,6 +64,9 @@ class ArchivePackingTests(unittest.TestCase):
         state = patch.object(live, 'STATE', root / 'state')
         state.start()
         self.addCleanup(state.stop)
+        python = patch.object(live, 'VIDEO_PYTHON', Path(sys.executable))
+        python.start()
+        self.addCleanup(python.stop)
         opts = SimpleNamespace(archive_root=root/'archive', compress_hevc=True,
                                rate_mb_s=12, rate_recording_mb_s=0, quiet_s=5)
         self.client = live.Archiver(opts)
@@ -46,7 +85,7 @@ class ArchivePackingTests(unittest.TestCase):
             output.write(b'encoded-' + original.encode())
         return dict(frames=3, cameras=['cam0'], fps=30, width=1280, height=720)
 
-    def move(self, i, status='accepted', reply=None):
+    def move(self, i, status='accepted', reply=None, *, payload=None):
         stem = 'episode_%06d' % i
         folder = 'discarded' if status == 'discarded' else 'raw'
         name = stem + ('.aborted.hdf5' if status == 'pending' else '.hdf5')
@@ -58,7 +97,7 @@ class ArchivePackingTests(unittest.TestCase):
             f.attrs.update(episode_id=i, review_status='accepted' if retained else status,
                            retained_with_issues=retained)
             f.create_dataset('action', shape=(3, 7))
-        data = buf.getvalue()
+        data = buf.getvalue() if payload is None else payload
         payloads = {rel: data, folder + '/' + stem + '.quality.json': b'{}'}
         files = {k: [1, 2, len(v), 1000000000] for k, v in payloads.items()}
         sums = {k: sha(v) for k, v in payloads.items()}
@@ -76,6 +115,7 @@ class ArchivePackingTests(unittest.TestCase):
             return dict(t='deleted', id=i, removed=list(files), free=1000)
 
         peer = Mock()
+        self.peer = peer
         peer.rpc.side_effect = acknowledge
         ordered = [payloads[k] for k in sorted(files)]
         peer.read_exact.side_effect = ordered
@@ -132,6 +172,67 @@ class ArchivePackingTests(unittest.TestCase):
         self.assertFalse(job.exists())
         self.assertEqual(packer.read(self.sums)[str(source.relative_to(self.batch))], packer.digest(source))
         self.assertIn('disk full', self.client.status['compression_error'])
+
+    def test_cat_hevc_checks_before_delete_and_never_encodes_again(self):
+        data = cat_payload()
+        source, job = self.move(1, payload=data)
+        self.assertEqual(self.client.status['cat_hevc_verified'], 1)
+        self.assertEqual(source.read_bytes(), data)
+        self.assertEqual(packer.read(self.sums)['raw/'+source.name], sha(data))
+        self.assertFalse(job.exists())
+        self.client.publish(force=True, state='stopped')
+        packer.import_batch(self.batch, live.STATE)
+        self.assertFalse(job.exists())
+        self.convert.assert_not_called()
+
+    def test_verification_backoff_is_not_a_drained_queue(self):
+        opts = self.client.o
+        opts.once = False
+        opts.drain_when_parent_gone = True
+        rel = 'raw/episode_000001.hdf5'
+        peer = Mock()
+        peer.hello = {}
+        peer.rpc.return_value = dict(free=200, total=500, recording=False,
+                                     groups={'1': {rel: [1, 2, 100, 0]}},
+                                     entries={'1': dict(id=1, status='accepted', file=rel)})
+        with (patch.object(live, 'mounted_peer', return_value=next(iter(live.LOCAL_FOR_PEER))),
+              patch.object(live, 'Remote', return_value=peer),
+              patch.object(self.client, 'maintain_compressor'),
+              patch.object(self.client, 'parent_gone', return_value=True),
+              patch.object(self.client, 'move_episode',
+                           side_effect=live.RemoteError(dict(error='视频校验失败'))) as move):
+            self.assertEqual(self.client.run(), 1)
+        move.assert_called_once()
+        status = self.client.status
+        self.assertEqual((status['backlog_episodes'], status['backlog_bytes']), (1, 100))
+        self.assertIn('暂缓', status['error'])
+        events = [json.loads(line)['event'] for line in (live.STATE/'log.jsonl').read_text().splitlines()]
+        self.assertIn('incomplete_exit', events)
+        self.assertNotIn('drained_exit', events)
+
+    def test_bad_cat_hevc_retained_and_later_episodes_can_move(self):
+        # The transfer checksum itself is correct in all three cases.
+        for changes in (dict(corrupt=True), dict(video_frames=2), dict(offset=2)):
+            with self.subTest(changes=changes), self.assertRaises(live.RemoteError):
+                self.move(1, payload=cat_payload(**changes))
+            self.peer.rpc.assert_not_called()
+            self.assertFalse(list(self.batch.rglob('episode_*')))
+            self.assertIn('1', self.client.status['video_verify_errors'])
+            self.assertEqual(self.client.status['moved'], 0)
+        self.move(2)
+        self.assertIn('1', self.client.status['video_verify_errors'])
+        self.move(1, payload=cat_payload())
+        self.assertFalse(self.client.status['video_verify_errors'])
+        self.assertEqual(self.client.status['moved'], 2)
+        self.assertEqual(self.client.status['cat_hevc_verified'], 1)
+
+    def test_compression_opt_out_still_requires_verification(self):
+        self.client.o.compress_hevc = False
+        with patch.object(live, 'VIDEO_PYTHON', self.batch/'no-python'), self.assertRaises(live.RemoteError):
+            self.move(1, payload=cat_payload())
+        self.peer.rpc.assert_not_called()
+        self.assertEqual(self.client.status['moved'], 0)
+        self.assertFalse(list(self.batch.rglob('episode_*')))
 
     def test_explicit_import_requires_closed_batch_and_is_idempotent(self):
         self.client.o.compress_hevc = False

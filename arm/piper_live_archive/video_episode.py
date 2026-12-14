@@ -194,7 +194,7 @@ def _verify_data(a, b):
         _check(_equal(a[pos:pos + step], b[pos:pos + step]), 'data mismatch: ' + a.name)
 
 
-def _video_frames(ds, folder, n, w, h, fps, codec):
+def _video_frames(ds, folder, n, w, h, fps, codec, *, hardware=False):
     _check(ds.ndim == 1 and ds.dtype == np.dtype('u1') and len(ds), 'invalid MP4 array')
     digest = hashlib.sha256()
     with tempfile.TemporaryFile(dir=folder) as video:
@@ -210,18 +210,64 @@ def _video_frames(ds, folder, n, w, h, fps, codec):
             stream.codec_context.options = {'err_detect': 'explode'}
             _check(stream.type == 'video' and stream.codec_context.name == codec
                    and stream.average_rate == fps and stream.frames == n, 'MP4 header mismatch: ' + ds.name)
+            formats = ('yuv420p', 'yuvj420p') if hardware else ('yuv420p',)
             count, last_key = 0, -VIDEO['video_gop']
             for frame in media.decode(video=0):
                 if frame.key_frame:
                     last_key = count
                 _check(count - last_key < VIDEO['video_gop'], 'excessive GOP: ' + ds.name)
                 _check(not frame.is_corrupt and (frame.width, frame.height) == (w, h)
-                       and frame.format.name == 'yuv420p' and frame.pts is not None
+                       and frame.format.name in formats and frame.pts is not None
                        and frame.pts * frame.time_base == Fraction(count, fps),
                        f'bad video frame or timestamp: {ds.name}[{count}]')
                 count += 1
                 yield frame
             _check(count == n, 'decoded frame count mismatch: ' + ds.name)
+
+
+def verify_cat(path, episode_id, frames, status):
+    """Verify Cat-native MP4s before the archive may delete their only source.
+
+    Cat capture and ARM packing use the same container format, but the hardware
+    encoder does not use x265 CRF. A legacy JPEG file needs no extra decoding.
+    """
+    with h5py.File(path, 'r') as f:
+        attrs = f.attrs
+        if 'archive_format' not in attrs and 'archive_encoder' not in attrs:
+            # Fail closed on a partially labelled MP4, even when the transfer
+            # checksum matches. Older JPEG recordings use vlen image rows.
+            for ds in f.get(IMAGES, {}).values():
+                _check('video_codec' not in ds.attrs and ds.dtype != np.dtype('u1'),
+                       'missing MP4 format metadata: ' + ds.name)
+            return False
+        _check(attrs.get('archive_format') == FORMAT and attrs.get('archive_encoder') == 'rk3588_mpp',
+               'unsupported Cat archive format')
+        review = attrs['review_status']
+        if review == 'accepted' and attrs.get('retained_with_issues'):
+            review = 'retained_issues'
+        _check(attrs['episode_id'] == episode_id and review == status
+               and frames > 0 and len(f['action']) == frames, 'Cat video does not match manifest')
+        cfg = json.loads(attrs['config_json'])
+        w, h, fps = int(cfg['width']), int(cfg['height']), int(attrs['fps'])
+        _check(w > 0 and h > 0 and fps > 0 and fps == attrs['fps'] == cfg.get('fps', fps),
+               'invalid Cat video dimensions or fps')
+        cams = [c['name'] for c in cfg['cameras']]
+        _check(cams and len(set(cams)) == len(cams) and set(f[IMAGES]) == set(cams),
+               'Cat camera set mismatch')
+        for name in ['timestamp', 'observations/qpos', 'leader/qpos', 'timing/anchor_monotonic'] + [
+                'timing/' + cam + '/capture_monotonic' for cam in cams]:
+            _check(len(f[name]) == frames, 'unaligned ' + name)
+        if 'base/command' in f:
+            _check(len(f['base/command']) == frames, 'unaligned base/command')
+        for cam in cams:
+            ds = f[IMAGES][cam]
+            _check(ds.attrs.get('video_codec') == 'hevc' and ds.attrs.get('video_container') == 'mp4'
+                   and ds.attrs.get('video_frames') == frames and ds.attrs.get('video_gop') == 15
+                   and ds.attrs.get('video_pix_fmt') in ('yuv420p', 'yuvj420p'),
+                   'Cat video metadata mismatch: ' + cam)
+            for _ in _video_frames(ds, Path(path).parent, frames, w, h, fps, 'hevc', hardware=True):
+                pass
+        return True
 
 
 def verify(source, output, source_sha, *, allow_h264=False):
