@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import h5py
 
@@ -32,6 +32,81 @@ class CatalogTest(unittest.TestCase):
             f.attrs.update(episode_id=idx, complete=(kind == 'pending'))
             f.create_dataset('action', shape=(3, 7))
         return SimpleNamespace(path=path, episode_id=idx, frames=3, quality={'issues': list(issues)})
+
+    def test_rndis_snapshot_spaces_chunks_even_after_a_stall(self):
+        payload = b'a' * 32768 + b'b' * 32768 + b'tail'
+        now = 0
+        writes = []
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def flush():
+            if len(writes) == 1:
+                advance(.2)  # SSHFS blocked much longer than a chunk interval
+
+        temp = Mock()
+        temp.write.side_effect = lambda block: writes.append((now, bytes(block)))
+        temp.flush.side_effect = flush
+        with patch.object(library, 'current_profile', return_value='usb_rndis'), \
+                patch.object(library, 'time', SimpleNamespace(sleep=advance)):
+            library._write_payload(temp, Path(storage.MOUNT) / 'batch/manifest.json', payload)
+        self.assertEqual([len(data) for _, data in writes], [32768, 32768, 4])
+        self.assertEqual(b''.join(data for _, data in writes), payload)
+        self.assertEqual(temp.flush.call_count, 3)
+        interval = 32768 / 12_000_000
+        self.assertEqual(writes[0][0], 0)
+        self.assertAlmostEqual(writes[1][0], .2 + interval)
+        self.assertAlmostEqual(writes[2][0], .2 + 2 * interval)
+        self.assertEqual(now, writes[-1][0])
+
+    def test_only_large_rndis_mount_snapshots_are_paced(self):
+        root = Path(storage.MOUNT)
+        for path, profile, size in (
+            (root / 'manifest.json', 'ethernet', 65536),
+            (root / 'manifest.json', 'usb_rndis', 32768),
+            (root / 'raw/episode_000001.quality.json', 'usb_rndis', 65536),
+            (self.path, 'usb_rndis', 65536),
+            (Path(storage.MOUNT + '_other/manifest.json'), 'usb_rndis', 65536),
+        ):
+            with self.subTest(path=path, profile=profile, size=size), \
+                    patch.object(library, 'current_profile', return_value=profile), \
+                    patch.object(library, 'time') as clock:
+                temp = Mock()
+                payload = b'x' * size
+                library._write_payload(temp, path, payload)
+                temp.write.assert_called_once_with(payload)
+                temp.flush.assert_called_once()
+                clock.sleep.assert_not_called()
+
+    def test_interrupted_rndis_snapshot_is_private_and_retryable(self):
+        original = json.dumps(dict(next_id=1, episodes=[], note='a' * 70000)).encode()
+        self.path.write_bytes(original)
+        lib = self.open()
+
+        def interrupt(_):
+            self.assertEqual(self.path.read_bytes(), original)
+            partial, = self.root.glob('.catalog-*')
+            self.assertEqual(partial.stat().st_size, 32768)
+            raise OSError('interrupted')
+
+        with patch.object(library, 'MOUNT', self.root), \
+                patch.object(library, 'current_profile', return_value='usb_rndis'), \
+                patch.object(library, 'time') as clock, \
+                patch.object(library.os, 'fsync', wraps=library.os.fsync) as fsync:
+            clock.sleep.side_effect = interrupt
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                lib.reserve()
+            fsync.assert_not_called()
+            self.assertEqual(self.path.read_bytes(), original)
+            self.assertFalse(list(self.root.glob('.catalog-*')))
+            self.assertEqual(lib.data['next_id'], 1)
+            clock.sleep.side_effect = None
+            self.assertEqual(lib.reserve(), 1)
+            fsync.assert_called_once()
+            self.assertEqual(json.loads(self.path.read_bytes()), lib.data)
+            self.assertFalse(list(self.root.glob('.catalog-*')))
 
     def test_total_survives_archive_and_restart(self):
         lib = self.open()

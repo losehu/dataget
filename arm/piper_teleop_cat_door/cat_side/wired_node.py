@@ -23,6 +23,7 @@ from transport_profiles import endpoint_profiles
 FOLLOW_MODE_FRAME = (0x151, bytes([1, 1, 100, 0xAD, 0, 0, 0, 0]))
 MIT_MODE_FRAME = (0x151, bytes([1, 6, 0, 0xAD, 0, 0, 0, 0]))  # V3 MOVE M
 MIT_IDS = list(range(0x15A, 0x160))
+GUARD_POLL_S = .005
 
 
 class GuardState:
@@ -62,9 +63,10 @@ class FollowClockRecovery:
 
 
 class RejectedCommandTime(ValueError):
-    def __init__(self, checked_at, reason):
+    def __init__(self, checked_at, reason, lock_started):
         super().__init__(reason)
         self.checked_at = checked_at
+        self.lock_started = lock_started
 
 
 def apply_command(bus, state, recovery, operation, message):
@@ -84,6 +86,7 @@ def apply_command(bus, state, recovery, operation, message):
             raise ValueError('MIT mode refresh requires a complete MIT target')
     elif refresh_mode is not False:
         raise ValueError('Invalid mode refresh')
+    lock_started = time.monotonic()
     with state.lock:
         at = time.monotonic()
         lease_until = min(state.peer_until.value, state.control_until.value, state.ui_until.value)
@@ -98,7 +101,7 @@ def apply_command(bus, state, recovery, operation, message):
                     and mild_future_error(at, *fields)):
                 token = recovery.begin(at, lease_until)
             if token is None:
-                raise RejectedCommandTime(at, reason)
+                raise RejectedCommandTime(at, reason, lock_started)
             # The independent watchdog sees the shortened lease even if this
             # process stops. Heartbeats cannot extend it during the pause.
             state.peer_until.value = recovery.deadline
@@ -162,27 +165,40 @@ def guard_process(parent, channel, state):
     last_failure = float('-inf')
     orphan_started = None
     try:
-        while not state.closed.wait(.005):
+        while not state.closed.wait(GUARD_POLL_S):
             now = time.monotonic()
             alive = os.getppid() == parent
-            # Evaluate the latch while holding the same lock as CLAIM/CAN TX.
-            # An old stop decision must not relatch a freshly authorized session.
+            # A descheduled healthy poll must not hold up a real-time CMD.
+            # Look one poll ahead only as a hint. A near deadline, possible
+            # fault or slow sample always takes the original locked path.
+            if (alive and guard_reason(state, now + GUARD_POLL_S) is None
+                    and time.monotonic() - now < GUARD_POLL_S):
+                continue
+            # Recheck against the actual time under the CLAIM/CAN TX lock.
+            # Never latch, transmit or exit on the speculative observation.
+            failure = report = None
             with state.lock:
-                reason = guard_reason(state, time.monotonic(), alive)
+                alive = os.getppid() == parent
+                now = time.monotonic()
+                reason = guard_reason(state, now, alive)
                 if reason and now-last_stop >= .05:
                     record_latch(state, reason)
                     try:
                         damping_stop(bus)
                     except OSError as error:
                         if now - last_failure >= 1:
-                            print('DAMPING_SEND_FAILED: ' + str(error), flush=True)
+                            failure = error
                             last_failure = now
                     if reason != 'latched stop':
-                        print(json.dumps(dict(event='DAMPING_LATCHED', reason=reason,
-                                              ui_in_ms=round((state.ui_until.value-now)*1000, 1),
-                                              control_in_ms=round((state.control_until.value-now)*1000, 1),
-                                              peer_in_ms=round((state.peer_until.value-now)*1000, 1))), flush=True)
+                        report = dict(event='DAMPING_LATCHED', reason=reason,
+                                      ui_in_ms=round((state.ui_until.value-now)*1000, 1),
+                                      control_in_ms=round((state.control_until.value-now)*1000, 1),
+                                      peer_in_ms=round((state.peer_until.value-now)*1000, 1))
                     last_stop = now
+            if failure is not None:
+                print('DAMPING_SEND_FAILED: ' + str(failure), flush=True)
+            if report:
+                print(json.dumps(report), flush=True)
             if not alive:
                 orphan_started = now if orphan_started is None else orphan_started
                 if not state.armed.value or now-orphan_started > 1:
@@ -205,7 +221,7 @@ def interface_metadata(cfg):
             'interface': cfg['interface'], 'ip': cfg['local_ip']}
 
 
-def timing_log_fields(message, checked_at):
+def timing_log_fields(message, checked_at, received_at=None, lock_started=None):
     """Invalid wire fields are reported as null rather than non-JSON numbers."""
     def number(key):
         value = message.get(key)
@@ -225,7 +241,11 @@ def timing_log_fields(message, checked_at):
 
     sent, offset = number('sent'), number('offset')
     age = checked_at - (sent + offset) if sent is not None and offset is not None else None
-    return {'age_ms': millis(age), 'uncertainty_ms': millis(number('uncertainty'))}
+    fields = {'age_ms': millis(age), 'uncertainty_ms': millis(number('uncertainty'))}
+    if received_at is not None and lock_started is not None:
+        fields.update(receive_to_lock_ms=millis(lock_started - received_at),
+                      lock_wait_ms=millis(checked_at - lock_started))
+    return fields
 
 
 def main():
@@ -304,7 +324,7 @@ def main():
                 last_damping_failure = now
         return failure
 
-    def report_time_rejection(message, route, checked_at, reason):
+    def report_time_rejection(message, route, checked_at, reason, received_at=None, lock_started=None):
         profile = route.get('connection_profile', 'ethernet')
         kind = message['type']
         key = (profile, kind)
@@ -315,7 +335,7 @@ def main():
         print(json.dumps({'event': 'control_time_rejected', 'kind': kind, 'profile': profile,
                           'sequence': message['seq'], 'reason': reason,
                           'armed': bool(state.armed.value), 'latched': bool(state.latched.value),
-                          **timing_log_fields(message, checked_at)}, allow_nan=False), flush=True)
+                          **timing_log_fields(message, checked_at, received_at, lock_started)}, allow_nan=False), flush=True)
 
     print(json.dumps({'ready': metadata, 'boot': boot, 'motion': 'passive'}), flush=True)
     try:
@@ -362,6 +382,7 @@ def main():
                 for _ in range(64):
                     try:
                         packet, address, arrived_cfg = receive_endpoint(sock, profiles)
+                        received_at = time.monotonic()
                     except BlockingIOError:
                         break
                     except ValueError:
@@ -436,7 +457,7 @@ def main():
                             try:
                                 reply, rejection, resumed = apply_command(bus, state, clock_recovery, operation, message)
                             except RejectedCommandTime as error:
-                                time_failure = (error.checked_at, str(error))
+                                time_failure = (error.checked_at, str(error), received_at, error.lock_started)
                                 raise
                             emit('ACK', request=message.get('request'), **reply)
                             if rejection:

@@ -8,13 +8,17 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 
 import h5py
-from storage import require_nvidia_path
+from storage import MOUNT, require_nvidia_path
+from transport_profiles import current_profile
 
 
 NAME = re.compile(r'episode_(\d+)(?:\.(pending|aborted|partial))?\.hdf5')
 RETAINED = ('accepted', 'retained_issues')
+RNDIS_CHUNK = 32 * 1024
+RNDIS_BYTES_PER_SECOND = 12_000_000
 
 
 def _stamp(path):
@@ -27,14 +31,29 @@ def _stamp(path):
     return (s.st_dev, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 
+def _write_payload(temp, path, payload):
+    if (len(payload) <= RNDIS_CHUNK or path.name != 'manifest.json'
+            or not path.absolute().is_relative_to(MOUNT) or current_profile() != 'usb_rndis'):
+        temp.write(payload)
+        temp.flush()
+        return
+    # The SSHFS mount shares the control link. Space writes from the end of
+    # each flush so a blocked write never builds up a catch-up burst.
+    view = memoryview(payload)
+    for start in range(0, len(view), RNDIS_CHUNK):
+        if start:
+            time.sleep(RNDIS_CHUNK / RNDIS_BYTES_PER_SECOND)
+        temp.write(view[start:start + RNDIS_CHUNK])
+        temp.flush()
+
+
 def _write(path, payload, check=None):
     # Dot-prefixed so an in-progress sidecar never enters an archive snapshot.
     temp = tempfile.NamedTemporaryFile(dir=path.parent, prefix='.catalog-', delete=False)
     tmp = Path(temp.name)
     try:
         with temp:
-            temp.write(payload)
-            temp.flush()
+            _write_payload(temp, path, payload)
             os.fsync(temp.fileno())
         if check:
             check()
