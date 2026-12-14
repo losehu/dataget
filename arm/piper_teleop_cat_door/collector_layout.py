@@ -4,6 +4,7 @@ import re
 import tkinter as tk
 from tkinter import ttk
 
+from collector_support import PRESETS, selected_preset
 from arm_view import ArmView
 from camera_modes import MODES, selected_mode
 from camera_preview import build_media_layout
@@ -13,20 +14,23 @@ BG = '#101827'
 
 
 def compact_counter(text):
-    retained = re.search(r'累计已保留 (\d+) 条', text)
+    retained = re.search(r'(?:板上保留|累计已保留) (\d+) 条', text)
     if not retained:
         return '只读试录' if '只读试录' in text else text
     problem = re.search(r'带问题 (\d+)', text)
     pending = re.search(r'待审查 (\d+) 条', text)
     next_id = re.search(r'下次编号 (\d+)', text)
-    return '已留 %s · 问题 %s · 待审 %s · 下条 %s' % (
+    total = re.search(r'累计采集 (\d+)', text)
+    session = re.search(r'本次 (\d+)', text)
+    return '累计采集 %s · 本次 %s   |   板上 %s · 问题 %s · 待审 %s · 下条 %s' % (
+        total[1] if total else retained[1], session[1] if session else '0',
         retained[1], problem[1] if problem else '0',
         pending[1] if pending else '0', next_id[1] if next_id else '—')
 
 
 def compact_network(text):
     rtt = re.search(r'往返\s*([\d.]+)\s*ms', text)
-    mode = 'USB RNDIS' if text.startswith('USB RNDIS') else '千兆网线'
+    mode = text.split(' ', 1)[0] if not text.startswith('USB RNDIS') else 'USB RNDIS'
     return '%s %s ms · LubanCat 本地保存' % (mode,rtt[1]) if rtt else text.split('；')[0]
 
 
@@ -35,8 +39,10 @@ def compact_state(follow, record, status):
         follow = '跟随中' + ('（主臂静默）' if '主臂静默' in follow else '')
     elif follow.startswith('未启动'):
         follow = '未跟随'
-    elif follow.startswith('已停止'):
-        follow = '跟随已停止'
+    elif follow.startswith('已停止：'):
+        if status == '跟随停止：' + follow.split('：', 1)[1]:
+            status = ''
+        follow = '停止 · ' + follow.split('：', 1)[1][:54]
     else:
         follow = follow.split(' · ')[0]
     record = record.replace('未开始记录', '未录制')
@@ -116,6 +122,12 @@ def build_collector_layout(app, cfg):
                                          values=[p['label'] for p in PROFILES.values()], width=13)
     app.transport_selector.pack(side='left',padx=(0,14))
     app.transport_selector.bind('<<ComboboxSelected>>', app.change_transport)
+    tk.Label(inputs, text='跟随档位', bg=BG, fg='white').pack(side='left', padx=(0, 5))
+    app.preset_label = tk.StringVar(value=PRESETS[selected_preset(cfg)])
+    app.preset_selector = ttk.Combobox(inputs, textvariable=app.preset_label, state='readonly',
+                                       values=list(PRESETS.values()), width=16)
+    app.preset_selector.pack(side='left', padx=(0, 12))
+    app.preset_selector.bind('<<ComboboxSelected>>', app.change_preset)
     tk.Label(inputs, text='模式', bg=BG, fg='white').pack(side='left', padx=(0, 6))
     app.mode_name = selected_mode(cfg)
     app.mode_label = tk.StringVar(value=MODES[app.mode_name]['label'])
@@ -146,6 +158,7 @@ def build_collector_layout(app, cfg):
             ('Esc 停止', app.stop_motion, '#b7293d')]:
         tk.Button(actions, text=label, command=function, bg=colour, fg=button_text,
                   font=('Sans', 11, 'bold'), padx=12, pady=6).pack(side='left', padx=(0, 6))
+    tk.Button(actions, text='待审', command=app.review_pending, padx=8, pady=6).pack(side='right', padx=(6, 0))
     details_button = tk.Button(actions, text='详情', font=('Sans', 11), padx=10, pady=6)
     details_button.pack(side='right')
     tk.Label(actions, text='清场、支撑双臂、闭合主夹爪；回位 J1=-90°，其余0°', bg=BG, fg='#aab8ca',

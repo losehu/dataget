@@ -84,14 +84,18 @@ def lower_self():
 
 
 def mounted_peer():
-    """The LubanCat address the collector currently stores to (follows the selected link)."""
+    """Require a single, unambiguous mount before opening a new session."""
+    matches = []
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
         fields = line.split()
         if fields[4] != MOUNT:
             continue
         split = fields.index('-')
-        if fields[split + 1] == 'fuse.sshfs' and fields[split + 2].startswith('cat@'):
-            return fields[split + 2][4:].split(':', 1)[0]
+        matches.append((fields[split + 1], fields[split + 2]))
+    if len(matches) == 1:
+        kind, source = matches[0]
+        if kind == 'fuse.sshfs' and source.startswith('cat@'):
+            return source[4:].split(':', 1)[0]
     return None
 
 
@@ -125,7 +129,8 @@ class Remote:
 
     def stderr_tail(self):
         try:
-            self.errlog.flush()
+            if not self.errlog.closed:
+                self.errlog.flush()
             return self.errors.read_text(errors='replace').strip()[-300:]
         except OSError:
             return ''
@@ -209,6 +214,10 @@ class Archiver:
         self.log.flush()
 
     def publish(self, force=False, **change):
+        if change.get('cat_free') is not None:
+            change['free_updated'] = time.time()
+        if 'backlog_episodes' in change:
+            change['backlog_updated'] = time.time()
         self.status.update(change)
         if force or time.monotonic() - self.last_status > 0.5:
             self.status['updated'] = time.time()
@@ -234,6 +243,10 @@ class Archiver:
                 continue
             entry = snap['entries'].get(key)
             if not entry or entry.get('file') not in files or any('.partial.' in k for k in files):
+                continue
+            if (str(entry.get('id')) != key or sum(k.endswith('.hdf5') for k in files) != 1
+                    or not entry['file'].endswith('.hdf5')):
+                self.note(event='conflict', id=key, files=sorted(files))
                 continue
             status = entry.get('status')
             move = status in FINAL
@@ -266,6 +279,9 @@ class Archiver:
             while True:
                 head = remote.read()
                 kind = head.get('t')
+                # Optional on both 'd' and 'pause' for older Cat compatibility.
+                if 'free' in head:
+                    self.publish(cat_free=head['free'])
                 if kind == 'd':
                     n = head['n']
                     if not 0 < n <= 4 << 20:
@@ -415,7 +431,7 @@ class Archiver:
                     backoff = 1
                 snap = remote.rpc(op='snapshot')
                 work, backlog = self.eligible(snap)
-                self.publish(force=True, cat_free=snap['free'], cat_total=snap['total'],
+                self.publish(force=True, error=None, cat_free=snap['free'], cat_total=snap['total'],
                              recording=snap['recording'], backlog_episodes=len(work), backlog_bytes=backlog,
                              current=None, state='paused_recording' if snap['recording'] and work and self.o.rate_recording_mb_s <= 0
                              else ('waiting' if not work else 'transferring'))

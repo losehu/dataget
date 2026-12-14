@@ -27,10 +27,36 @@ def sig(p):
  assert stat.S_ISREG(s.st_mode), str(p)
  return [s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns]
 def dum(x): print(json.dumps(x,ensure_ascii=False))
+def catalog():
+ snap,log=root/'manifest.json',root/'manifest.jsonl'
+ def version():return [sig(p) if p.exists() else None for p in (snap,log)]
+ before=version()
+ d=json.loads(snap.read_bytes()) if before[0] else {'next_id':1,'episodes':[]}
+ idx={e['id']:e for e in d['episodes']}
+ if len(idx)!=len(d['episodes']):raise RuntimeError('duplicate episode ID')
+ if before[1]:
+  rows={};next_id=1
+  with log.open('rb') as f:
+   for line in f:
+    if not line.endswith(bytes([10])):raise RuntimeError('incomplete journal append')
+    if not line.strip():continue
+    e=json.loads(line)
+    if '_next_id' in e:next_id=max(next_id,int(e['_next_id']))
+    else:rows[e['id']]=e
+  next_id=max(next_id,max(rows,default=0)+1)
+  if next_id<d['next_id']:raise RuntimeError('stale journal')
+  for k,old in idx.items():
+   new=rows.get(k)
+   if new!=old and (not new or old['status'] not in ('pending','writing')
+                    or new.get('created')!=old.get('created')
+                    or old['status']=='pending' and new['status']=='writing'):
+    raise RuntimeError('snapshot/journal conflict: %d'%k)
+  idx=rows;d['next_id']=next_id
+ if before!=version():raise RuntimeError('catalog changed, retry when idle')
+ return idx,d['next_id']
 """
 snapcode=header+"""
-d=json.loads((root/'manifest.json').read_text())
-idx={e['id']:e for e in d['episodes']}
+idx,next_id=catalog()
 groups={}
 for folder in ['raw','discarded']:
  for p in sorted((root/folder).iterdir()):
@@ -38,13 +64,13 @@ for folder in ['raw','discarded']:
   if not m: continue
   i=int(m[1])
   groups.setdefault(i,{})[str(p.relative_to(root))]=sig(p)
-dum({'groups':groups,'entries':idx,'next_id':d['next_id']})
+dum({'groups':groups,'entries':idx,'next_id':next_id})
 """
 s=call(cat,snapcode)
 recording=[k for g in s['groups'].values() for k in g if '.partial.' in k]
 if recording and '--allow-while-recording' not in sys.argv:
  sys.exit('LubanCat is recording right now (%s). Stop recording first; migrating while recording drops camera frames (SKILL.md section 1). Override: --allow-while-recording' % ', '.join(recording))
-cut=max(map(int,s['groups']))
+cut=max(map(int,s['groups']),default=0)
 dest=call(arm,header+"""
 p=Path.home()/'采集数据归档'/time.strftime('LubanCat_%Y%m%d_%H%M%S')
 p.mkdir(parents=True,exist_ok=False)
@@ -54,7 +80,9 @@ dum(str(p))
 print('ARCHIVE',dest,'cutoff',cut,flush=True)
 cpcode=header+"""
 mount=Path('/mnt/piper_cat')
-assert any(' /mnt/piper_cat ' in x and ' - fuse.sshfs cat@192.168.56.1:' in x for x in Path('/proc/self/mountinfo').read_text().splitlines())
+mounts=[x for x in Path('/proc/self/mountinfo').read_text().splitlines() if ' /mnt/piper_cat ' in x]
+if len(mounts)!=1 or ' - fuse.sshfs cat@192.168.56.1:' not in mounts[0]:
+ raise RuntimeError('expected one USB RNDIS data mount')
 dest=Path(arg['dest'])
 result={}
 for rel,s in arg['files'].items():
@@ -83,7 +111,7 @@ tmp.replace(p); fd=os.open(p.parent,os.O_RDONLY);os.fsync(fd);os.close(fd);dum(T
 verifycode=header+"""
 files=arg['files']; ds=arg['sha']; i=arg['entry']['id']
 def verify_entry():
- live=next(e for e in json.loads((root/'manifest.json').read_text())['episodes'] if e['id']==i)
+ live=catalog()[0][i]
  assert live==arg['entry'] and live['file'] in files
  assert all(sig(root/k)==v for k,v in files.items())
 verify_entry()
@@ -106,6 +134,7 @@ def batch(s):
   i=int(key);entry=s['entries'].get(key,{}); status=entry.get('status'); remove=status in ('accepted','retained_issues','discarded')
   if i in completed or i>cut or not (remove or status=='pending' and '.aborted.' in entry.get('file','')):continue
   if entry.get('file') not in files or any('.partial.' in k for k in files):continue
+  if not entry['file'].endswith('.hdf5') or sum(k.endswith('.hdf5') for k in files)!=1:continue
   h=call(arm,cpcode,dict(dest=dest,files=files))
   hashes.update(h); rows.append(entry)
   meta('manifest.json',dict(next_id=cut+1,episodes=rows))

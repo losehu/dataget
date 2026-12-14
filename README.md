@@ -301,10 +301,35 @@ rsync -a arm/piper_teleop_cat_door/ arm@<arm-ip>:~/piper_teleop_cat_door/ # 采�
 > `live_archive_ui.py` 是 `arm/piper_live_archive/live_archive_ui.py` 的副本，由
 > `patch_live_archive.py` 放进来并保持同步；`teleop.py` 里那 4 行调用也是它插的（见六-边录边传）。
 
+### 开门版的两档跟随与计数
+
+在跟随已停止、保存和审查已结束时，使用窗口上方的「跟随档位」。切换只保存选择，下一次手动启动跟随时才生效。
+
+| 档位 | 配置项 `follow_preset` | 从臂控制 |
+|---|---|---|
+| 硬 · 开门 MIT | `door`（默认） | 加载原开门版的 `mit_assist_filtered.json`，支持在线调参 |
+| 软 · 原版位置 | `standard` | 沿用原版采集程序的固件位置模式，关闭 MIT 助力和在线调参 |
+
+两档共用当前连接、夹爪标定、回零流程和运动限制。「软」是原版模式的名称，实际手感需在现场确认。
+左上角的「累计采集」统计该数据集已通过和带问题保留的唯一编号，归档后仍然计数。
+「本次」统计本窗口审查保留数，「板上」只统计 LubanCat 仍有文件的保留数。丢弃、待审、预留和缺失均不计入累计。
+历史待审可用「待审」按钮继续处理。未登记的文件不自动分配新编号。
+
+录制队列溢出、样本缺失和配对超时会写入质检报告。纯录制质量问题不主动停跟随，真实控制断链和硬件故障仍触发保护。
+USB RNDIS 按图像与动作发送时刻之差测量样本年龄，记录在 `timing/control_sample_age`，控制周期开始到发送的间隔另记在 `timing/control_command_ack_lag`。
+默认超过 20 ms 的数据不能用于训练导出，超过 50 ms 中止当前有线录制。开始录制最多等 2 秒匹配实时样本。
+MIT 在线调参重新检查接管误差，反馈过期触发保护。遥测记录本周期实际发送的量化力矩和发送时间。
+
+索引和审查由后台串行写入。请先退出采集程序再手工修改索引或整理文件，避免跨 SSHFS 与当前窗口同时写入。
+更新时一并部署 ARM 采集目录、边录边传程序及 Cat 端服务。控制服务需在机械臂安全停放、无需依靠阻尼保持时重启。
+启动只读试录前请等待底盘手柄数据稳定。离线测试在完整仓库目录下运行。
+
+本分支追加写入 `manifest.jsonl`。归档端在采集期间读取已提交的变更，见第九节。
+
 ### 从臂 MIT 参数：2026-12-09 定版
 
-开门版和原版唯一的控制差别是**从臂**用 `JointMitCtrl` 做阻抗控制（原版是固件位置模式）。
-**主臂参数与原版完全一致**，摇操手感不变（2026-12-09 逐帧核对过：主臂帧 `0x150 [2,…]`、
+开门版硬档的**从臂**用 `JointMitCtrl` 做阻抗控制（原版是固件位置模式）。
+**主臂参数与原版一致**（2026-12-09 逐帧核对过：主臂帧 `0x150 [2,…]`、
 `0x470 FA/FC`、`restore_leader_drag` 全同，`hardware.py` / `piper_policy.py` 字节相同）。
 
 `mit_assist_filtered.json` 定版值：
@@ -718,45 +743,15 @@ K
 
 LubanCat 的内核没有 `PREEMPT_DYNAMIC`，切不了 full，所以那边改用独占 CPU + 中断绑核达到同样效果。
 
-# 九、索引格式：`manifest.jsonl` 与 `manifest.json`
+# 九、索引格式和分支切换
 
-本分支把 episode 索引改成了**追加式** `manifest.jsonl`（一次录制约 125 字节），整份
-`manifest.json` 只在采集程序正常退出时写一次。改这个是因为原来每次 `reserve/pending/decide`
-都在 Tk UI 线程上重写 3.64 MB 的 `manifest.json` 并 `fsync`，走 sshfs 实测 773~932 ms，
-超过 LubanCat 的 `ui_lease`（WiFi 下 800 ms），直接导致看门狗锁停、从臂阻尼停机。
+WiFi 分支在后台追加写入 `manifest.jsonl`，关闭时再更新 `manifest.json`。
+每行保存一条完整记录或下一个编号。相同编号以最后一次完整提交为准。
+归档服务和手动迁移脚本都读取快照与日志，删除前再次检查条目及文件签名。
+归档目录的 `manifest.json` 使用已搬运条目的最新审核状态。
+采集期间，新审核的记录可以进入下一轮搬运，无需等待窗口退出。实际传输仍遵守录制暂停、静默期和 WiFi 限速。
 
-`manifest.json` 仍然保留，因为有三个外部读者只认它，它们都不知道 jsonl 的存在：
-
-* `cat/piper_archive/archive_serve.py`（边录边传判断哪些 episode 可以搬走）
-* `skills/piper-cat-data-transfer/scripts/migrate.py`
-* 归档目录里自己那份 meta
-
-**副作用（必须知道）**：采集期间 `manifest.json` 不再更新，所以本次会话里新审核通过的
-episode，边录边传要等程序退出后才看得见。上次会话遗留的积压不受影响，照常搬。
-
-## 在本分支和 main 之间来回切换时
-
-`Library._load()` 是**优先读 `manifest.jsonl`** 的，没有才回落到 `manifest.json`。于是：
-
-* 从本分支切回 main（main 只读写 `manifest.json`，完全不碰 jsonl）→ 两份索引开始分叉；
-* 之后再切回本分支 → 它读那份停在切换时刻的旧 jsonl，**无视更新得多的 `manifest.json`**，
-  中间录的全部条目从索引里消失。
-
-所以切回 main 之前要走这两步：
-
-```sh
-# 1) 把 jsonl 回灌成整份 manifest.json（默认只报告，不写盘）
-python3 -I jsonl_to_manifest.py --root /home/cat/Piper网线遥操数据
-#    报告没问题再加 --apply；它会自动备份 manifest.json.bak-<时间>
-python3 -I jsonl_to_manifest.py --root /home/cat/Piper网线遥操数据 --apply
-
-# 2) 把 jsonl 改名存档，让以后回到本分支时正确地从 manifest.json 迁移
-mv manifest.jsonl manifest.jsonl.migrated-$(date +%Y%m%d-%H%M%S)
-```
-
-`jsonl_to_manifest.py` 的解析规则是逐字照抄 `library.py` 的 `_load()`（重复 id 后写覆盖、
-`_next_id` 控制行取最大、崩溃残行跳过），并有两条拒绝保护：jsonl 里缺少 `manifest.json`
-已有的条目、或 jsonl 的 `next_id` 更小，都拒绝覆盖并原样退出。
-
-**两步都必须在采集程序关闭时做**（锁文件 `~/piper_teleop_cat/.app.lock`）。程序运行期间
-它把索引放在内存里、退出时整份写回，这时候改盘上的文件只会被它覆盖掉。
+切换分支前先退出采集窗口。新版 main 会核对日志，安全合并后把日志改名存档。
+再切回 WiFi 时，若没有活动日志，会用当前快照创建日志。
+遇到索引冲突、日志落后或编号不一致时，先备份快照和日志，再核对保留状态及实际文件。
+请勿在采集过程中通过另一端直接改写挂载卷上的索引。旧版程序不具备上述兼容检查。

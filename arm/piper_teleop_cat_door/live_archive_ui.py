@@ -33,7 +33,7 @@ def settings(app):
 
 
 def human(n):
-    return '—' if not isinstance(n, (int, float)) or not n else '%.1f GB' % (n / 1e9)
+    return '—' if not isinstance(n, (int, float)) else '%.1f GB' % (n / 1e9)
 
 
 def start(app):
@@ -127,12 +127,21 @@ def _tick(app):
                          current.get('mb_s') or 0))
         backlog = status.get('backlog_episodes')
         if backlog:
-            parts.append('待传 %d 条 / %s' % (backlog, human(status.get('backlog_bytes'))))
+            age = time.time() - (status.get('backlog_updated') or status.get('updated', 0))
+            parts.append('待传 %d 条 / %s%s' % (backlog, human(status.get('backlog_bytes')),
+                                             '（%d 秒前）' % age if age > 10 else ''))
         parts.append('本次已搬 %d 条 %s' % (status.get('moved', 0), human(status.get('bytes'))))
-        parts.append('LubanCat 剩余 %s' % human(status.get('cat_free')))
+        free = status.get('cat_free')
+        age = time.time() - (status.get('free_updated') or status.get('updated', 0))
+        stale = age > 10 or ('free_updated' not in status and status.get('current'))
+        parts.append('LubanCat 剩余 %s%s' % (human(free), '（待刷新）' if stale else ''))
         text = '  |  '.join(parts)
-        color = '#ff7777' if status.get('error') else '#8ad8ff'
+        color = '#ffdc8c' if stale else '#8ad8ff'
+        if isinstance(free, (int, float)) and free < 5e9:
+            text += '  |  空间不足 5 GB，请留出归档时间'
+            color = '#ff7777'
         if status.get('error'):
+            color = '#ff7777'
             text += '  |  ' + str(status['error'])
         if status.get('unconfirmed'):
             # Never cleared while the archiver runs: these episodes still need a human.

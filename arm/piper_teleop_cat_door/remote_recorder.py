@@ -8,7 +8,7 @@ import time
 import uuid
 
 import numpy as np
-from recorder import QualityAbort
+from recorder import QualityAbort, mark_arm_drops
 from wired_client import get_link
 from storage import require_storage
 from camera_usb import require_usb3
@@ -36,10 +36,6 @@ class RemoteEpisode:
         history=[]
         if controller is not None:
             with controller.lock:history=list(controller.history)[-120:]
-        # 用 ARM 自己的钟量一下这批历史有多旧。Cat 那边报的「样本比图像旧 N 秒」是
-        # 换算到 Cat 钟之后的结果，分不清是「控制循环真的停了」还是「时钟映射偏了」。
-        # 这个数只用 ARM 本地时间，不经过 offset，正好把两者区分开：
-        # 接近 0 = 循环在跑，差值是换算出来的；明显为正 = 循环真的不产样本了。
         self.history_age=(time.monotonic()-history[-1]['t']) if history else float('inf')
         self.history_span=(history[-1]['t']-history[0]['t']) if len(history)>1 else 0.0
         self.sent_samples=0
@@ -61,17 +57,7 @@ class RemoteEpisode:
             output[name]=value
         return output
     def append_raw(self,sample):
-        """把一条控制样本交给发送线程。这个方法是在控制循环里被调用的，绝不能抛异常。
-
-        2026-12-11：这里原本是裸的 put_nowait。队列一满就抛 queue.Full，而它掀掉的是
-        Controller.run 外面那个 except Exception —— finally 里 request_stop() 直接停跟随。
-        更糟的是 queue.Full 不带消息，str(e) 是空字符串，于是 operations.jsonl 里
-        没有 follow_stopped、界面上也看不到原因：「一启动录就停止跟随，日志里什么都没有」
-        就是这么来的。而且控制循环一死，controller.history 就冻在原地，下一次按录制
-        送过去的历史已经陈旧十几秒，Cat 必然报「样本间隔超过 300 ms」——症状全在下游，
-        真正的原因在这一行。
-        丢一条样本只是这条 episode 的质量问题，不该拿它换停机械臂。
-        """
+        """A full recording queue must never block the control loop."""
         if self.stop.is_set():return
         try:
             self.raw.put_nowait((sample,self.link.clock.offset))
@@ -84,11 +70,6 @@ class RemoteEpisode:
         if self.stop.is_set():return
         self.discard_requested=True;self.stop.set();self.pending.put_nowait(dict(type='DISCARD'))
     def arm_side_summary(self):
-        """ARM 这一侧的实情，跟着中止原因一起报上去。
-
-        Cat 只能看见「样本比图像旧多少」，看不见 ARM 到底有没有在产样本、有没有发出去。
-        2026-12-11 为了分清这件事反复让操作员重试，不该再这样。
-        """
         return ('ARM 侧: START 历史 %d 条/跨度 %.2f s/最新一条在 %.2f s 前(ARM 本地钟)；'
                 '录制期间已发 %d 条样本，丢弃 %d 条；clock offset=%.3f uncertainty=%.1f ms'
                 % (len(self.start_command.get('history') or ()),self.history_span,self.history_age,
@@ -97,80 +78,142 @@ class RemoteEpisode:
 
     @staticmethod
     def read_report(path,attempts=16,delay=.05):
-        """读 LubanCat 写的 status.json，读到半截就重试。
-
-        Cat 那边是原子写的（临时文件 + rename），但 ARM 是通过 sshfs 读的，rename 之后
-        短时间内仍可能读到缓存里的半截内容。2026-12-11 实测：一条已经录满 358 帧、
-        error=None 的 episode，就因为这个被判成失败（Unterminated string）。
-        判据就用「能不能解析」：被截断的 JSON 一定解析不了（实测报的就是
-        Unterminated string），所以解析成功即完整，不另加换行之类的约定——
-        那会把离线测试里不带换行的合法报告误判成残缺。
-        读不出来归为质量问题，不停机械臂——报告读不到说明不了跟随链路有事。
-        """
-        last=None
+        """Allow a short retry for SSHFS metadata propagation."""
+        last = None
         for _ in range(attempts):
             try:
-                return json.loads(Path(path).read_text())
-            except (OSError,ValueError) as error:
-                last=error
-            time.sleep(delay)
-        raise QualityAbort('LubanCat 保存报告读取失败：%s'%last)
+                report = json.loads(Path(path).read_text())
+                if not (isinstance(report, dict) and 'error' in report
+                        and (report['error'] is None or isinstance(report['error'], str))
+                        and isinstance(report.get('path'), str)
+                        and type(report.get('frames')) is int and report['frames'] >= 0
+                        and isinstance(report.get('quality'), dict)
+                        and isinstance(report['quality'].get('issues'), list)
+                        and all(isinstance(s, str) for s in report['quality']['issues'])):
+                    raise ValueError('保存报告字段不完整')
+                q = report['quality']
+                for key in ('dropped_control_samples', 'arm_dropped_control_samples'):
+                    if type(q.get(key, 0)) is not int or q.get(key, 0) < 0:
+                        raise ValueError('保存报告丢样计数无效')
+                if q.get('arm_dropped_control_samples', 0) > q.get('dropped_control_samples', 0):
+                    raise ValueError('保存报告丢样计数不一致')
+                return report
+            except (OSError, ValueError) as error:
+                last = error
+                time.sleep(delay)
+        raise QualityAbort('LubanCat 保存报告读取失败：%s' % last)
+
+    def _send_record(self, message):
+        try:
+            if self.dropped_samples:
+                message['arm_dropped_control_samples'] = self.dropped_samples
+            self.cameras.send_record(message)
+        except (OSError, RuntimeError) as error:
+            if not self.link.healthy():
+                raise RuntimeError('控制连接中断，本地录制已请求停止') from error
+            raise QualityAbort('记录控制连接异常：' + (str(error) or type(error).__name__)) from error
+
+    def _complete(self, status):
+        self.stop.set()
+        try:
+            if not status.get('report'):
+                raise QualityAbort('LubanCat 保存报告不可用')
+            report = self.read_report(client_path(status['report']))
+            if (report.get('request', self.request) != self.request
+                    or report['frames'] != status['frames'] or report['path'] != status.get('path')
+                    or (status.get('error') and not report['error'])):
+                raise QualityAbort('LubanCat 报告与本次录制不匹配')
+        except QualityAbort as error:
+            # A read failure cannot erase a storage or hardware fault already
+            # published by the recorder over the live status channel.
+            if status.get('error') and status.get('quality_only') is not True:
+                raise RuntimeError(str(status['error'])) from error
+            raise
+        self.path = client_path(report['path'])
+        self.frames = report['frames']
+        self.error, self.quality = report['error'], report['quality']
+        self.quality_only = report.get('quality_only') is True
+        if not self.error and self.quality.get('fatal_error'):
+            self.error = str(self.quality['fatal_error'])
+            self.quality_only = False
+        self.quality['quality_only'] = self.quality_only
+        if not self.quality['issues']:
+            if self.quality.get('quality_checked', True) is not True:
+                self.quality['issues'].append('LubanCat 质检未完成，禁止训练导出')
+            elif self.quality.get('dropped_control_samples'):
+                self.quality['issues'].append('控制样本丢失，禁止训练导出')
+            elif '.aborted.' in self.path or self.quality_only:
+                self.quality['issues'].append('录制未正常完成，禁止训练导出')
+        if self.error:
+            if self.quality_only:
+                self.quality['fatal_error'] = None
+            if not self.quality_only and self.controller:
+                self.controller.request_stop('LubanCat 保存失败：' + self.error)
+            if not self.quality['issues']:
+                self.quality['issues'].append(self.error)
+            self.quality['issues'].append(self.arm_side_summary())
+        if self.frames < 2 and not self.discard_requested and not self.quality['issues']:
+            self.quality['issues'].append('不足两帧，禁止训练导出')
 
     def run(self,history):
         started_deadline=time.monotonic()+5;remote_seen=False
         final_deadline=None
         try:
             self.start_command['history']=[self.mapped(s,self.link.clock.offset) for s in history]
-            self.cameras.send_record(self.start_command)
+            self._send_record(self.start_command)
             while True:
+                if not self.link.healthy():
+                    raise RuntimeError('控制连接中断，本地录制已请求停止')
+                acquisition = self.link.last_status.get('acquisition') or {}
+                if acquisition.get('error'):
+                    raise RuntimeError('LubanCat 相机采集端异常：' + str(acquisition['error']))
                 samples=[]
                 for _ in range(120):
                     try:samples.append(self.mapped(*self.raw.get_nowait()))
                     except queue.Empty:break
                 if samples:
-                    self.cameras.send_record(dict(type='SAMPLES',request=self.request,samples=samples))
+                    self._send_record(dict(type='SAMPLES',request=self.request,samples=samples))
                     self.sent_samples+=len(samples)
-                while not self.pending.empty():
-                    command=self.pending.get_nowait();command['request']=self.request;self.cameras.send_record(command)
+                # Drain all already queued samples before sending FINISH.
+                if not self.pending.empty() and (self.raw.empty() or self.abort_reason or self.discard_requested):
+                    command = self.pending.get_nowait()
+                    command['request'] = self.request
+                    self._send_record(command)
                 acquisition=self.link.last_status.get('acquisition') or {}
                 status=acquisition.get('record') or {}
                 if status.get('request')==self.request:
-                    remote_seen=True;self.preparing=False
+                    remote_seen = True
+                    self.preparing = not (status['frames'] or status.get('stopping') or status.get('done'))
                     self.started=self.link.clock.local(status['started']);self.frames=status['frames']
                     if status.get('path'):self.path=client_path(status['path'])
                     if status.get('stopping'):self.stop.set()
                     if status.get('done'):
-                        report_path=client_path(status['report'])
-                        report=self.read_report(report_path)
-                        self.path=client_path(report['path']);self.frames=report['frames']
-                        self.error=report['error'];self.quality=report['quality']
-                        self.quality_only=bool(report.get('quality_only'))
-                        if self.error:
-                            self.quality.setdefault('issues',[]).append(self.arm_side_summary())
-                        if self.dropped_samples:
-                            # 发送线程没跟上，样本被丢了。数据上是空洞，必须让它可见。
-                            self.quality.setdefault('issues',[]).append(
-                                'ARM 侧样本发送队列溢出，丢弃 %d 条控制样本'%self.dropped_samples)
-                            self.quality['dropped_control_samples']=self.dropped_samples
-                        # 质量问题（样本偏旧、控制间隔异常、帧数不足、对齐跳号）只作废这条
-                        # episode，手臂继续跟随；只有致命故障（存储、相机、CAN、控制链路真断）
-                        # 才停。链路真断了由 Cat 的 peer_lease/control_lease 看门狗兜底。
-                        if self.error and self.controller and not self.quality_only:
-                            self.controller.request_stop('LubanCat 保存失败：'+self.error)
+                        self._complete(status)
                         return
                 if not remote_seen and time.monotonic()>started_deadline:raise QualityAbort('LubanCat 本地录制 5 秒未就绪')
                 if self.stop.is_set():
                     if final_deadline is None:final_deadline=time.monotonic()+12
                     if time.monotonic()>final_deadline:raise QualityAbort('LubanCat 保存完成确认超时')
-                if not self.link.healthy():raise RuntimeError('控制连接中断，本地录制已请求停止')
-                # 录制通道坏了只停录制；跟随那条 UDP 链路的健康由上一行的 link.healthy() 判。
                 if self.cameras.errors:raise QualityAbort('记录控制连接异常：'+str(self.cameras.errors))
                 time.sleep(.008)
         except Exception as error:
-            self.error=str(error);self.quality_only=isinstance(error,QualityAbort)
-            self.quality={'issues':['LubanCat 本地录制中止：'+self.error,self.arm_side_summary()],
-                          'fatal_error':self.error,'quality_only':self.quality_only}
-            if self.controller and not self.quality_only:self.controller.request_stop(self.error)
-            try:self.cameras.send_record(dict(type='FINISH',request=self.request,reason=self.error))
-            except (OSError,RuntimeError):pass
-        finally:self.stop.set();self.done.set()
+            self.error = str(error) or type(error).__name__
+            self.quality_only = isinstance(error, QualityAbort) and self.link.healthy()
+            self.quality = {'issues': ['LubanCat 本地录制中止：' + self.error, self.arm_side_summary()],
+                            'fatal_error': None if self.quality_only else self.error,
+                            'quality_only': self.quality_only, 'quality_checked': False}
+            if self.controller and not self.quality_only:
+                self.controller.request_stop(self.error)
+            try:
+                self.cameras.send_record(dict(type='FINISH', request=self.request,
+                                              reason=self.error, quality_only=self.quality_only,
+                                              arm_dropped_control_samples=self.dropped_samples))
+            except (OSError, RuntimeError):
+                pass
+        finally:
+            self.stop.set()
+            try:
+                # Older Cat versions do not echo the ARM drop counter.
+                mark_arm_drops(self.quality, self.dropped_samples)
+            finally:
+                self.done.set()

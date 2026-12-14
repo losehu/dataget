@@ -35,6 +35,7 @@ class GuardState:
         self.lock = ctx.RLock()
         self.armed = ctx.Value('b', False, lock=False)
         self.latched = ctx.Value('b', False, lock=False)
+        self.stop_reason = ctx.Array('c', 256, lock=False)
         self.peer_until = ctx.Value('d', 0, lock=False)
         self.control_until = ctx.Value('d', 0, lock=False)
         self.ui_until = ctx.Value('d', 0, lock=False)
@@ -161,10 +162,19 @@ def guard_reason(state, now, parent_alive=True):
     return None
 
 
+def record_latch(state, reason):
+    # Called under state.lock. The guard and endpoint share only the first
+    # reason for this operation, cleared on the next successful CLAIM.
+    if not state.latched.value:
+        state.stop_reason.value = str(reason).encode('utf-8', 'replace')[:255]
+    state.latched.value = True
+
+
 def guard_process(parent, channel, state):
     bus = can_socket(channel)
     last_stop = 0.0
     last_failure = float('-inf')
+    last_latch_log = float('-inf')
     orphan_started = None
     try:
         while not state.closed.wait(.005):
@@ -175,15 +185,27 @@ def guard_process(parent, channel, state):
             with state.lock:
                 reason = guard_reason(state, time.monotonic(), alive)
                 if reason and now-last_stop >= .05:
-                    state.latched.value = True
+                    record_latch(state, reason)
                     try:
                         damping_stop(bus)
                     except OSError as error:
                         if now - last_failure >= 1:
                             print('DAMPING_SEND_FAILED: ' + str(error), flush=True)
                             last_failure = now
-                    if last_stop == 0:
-                        print('DAMPING_LATCHED: ' + reason, flush=True)
+                    # 2026-12-11：这里原来是 `if last_stop == 0`，一个进程生命周期里只打一次；
+                    # 而第二次评估时 latched 已经是 True，guard_reason 先判 latched、
+                    # 直接返回 'latched stop' —— 于是真原因（到底哪条租约过期了）被吞掉。
+                    # 12-11 那天 ARM 侧查了一整天「跟随无声停止」，Cat 这边从头到尾
+                    # 只留下一句没有信息量的 'latched stop'。
+                    # 每次真正锁停都要说清是谁、以及四条租约各自还剩多少。
+                    if reason != 'latched stop' and now-last_latch_log >= 1:
+                        print(json.dumps({'event': 'DAMPING_LATCHED', 'reason': reason,
+                                          'peer_in_ms': round((state.peer_until.value-now)*1000, 1),
+                                          'control_in_ms': round((state.control_until.value-now)*1000, 1),
+                                          'ui_in_ms': round((state.ui_until.value-now)*1000, 1),
+                                          'progress_age_ms': round((now-state.progress.value)*1000, 1)},
+                                         ensure_ascii=False), flush=True)
+                        last_latch_log = now
                     last_stop = now
             if not alive:
                 orphan_started = now if orphan_started is None else orphan_started
@@ -287,11 +309,11 @@ def main():
             # transport. Its control lease still expires in the watchdog.
             pass
 
-    def trip(force=False):
+    def trip(force=False, reason='ARM 请求停止'):
         nonlocal last_damping_failure
         failure = None
         with state.lock:
-            state.latched.value = True
+            record_latch(state, reason)
             if state.armed.value or force:
                 try:
                     damping_stop(bus)
@@ -331,7 +353,11 @@ def main():
                     except BlockingIOError:break
                     except (ValueError,UnicodeError):continue
                     if not isinstance(local,dict):continue
-                    if local.get('type')=='RECORDER_STOP':trip()
+                    if local.get('type')=='RECORDER_STOP':
+                        # 录制端主动要求锁停：原因只有它知道，不记下来就又是一次无声停臂。
+                        print(json.dumps({'event':'DAMPING_LATCHED','reason':'RECORDER_STOP',
+                                          'detail':str(local.get('reason'))[:300]},ensure_ascii=False),flush=True)
+                        trip(reason=local.get('reason') or 'RECORDER_STOP')
                     elif (local.get('type')=='ACQUISITION' and isinstance(local.get('t'),(int,float))
                           and 0<=time.monotonic()-local['t']<=.5):
                         acquisition=local
@@ -344,7 +370,7 @@ def main():
                     cid, length, data = CAN_FRAME.unpack(raw)
                     if cid & 0x20000000:
                         if state.armed.value and not state.latched.value:
-                            trip(force=True)
+                            trip(force=True, reason='CAN 总线错误帧')
                         continue
                     if cid & 0xC0000000 or length > 8:
                         continue
@@ -418,6 +444,7 @@ def main():
                                 operation = message['operation']
                                 used_operations.add(operation)
                                 state.armed.value = False
+                                state.stop_reason.value = b''
                                 state.latched.value = False
                                 state.peer_until.value = time.monotonic()+link['peer_lease']
                                 state.control_until.value = time.monotonic()+link['control_lease']
@@ -451,9 +478,10 @@ def main():
                                                   'pause_ms': round((reply['sent']-clock_recovery.last_started)*1000, 2)}), flush=True)
                     except (ValueError, KeyError, TypeError, OSError) as error:
                         if message and message.get('type') == 'CMD' and state.armed.value:
-                            trip()
+                            trip(reason=str(error) or type(error).__name__)
                         if message and message.get('request'):
-                            emit('ACK', address, route=arrived_cfg, request=message['request'], ok=False, error=str(error))
+                            emit('ACK', address, route=arrived_cfg, request=message['request'], ok=False,
+                                 error=str(error), stop_reason=state.stop_reason.value.decode('utf-8', 'replace'))
                         if time_failure is not None:
                             report_time_rejection(message, arrived_cfg, *time_failure)
             now = time.monotonic()
@@ -469,6 +497,7 @@ def main():
                 if fresh and fresh['profile']!=subscriber_cfg.get('connection_profile','ethernet'):
                     fresh=None
                 emit('STATUS', latched=bool(state.latched.value), armed=bool(state.armed.value),
+                     stop_reason=state.stop_reason.value.decode('utf-8', 'replace'),
                      operation=operation, remote_time=now,acquisition=fresh)
                 last_status = now
     finally:

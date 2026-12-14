@@ -179,15 +179,19 @@ def emergency(channels):
     return errors
 
 
-def watchdog(parent_pid, heartbeat, ui_heartbeat, armed, stop, closed, channels, network_last=None):
+def watchdog(parent_pid, heartbeat, ui_heartbeat, armed, stop, closed, channels, network_last=None, reason_code=None):
     """Independent process; catches stalled GUI/control threads and main-process death."""
     while not closed.wait(.02):
         if not armed.is_set():
             continue
         now = time.monotonic()
-        if (stop.is_set() or os.getppid() != parent_pid or now - heartbeat.value > .2
-                or now - ui_heartbeat.value > .6
-                or (network_last is not None and now-network_last.value > .12)):
+        reason = (1 if os.getppid() != parent_pid else
+                  2 if now - heartbeat.value > .2 else
+                  3 if now - ui_heartbeat.value > .6 else
+                  4 if network_last is not None and now-network_last.value > .12 else 0)
+        if stop.is_set() or reason:
+            if reason_code is not None and not stop.is_set():
+                reason_code.value = reason
             stop.set()
             # Hardware emergency stop is latched. Repeat briefly, then exit so an
             # orphaned watchdog cannot indefinitely fight a later operator reset.

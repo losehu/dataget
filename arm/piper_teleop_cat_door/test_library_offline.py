@@ -56,9 +56,10 @@ with tempfile.TemporaryDirectory() as folder:
     ok('reserve: 写入量与已有条目数无关（<1 KB），不再整份重写')
 
     # 条目变大（带质检报告）时也只写这一条
-    episode = types.SimpleNamespace(episode_id=idx, path=str(Path(folder) / 'raw' / 'e.hdf5'),
+    episode = types.SimpleNamespace(episode_id=idx, path=str(Path(folder) / 'raw' / ('episode_%06d.pending.hdf5' % idx)),
                                     frames=321, quality=QUALITY)
     (Path(folder) / 'raw').mkdir(exist_ok=True)
+    Path(episode.path).touch()
     before = log.stat().st_size
     lib.pending(episode)
     appended = log.stat().st_size - before

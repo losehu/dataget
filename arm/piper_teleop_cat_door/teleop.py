@@ -25,6 +25,7 @@ from arm_view import ArmView
 from home_dialog import HomePlanDialog
 from wired_client import open_bus, get_link
 from collector_layout import build_collector_layout
+from collector_support import PRESETS, selected_preset, write_config, describe, SerialJobs
 from camera_usb import require_usb3
 from storage import require_storage
 import live_archive_ui
@@ -54,6 +55,7 @@ class App:
         self.session_saved = 0
         self.last_ctrl_error = None
         self.saved_control = None
+        self.config_pending = False
         self.cameras_ready = False
         self.diagnostic_seconds = diagnostic_seconds
         self.diagnostic_ready_at = None
@@ -68,10 +70,16 @@ class App:
         self.cameras = Cameras(cfg)
         self.leader, self.follower = CanReader(cfg['leader']), CanReader(cfg['follower'])
         self.window = tk.Tk()
+        self.jobs = SerialJobs(self.window)
+        self.io_action = None
+        self.cancel_start = False
+        self.pending_error = None
+        self.review_queue = []
+        self.cfg['follow_preset'] = selected_preset(cfg)
         self.gc_was_enabled = gc.isenabled()
         gc.disable()
         self.last_idle_gc = time.monotonic()
-        self.window.title('PiPER 遥操采集 · 开门 MIT 助力版 · ARM → LubanCat')
+        self.window.title('PiPER 遥操采集 · 开门版 · ARM → LubanCat')
         screen_width = self.window.winfo_screenwidth()
         screen_height = self.window.winfo_screenheight()
         preferred_width, preferred_height = (1500, 980) if len(cfg['cameras']) > 2 else (1220, 940)
@@ -103,7 +111,53 @@ class App:
         base_feed_ui.start(self)
         self.window.after(100, self.tick)
         if self.library and self.library.counts()['pending']:
-            self.window.after(500, self.review_pending)
+            self.record_status.set('有待审记录，点“待审”可继续核对')
+
+    def change_preset(self, unused=None):
+        old = selected_preset(self.cfg)
+        requested = next((k for k, v in PRESETS.items() if v == self.preset_label.get()), None)
+        self.preset_label.set(PRESETS[old])
+        if not requested or requested == old:
+            return
+        if (self.diagnostic_seconds or not self.idle_for_setup() or self.switching_transport or
+                (self.episode and self.episode is not self.last_ep) or
+                (self.control and getattr(self.control, 'guard', None) and self.control.guard.is_alive())):
+            self.status.set('请先停止跟随，完成保存和审查，再切换档位。')
+            return
+        try:
+            write_config(self.config_path, dict(self.cfg, follow_preset=requested))
+        except (ValueError, OSError) as error:
+            self.status.set('档位未切换，保存失败：' + describe(error))
+            return
+        self.cfg['follow_preset'] = requested
+        self.preset_label.set(PRESETS[requested])
+        self.log('follow_preset_changed', preset=requested, previous=old)
+        self.status.set('已选择%s，下一次手动启动跟随时生效。' % PRESETS[requested])
+
+    def _submit_library(self, name, work, done):
+        # Only one state transition can be in flight. No Tk calls on the writer.
+        if self.io_action:
+            raise RuntimeError('已有数据保存任务')
+        self.busy = True
+        def completed(result, error):
+            self.io_action = None
+            self.busy = False
+            if error is not None:
+                self.log('catalog_error', action=name, reason=describe(error))
+                self.status.set(name + '失败：' + describe(error))
+                self.record_status.set('保存失败，请检查数据目录并点“待审”重试' if name == '登记' else name + '失败')
+                self.task_entry.configure(state='normal')
+                self.review_queue.clear()
+                if name == '登记':
+                    self.pending_error = self.episode
+                return
+            done(result)
+        self.io_action = (name, self.jobs.submit(work, completed))
+
+    def _cancel_reservation(self, idx, reason):
+        self.record_status.set('已取消本条')
+        self.status.set(reason)
+        self._submit_library('取消预留', lambda: self.library.cancel(idx, reason), lambda _: None)
 
     def change_camera_mode(self, unused=None):
         requested=next(name for name,mode in MODES.items() if mode['label']==self.mode_label.get())
@@ -123,7 +177,7 @@ class App:
             return
         pending_review=self.episode and self.last_ep is not self.episode
         guard=getattr(self.control,'guard',None) if self.control else None
-        if (self.diagnostic_seconds or self.busy or pending_review
+        if (self.diagnostic_seconds or self.busy or self.config_pending or pending_review
                 or (self.control and self.control.thread.is_alive())
                 or (guard and guard.is_alive())
                 or (self.episode and not self.episode.done.is_set())):
@@ -154,8 +208,7 @@ class App:
                 self.status.set(('切换失败，已恢复%s：%s' % (PROFILES[self.transport_name]['label'],error_text))
                                 if error_text else '已切换到%s；数据仍存 LubanCat，请手动启动跟随。' % PROFILES[self.transport_name]['label'])
                 try:
-                    temp=self.config_path.with_suffix('.json.tmp')
-                    temp.write_text(json.dumps(self.cfg,ensure_ascii=False,indent=2)+'\n');temp.replace(self.config_path)
+                    write_config(self.config_path, self.cfg)
                     self.log('connection_changed',profile=self.transport_name,requested=requested,
                              recovered=bool(error_text),motion_started=False)
                 except OSError as caught:self.status.set('连接已切换，配置保存失败：'+str(caught))
@@ -216,9 +269,7 @@ class App:
                 self.mode_name=chosen
                 self.cameras_ready=False
                 try:
-                    temp=self.config_path.with_suffix('.json.tmp')
-                    temp.write_text(json.dumps(self.cfg,ensure_ascii=False,indent=2)+'\n')
-                    temp.replace(self.config_path)
+                    write_config(self.config_path, self.cfg)
                     self.log('camera_mode_changed',mode=chosen,width=new_cfg['width'],height=new_cfg['height'],fps=new_cfg['fps'])
                     self.status.set(('相机已切换：' if chosen==requested else '切换失败，已恢复原模式：')+MODES[chosen]['label'])
                 except OSError as caught:
@@ -239,7 +290,7 @@ class App:
 
     def on_backspace(self, event):
         if event.widget is not self.task_entry:
-            if not self.busy:
+            if not self.busy or (self.io_action and self.io_action[0] == '预留'):
                 self.discard_episode()
             return 'break'
 
@@ -247,15 +298,22 @@ class App:
         if self.transport_failed:
             self.status.set('连接尚未恢复，请先重新选择连接方式。')
             return False
-        if self.busy or (self.control and self.control.thread.is_alive()) or (self.episode and not self.episode.done.is_set()):
+        if (self.busy or self.config_pending or (self.control and self.control.thread.is_alive()) or
+                (self.episode and (not self.episode.done.is_set() or self.last_ep is not self.episode))):
             self.status.set('请先结束记录并停止跟随，等待保存完成后再准备。')
             return False
         return True
 
     def log(self, event, **details):
-        with (ROOT / 'operations.jsonl').open('a') as f:
-            f.write(json.dumps({'time': datetime.datetime.now().astimezone().isoformat(),
-                                'event': event, **details}, ensure_ascii=False) + '\n')
+        record = json.dumps({'time': datetime.datetime.now().astimezone().isoformat(),
+                             'event': event, **details}, ensure_ascii=False)
+        try:
+            with (ROOT / 'operations.jsonl').open('a') as f:
+                f.write(record + '\n')
+        except OSError as error:
+            print('操作日志写入失败：', error, record, flush=True)
+        if event in ('follow_stopped', 'catalog_error', 'config_error'):
+            print(record, flush=True)
 
     def operation(self, fn):
         self.busy = True
@@ -377,7 +435,7 @@ class App:
             except RuntimeError:
                 vector, _ = self.leader.vector()
             self.cfg['leader_gripper_closed_raw'] = int(round(vector[6] * 1e6))
-            self.config_path.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2) + '\n')
+            write_config(self.config_path, self.cfg)
             self.log('software_gripper_baseline', raw=self.cfg['leader_gripper_closed_raw'])
             self.status.set('主夹爪闭合基准已保存；记录单位仍为米。请检查开合预览数值。')
         except Exception as e:
@@ -441,11 +499,12 @@ class App:
         if self.closing or self.setup_cancelled.is_set():
             return
         self.last_ctrl_error = None
-        self.log('operator_requested_start_follow')
+        self.log('operator_requested_start_follow', preset=selected_preset(self.cfg))
         try:
             self.control = Controller(self.cfg, self.leader, self.follower, self.cameras)
         except Exception as error:
-            self.status.set('未启动：' + str(error))
+            self.log('follow_start_failed', reason=describe(error), preset=selected_preset(self.cfg))
+            self.status.set('未启动：' + describe(error))
             return
         self.status.set('自动准备与双臂回位：先规划从臂回零轨迹并弹窗确认（确认前不使能、不动）。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。'
                         if self.control.home_cfg.get('enabled') else
@@ -476,26 +535,33 @@ class App:
             # refuses to start a recording; following and the arms are untouched.
             self.status.set(blocked)
             return
-        idx=None
-        try:
-            idx = self.library.reserve()
-            cfg = self.cfg.copy()
-            cfg.update(base_feed_ui.quality_settings(self))   # 质检阈值，不写回 config.json
-            self.episode = Episode(cfg, task, self.cameras, self.control, episode_id=idx)
-        except (RuntimeError,OSError) as error:
-            if idx is not None:
-                entry=next(e for e in self.library.data['episodes'] if e['id']==idx)
-                entry.update(status='cancelled',error=str(error))
-                try:self.library.save(entry)
-                except (RuntimeError,OSError):pass
-            self.status.set('未开始录制：'+str(error))
-            return
-        self.control.episode = self.episode
-        self.task_entry.configure(state='disabled')
-        self.window.focus_set()
-        self.status.set(('正在准备录制。' if getattr(self.episode, 'preparing', False) else '正在记录。')+'Space 保存本条；Backspace 作废本条；Esc 停止保护。')
+        self.cancel_start = False
+        controller = self.control
+        self.record_status.set('正在分配录制编号…')
+        def reserved(idx):
+            if (self.cancel_start or controller is not self.control or not controller.ready
+                    or controller.stop.is_set() or self.closing):
+                self._cancel_reservation(idx, '启动已取消，未开始录制')
+                return
+            try:
+                cfg = self.cfg.copy()
+                cfg['mit_assist'] = controller.cfg['mit_assist']
+                cfg.update(base_feed_ui.quality_settings(self))
+                ep = Episode(cfg, task, self.cameras, controller, episode_id=idx)
+            except Exception as error:
+                self._cancel_reservation(idx, '未开始录制：' + describe(error))
+                return
+            self.episode = ep
+            controller.episode = ep
+            if controller.stop.is_set():
+                ep.finish('跟随停止，当前条不用于训练')
+            self.task_entry.configure(state='disabled')
+            self.window.focus_set()
+            self.status.set('正在准备录制。Space 保存本条；Backspace 作废本条；Esc 停止保护。')
+        self._submit_library('预留', self.library.reserve, reserved)
 
     def end_episode(self):
+        self.cancel_start = True
         if self.episode and not self.episode.stop.is_set() and not self.episode.done.is_set():
             self.episode.finish()
             if self.control:
@@ -504,6 +570,7 @@ class App:
             self.status.set('结束本条，跟随继续。保存完成后回车开始下一条。')
 
     def discard_episode(self):
+        self.cancel_start = True
         if self.episode and not self.episode.stop.is_set() and not self.episode.done.is_set():
             self.episode.discard()
             if self.control:
@@ -512,6 +579,7 @@ class App:
             self.status.set('已停止记录，本条不计入保留条数；机械臂继续跟随。')
 
     def stop_motion(self):
+        self.cancel_start = True
         if self.diagnostic_seconds:
             return
         if getattr(self,'switching_transport',False):
@@ -548,6 +616,10 @@ class App:
         if self.switching_transport:
             return
         self.collect_while_idle()
+        can_switch = not (self.diagnostic_seconds or self.busy or self.config_pending or self.transport_failed
+                          or (self.control and self.control.thread.is_alive())
+                          or (self.episode and self.last_ep is not self.episode))
+        self.preset_selector.configure(state='readonly' if can_switch else 'disabled')
         if hasattr(self, 'network_status'):
             try:
                 link = get_link()
@@ -572,12 +644,19 @@ class App:
                                             text='跟随中' if self.control.ready else ('准备/回位中…' if active else '回位并启动跟随'))
                 self.follow_status.set(('跟随中 · 主臂静默，追到最后位置后保持；在线检查正常'
                                         if self.control.leader_holding else '跟随中 · ARM → %s → LubanCat · 120 Hz' % transport_label())
-                                       if self.control.ready else (self.control.phase if active else '已停止：' + (self.control.error or '操作员停止（没有记录到其它原因）')))
+                                       if self.control.ready else (self.control.phase if active else '已停止：' + (self.control.error or '未取得停机原因，请检查日志')))
                 if self.control.ready and self.saved_control is not self.control:
                     self.cfg['leader_gripper_closed_raw'] = self.control.initial_gripper_raw
-                    self.config_path.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2) + '\n')
                     self.saved_control = self.control
-                    self.log('follow_ready', gripper_closed_raw=self.control.initial_gripper_raw,
+                    snapshot = self.cfg.copy()
+                    self.config_pending = True
+                    def saved(_, error):
+                        self.config_pending = False
+                        if error:
+                            self.status.set('配置保存失败，仍使用本次设置：' + describe(error))
+                            self.log('config_error', reason=describe(error))
+                    self.jobs.submit(lambda: write_config(self.config_path, snapshot), saved)
+                    self.log('follow_ready', preset=selected_preset(self.cfg), gripper_closed_raw=self.control.initial_gripper_raw,
                              leader_anchor_source=self.control.leader_anchor_source)
         texts = []
         vectors = {}
@@ -605,8 +684,8 @@ class App:
         if self.library:
             try:
                 counts = self.library.counts()
-                self.counter.set('累计已保留 %d 条（合格 %d · 带问题 %d） | 本次 %d 条 | 待审查 %d 条 | 下次编号 %06d' %
-                                 (counts['accepted'] + counts['retained_issues'], counts['accepted'], counts['retained_issues'],
+                self.counter.set('累计采集 %d 条（含已归档） | 板上保留 %d 条（合格 %d · 带问题 %d） | 本次 %d 条 | 待审查 %d 条 | 下次编号 %06d' %
+                                 (counts['collected'], counts['accepted'] + counts['retained_issues'], counts['accepted'], counts['retained_issues'],
                                   self.session_saved, counts['pending'], self.library.data['next_id']))
             except OSError:
                 self.counter.set('LubanCat 数据目录离线')
@@ -638,36 +717,43 @@ class App:
             self.status.set('跟随停止：' + self.control.error)
             self.follow_status.set('已停止：' + self.control.error)
             if not self.diagnostic_seconds:
-                self.log('follow_stopped', reason=self.control.error, phase=self.control.phase)
+                self.log('follow_stopped', reason=self.control.error, phase=self.control.phase,
+                         preset=selected_preset(self.cfg), **getattr(self.control, 'stop_context', {}))
         ep = self.episode
         if ep:
             if not ep.done.is_set():
                 self.record_status.set(('保存中' if ep.stop.is_set() else ('正在准备录制' if getattr(ep, 'preparing', False) else '● 记录中')) +
                                        '  第 %s 条 · %d 帧 · %.1f 秒' %
                                        ('%06d' % ep.episode_id if ep.episode_id is not None else '试录', ep.frames, time.monotonic() - ep.started))
-            elif self.last_ep is not ep:
+            elif self.last_ep is not ep and not self.io_action and self.pending_error is not ep:
                 if self.library:
-                    try:
-                        entry = self.library.pending(ep)
-                    except (OSError,RuntimeError) as error:
-                        self.record_status.set('等待 LubanCat 数据目录恢复后审查')
-                        self.status.set(str(error))
-                        return
-                    self.last_ep = ep
-                    if ep.discard_requested:
-                        self.library.decide(entry, False)
-                        self.record_status.set('已作废第 %06d 条 · 回车开始下一条' % entry['id'])
-                        self.status.set('本条已移入 discarded，不计入保留条数；跟随继续。')
-                    else:
-                        self.review(entry)
+                    self.record_status.set('正在登记第 %06d 条…' % ep.episode_id)
+                    self._submit_library('登记', lambda: self.library.pending(ep),
+                                         lambda entry: self._registered(ep, entry))
                 else:
                     self.last_ep = ep
                     self.record_status.set('只读试录完成 %d 帧' % ep.frames)
                     self.status.set(ep.path or ep.error or '')
-                self.task_entry.configure(state='normal')
-                print(json.dumps({'path': ep.path, 'frames': ep.frames, 'error': ep.error, 'quality': ep.quality}, ensure_ascii=False), flush=True)
-                if self.diagnostic_seconds:
-                    self.window.after(300, self.close)
+                    self._report_episode(ep)
+                    if self.diagnostic_seconds:
+                        self.window.after(300, self.close)
+
+    def _report_episode(self, ep):
+        self.task_entry.configure(state='normal')
+        print(json.dumps({'path': ep.path, 'frames': ep.frames, 'error': ep.error,
+                          'quality': ep.quality}, ensure_ascii=False), flush=True)
+
+    def _registered(self, ep, entry):
+        self.last_ep = ep
+        self.pending_error = None
+        self._report_episode(ep)
+        if entry['status'] != 'pending':
+            self.record_status.set('第 %06d 条文件缺失或未封口，已隔离待核' % entry['id'])
+            self.status.set(ep.error or '待核数据不参与训练和自动搬运')
+        elif ep.discard_requested:
+            self._commit_review(entry, False)
+        else:
+            self.review(entry)
 
     def review(self, entry):
         self.busy = True
@@ -704,32 +790,45 @@ class App:
                 self.window.wait_window(dialog)
                 self.window.focus_set()
                 if self.closing or chosen['keep'] is None:
-                    self.record_status.set('本条已落盘，暂存待审查；点“审查待定数据”可继续')
+                    self.record_status.set('本条已落盘，暂存待审查；点“待审”可继续')
                     return
                 keep = chosen['keep']
-            self.library.decide(entry, keep)
-            if keep and entry['status'] != 'missing':
-                self.session_saved += 1
-            self.record_status.set(('✓ 已保留' if keep else '已丢弃') + '第 %06d 条 · 回车开始下一条' % entry['id'])
-            quality = entry.get('quality', {})
-            pair = quality.get('camera_pair_skew_ms', {}).get('max')
-            action = quality.get('image_action_skew_ms', {}).get('max')
-            report = '质量通过；' if not issues else '已标记质量问题；'
-            if pair is not None:
-                report += '双相机最大时间差 %.1f ms；' % pair
-            if action is not None:
-                report += '图像-动作最大时间差 %.1f ms；' % action
-            self.status.set(report + str(self.library.root / entry.get('file', '')))
+            self._commit_review(entry, keep)
         except Exception as e:
-            self.status.set('保存/审查失败，数据保持待审查: ' + str(e))
+            self.status.set('审查失败，数据保持待审查：' + describe(e))
         finally:
-            self.busy = False
+            if not self.io_action:
+                self.busy = False
+                self.review_queue.clear()
+
+    def _commit_review(self, entry, keep):
+        self.record_status.set('正在提交第 %06d 条…' % entry['id'])
+        def committed(saved):
+            if keep:
+                self.session_saved += 1
+            self.record_status.set(('✓ 已保留' if keep else '已丢弃') + '第 %06d 条 · 回车开始下一条' % saved['id'])
+            quality = saved.get('quality', {})
+            report = '已丢弃；' if not keep else ('已标记质量问题；' if quality.get('issues') else '质量通过；')
+            for key, label in [('camera_pair_skew_ms', '相机间'), ('image_action_skew_ms', '图像与动作')]:
+                value = quality.get(key, {}).get('max')
+                if value is not None:
+                    report += '%s最大时间差 %.1f ms；' % (label, value)
+            self.status.set(report + str(self.library.root / saved.get('file', '')))
+            if self.review_queue:
+                self.review(self.review_queue.pop(0))
+        self._submit_library('审查提交', lambda: self.library.decide(entry, keep), committed)
 
     def review_pending(self):
-        if self.busy or (self.episode and not self.episode.done.is_set()):
+        if self.busy or not self.library or (self.episode and not self.episode.done.is_set()):
             return
-        for entry in self.library.pending_entries():
-            self.review(entry)
+        if self.pending_error:
+            self.pending_error = None   # tick will retry this exact registration
+            return
+        self.review_queue = list(self.library.pending_entries())
+        if self.review_queue:
+            self.review(self.review_queue.pop(0))
+        else:
+            self.status.set('没有待审查的数据')
 
     def close(self):
         if getattr(self,'switching_transport',False):
@@ -747,12 +846,25 @@ class App:
         if self.episode and not self.episode.done.is_set():
             self.episode.finish('窗口关闭，记录未正常结束')
             self.episode.thread.join(4)
+        # No control thread is active now. Drain once before releasing the mount lock.
+        self.jobs.close()
         if self.library:
-            if self.episode and self.episode.done.is_set() and self.last_ep is not self.episode:
-                entry = self.library.pending(self.episode)
-                if self.episode.discard_requested:
-                    self.library.decide(entry, False)
-            self.library.close()
+            try:
+                if self.io_action:
+                    name, future = self.io_action
+                    result = future.result()
+                    if name == '预留':
+                        self.library.cancel(result, '窗口关闭，取消预留')
+                    elif name == '登记' and self.episode.discard_requested and result['status'] == 'pending':
+                        self.library.decide(result, False)
+                elif self.episode and self.episode.done.is_set() and self.last_ep is not self.episode:
+                    entry = self.library.pending(self.episode)
+                    if self.episode.discard_requested and entry['status'] == 'pending':
+                        self.library.decide(entry, False)
+            except Exception as error:
+                self.log('catalog_error', action='关闭', reason=describe(error))
+            finally:
+                self.library.close()
         live_archive_ui.close(self)
         base_feed_ui.close(self)
         if self.cameras:self.cameras.close()

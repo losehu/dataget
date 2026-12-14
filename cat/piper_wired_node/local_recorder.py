@@ -8,7 +8,7 @@ import time
 import numpy as np
 from camera_roles import camera_manifest
 from local_capture import local_event
-from recorder import Episode
+from recorder import Episode, QualityAbort
 
 DATA=Path('/home/cat/Piper网线遥操数据')
 
@@ -16,10 +16,7 @@ DATA=Path('/home/cat/Piper网线遥操数据')
 class Samples:
     def __init__(self,diagnostic=False):
         self.history=deque(maxlen=1000);self.lock=threading.Lock();self.episode=None
-        # 活样本计数：START 带来的历史是在 episode 挂上之前灌进来的，所以用
-        # episode 是否已设置就能把「历史」和「录制开始后真正送达的样本」分开。
-        # recorder 用它判断录制是不是才刚起步，别把启动过程当质量事故。
-        self.live=0;self.live_from=None
+        self.live=0;self.live_from=None;self.duplicates=0
         self.diagnostic=diagnostic
     def add(self,sample):
         result=dict(sample)
@@ -32,12 +29,17 @@ class Samples:
         if not np.isfinite([result['t'],result['t_send']]).all():raise ValueError('Invalid sample time')
         with self.lock:
             if self.history and result['t']<=self.history[-1]['t']:
-                # 幂等：时间戳和历史里某条完全相同 = 同一条样本被重复送达，静默跳过。
-                # 必须在下面的 append_raw 之前判掉，否则重复的会被写进数据集。
-                # 真正的乱序（比最后一条早、又不在历史里）仍然是错误。
+                # A clock collision is not evidence that two commands match.
                 for known in reversed(self.history):
-                    if known['t']==result['t']:return
-                    if known['t']<result['t']:break
+                    if known['t'] == result['t']:
+                        if known.keys() != result.keys() or any(
+                                not np.array_equal(known[k], result[k], equal_nan=True)
+                                for k in known):
+                            raise ValueError('同一控制时间戳对应不同样本，拒绝该条记录')
+                        self.duplicates += 1
+                        return
+                    if known['t'] < result['t']:
+                        break
                 raise ValueError('Control samples must remain ordered')
             self.history.append(result)
             if self.episode is not None:
@@ -50,16 +52,10 @@ class Samples:
     def sample_before(self,stamp):
         with self.lock:
             sample=next((s for s in reversed(self.history) if s['t_send']<=stamp),None)
-        if sample is None:raise RuntimeError('缺少图像之前的真实控制样本')
+        if sample is None:raise QualityAbort('缺少图像之前的真实控制样本')
         return sample
     def request_stop(self,reason):
-        """只有致命故障才调这里：RECORDER_STOP 会让 wired_node 锁停从臂（阻尼）。
-
-        数据质量问题（样本偏旧、控制间隔异常、帧数不足、对齐跳号）不要走这里，
-        用 recorder.QualityAbort 作废这条 episode 就够了——数据质量和运行安全是
-        两件事。链路真断了有 Cat 自己的看门狗兜底（WIFI_TIMING 的 peer_lease
-        0.30 s / control_lease 0.35 s），不需要靠录制质检来保安全。
-        """
+        """Forward fatal recorder failures to the local control service."""
         if self.diagnostic:return
         try:local_event(dict(type='RECORDER_STOP',reason=str(reason)[:1000]))
         except OSError:pass  # The independent CAN watchdog also checks the peer lease.
@@ -97,7 +93,13 @@ class LocalRecorder:
                 if not diagnostic and controller is None:raise ValueError('Training data requires control samples')
                 duration=message.get('duration')
                 if duration is not None and (not isinstance(duration,(int,float)) or not 0<duration<=3600):raise ValueError('Invalid duration')
-                episode=Episode(cfg,task,self.cameras,controller,diagnostic=diagnostic,duration=duration,episode_id=idx)
+                try:
+                    episode=Episode(cfg,task,self.cameras,controller,diagnostic=diagnostic,duration=duration,episode_id=idx)
+                except (OSError, RuntimeError) as error:
+                    # Storage and camera preflight happen before the writer
+                    # thread exists, so it cannot signal these failures itself.
+                    samples.request_stop('录制设备检查失败：' + str(error))
+                    raise
                 with samples.lock:
                     samples.episode=episode
                     for sample in samples.history:
@@ -105,33 +107,55 @@ class LocalRecorder:
                 self.request=request;self.samples=samples;self.episode=episode
                 self.error=None;self.report=None;self.report_path=None
             elif message.get('request')==self.request and self.episode:
+                dropped = message.get('arm_dropped_control_samples', 0)
+                if type(dropped) is not int or dropped < 0:
+                    raise ValueError('Invalid ARM drop count')
+                if dropped:
+                    self.episode.arm_dropped_samples = max(self.episode.arm_dropped_samples, dropped)
                 if kind=='SAMPLES':
-                    for sample in message['samples']:self.samples.add(sample)
-                elif kind=='FINISH':self.episode.finish(message.get('reason'))
+                    if not self.episode.stop.is_set():
+                        try:
+                            for sample in message['samples']:
+                                self.samples.add(sample)
+                        except (ValueError, KeyError, TypeError) as error:
+                            self.episode.finish('控制样本无效：' + str(error), quality_only=True)
+                elif kind=='FINISH':
+                    self.episode.finish(message.get('reason'),
+                                        quality_only=message.get('quality_only') is True)
                 elif kind=='DISCARD':self.episode.discard()
                 else:raise ValueError('Unknown recording command')
             else:raise ValueError('Unknown recording request')
     def fail(self,error):
-        # 录制控制通道（和预览共用的那条 TCP）出问题：作废这条 episode，但不停机械臂。
-        # 跟随走的是另一条 UDP 链路；空口真断了，peer_lease / control_lease 看门狗会先
-        # 一步锁停从臂，不该让「录制那条连接掉了」自己去停。
-        self.error=str(error)
+        # Actual camera and disk failures are handled by Episode and capture
+        # health. Losing the recording connection alone invalidates the episode.
+        self.error = str(error) or type(error).__name__
         if self.episode and not self.episode.done.is_set():
-            self.episode.finish(self.error,quality_only=True)
+            self.episode.finish(self.error, quality_only=True)
     def status(self):
         with self.lock:
             episode=self.episode
             if episode is None:return None
             done=episode.done.is_set()
             if done and self.report is None:
-                self.report=dict(path=episode.path,frames=episode.frames,error=episode.error,quality=episode.quality,
-                                 started=episode.started,recording_host='cat',
-                                 quality_only=bool(getattr(episode,'quality_only',False)))
+                report=dict(request=self.request, path=episode.path, frames=episode.frames,
+                            error=episode.error, quality=episode.quality,
+                            started=episode.started, recording_host='cat',
+                            quality_only=bool(getattr(episode, 'quality_only', False)))
                 self.report_path=Path(episode.path).with_suffix('.status.json')
                 temp=self.report_path.with_suffix('.tmp')
-                temp.write_text(json.dumps(self.report,ensure_ascii=False,allow_nan=False)+'\n');temp.replace(self.report_path)
+                try:
+                    temp.write_text(json.dumps(report, ensure_ascii=False, allow_nan=False)+'\n')
+                    temp.replace(self.report_path)
+                except OSError as error:
+                    # Do not publish done or cache a report that failed to land.
+                    if self.samples and self.error is None:
+                        self.samples.request_stop('录制报告写入失败：' + str(error))
+                    self.error = str(error)
+                    raise
+                self.report = report
             result=dict(request=self.request,started=episode.started,frames=episode.frames,done=done,
                         stopping=episode.stop.is_set(),error=episode.error or self.error,
+                        quality_only=bool(getattr(episode, 'quality_only', False)),
                         path=episode.path,report=str(self.report_path) if self.report_path else None)
             return result
     def close(self):

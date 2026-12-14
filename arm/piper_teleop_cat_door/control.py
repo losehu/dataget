@@ -9,6 +9,7 @@ import types
 
 import can
 import numpy as np
+from collector_support import describe, follow_settings
 from control_timing import ControlTiming, current_cycle, request_realtime
 from wired_client import open_bus, get_link, RemoteBus
 from transport_profiles import feedback_max_age, timing as link_timing
@@ -173,18 +174,15 @@ class Controller:
         self.cfg, self.leader, self.follower, self.cameras = dict(cfg), leader, follower, cameras
         joint_speed_limits(cfg)
         self.tracking = TrackingGuard(cfg)
-        # MIT settings live in mit_assist.json (teleop.py rewrites config.json while running),
-        # re-read at every follow start so tuning needs no app restart.
-        here = Path(__file__).resolve().parent   # filtered-feed-forward gains (new code) take precedence
-        mit_file = here / 'mit_assist_filtered.json'
-        if not mit_file.exists():
-            mit_file = here / 'mit_assist.json'
-        mit_cfg = json.loads(mit_file.read_text()) if mit_file.exists() else (cfg.get('mit_assist') or {})
+        # Choose once, while stopped. The standard preset uses the original
+        # position controller; it never instantiates the live MIT gain watcher.
+        here = Path(__file__).resolve().parent
+        mit_file, mit_cfg = follow_settings(cfg, here)
         self.cfg['mit_assist'] = mit_cfg
         self.mit = MitAssist(dict(cfg, mit_assist=mit_cfg)) if mit_cfg.get('enabled') else None
         self.oscillation = OscillationGuard(mit_cfg.get('oscillation_p2p_nm', (8, 8, 8, 3, 3, 3)))
-        self.gain_watcher = (GainWatcher(mit_file, cfg, Path(__file__).resolve().parent / 'logs')
-                             if self.mit is not None else None)
+        self.mit_file = mit_file
+        self.gain_watcher = None
         self.telemetry = (MitTelemetry(Path(__file__).resolve().parent / 'logs')
                           if mit_cfg.get('telemetry', True) else None)
         # Planned, operator-confirmed follower homing (home_plan.json; enabled=false -> original MOVE J 5 %).
@@ -211,6 +209,9 @@ class Controller:
         # is NaN; this path never raises and never blocks the control loop.
         self.base = base_reader()
         self.error = None
+        self._reason_lock = threading.Lock()
+        self.stop_context = {}
+        self.watchdog_code = ctx.Value('i', 0, lock=False)
         self.episode = None
         self.history = collections.deque(maxlen=500)
         self.lock = threading.Lock()
@@ -218,7 +219,8 @@ class Controller:
         get_link().begin_control(self.heartbeat, self.ui_heartbeat, self.armed, self.stop,
                                  self.stop_async)
         self.guard = ctx.Process(target=watchdog, args=(os.getpid(), self.heartbeat, self.ui_heartbeat,
-                                 self.armed, self.stop, self.closed, (cfg['leader'], cfg['follower']), get_link().peer_seen))
+                                 self.armed, self.stop, self.closed, (cfg['leader'], cfg['follower']),
+                                 get_link().peer_seen, self.watchdog_code))
         self.guard.start()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -308,17 +310,22 @@ class Controller:
         raise RuntimeError('从臂在确认期间一直被移动，无法确定回零起点（机械臂未动）')
 
     def stop_async(self, reason):
-        """后台线程停跟随的入口：先写原因，再置停止位。
-
-        和 request_stop 的区别是不碰 command_lock —— 这是在链路线程里被调的，
-        在那儿等一拍指令发完会把心跳一起拖死。停机本身仍由 stop 事件完成，和原来一样。
-        """
-        self.error = self.error or reason
+        # The ACK thread must not wait for command_lock while the controller
+        # is waiting for an ACK. Keep the first observed failure, even on close.
+        with self._reason_lock:
+            if not self.error:
+                guard = {1: '看门狗：父进程结束', 2: '看门狗：控制循环超时',
+                         3: '看门狗：采集界面心跳超过 600 ms', 4: '看门狗：控制链路超时'}
+                ep = self.episode
+                samples = getattr(ep, 'raw', None)
+                self.stop_context = dict(source=threading.current_thread().name,
+                                         mono=time.monotonic(), episode=getattr(ep, 'episode_id', None),
+                                         queue_depth=samples.qsize() if samples is not None else None)
+                self.error = guard.get(self.watchdog_code.value, reason or '控制器异常退出（未返回原因）')
         self.stop.set()
 
     def request_stop(self, reason='操作员停止'):
-        self.error = self.error or reason
-        self.stop.set()
+        self.stop_async(reason)
         with self.command_lock:
             pass  # Drain an in-flight batch before the caller sends emergency stop.
 
@@ -693,6 +700,8 @@ class Controller:
         probe = None
         timing = None
         try:
+            if self.mit is not None:
+                self.gain_watcher = GainWatcher(self.mit_file, self.cfg, Path(__file__).resolve().parent / 'logs')
             check_interfaces(self.cfg)
             with arm_locks(self.cfg), open_bus(channel=self.cfg['follower'], interface='socketcan') as bus:
                 # CLAIM stops the previous session's damping guard transmissions.
@@ -783,14 +792,9 @@ class Controller:
                         retuned = self.gain_watcher.take()      # live kp/kd from mit_tuner.py
                         if retuned is not None:
                             self.mit.retune(retuned, now)
-                    effort = read_efforts(self.follower)
+                    effort = read_efforts(self.follower, strict=self.mit is not None)
                     if self.mit is not None:
                         self.oscillation.update(now, effort)   # motor chatter -> stop (damping)
-                    if self.telemetry is not None:
-                        self.telemetry.add(now, command, state, effort,
-                                           self.mit.last['tau'] if self.mit is not None else np.zeros(6),
-                                           self.mit is not None)
-                        cycle.mark('mit_telemetry')
                     dt = min(max(now - previous, .0001), .03)
                     target = command if partial_input else bounded_target(desired, command, dt, self.cfg)
                     if self.stop.is_set():
@@ -820,6 +824,11 @@ class Controller:
                         command = applied
                         sent_at = bus.last_send_monotonic if remote else time.monotonic()
                         self.tracking.record(command, sent_at)
+                        if self.telemetry is not None:
+                            tau = self.mit.last['sent_tau'] if self.mit is not None else np.zeros(6)
+                            self.telemetry.add(now, command, state, effort, tau,
+                                               self.mit is not None, sent_at=sent_at)
+                            cycle.mark('mit_telemetry')
                         sample = {'t': now, 't_send': sent_at, 'state': state.copy(),
                                   'action': command.copy(), 'leader': desired.copy(),
                                   'state_times': state_times, 'leader_times': leader_times,
@@ -849,13 +858,10 @@ class Controller:
                     cycle.mark('deadline_scheduled')
                     self.stop.wait(max(0, deadline - time.monotonic()))
         except Exception as e:
-            # str(e) 可能是空的（queue.Full 这类异常不带消息），而这个字符串就是
-            # 界面和 operations.jsonl 里「为什么停了」的唯一来源：空字符串等于
-            # 手臂无声停住、日志里查不到任何线索。2026-12-11 被这个坑了一整天。
-            self.error = str(e) or ('%s（该异常没有附带说明）' % type(e).__name__)
+            self.stop_async(describe(e))
         finally:
             self.ready = False
-            self.stop.set()
+            self.stop_async('停止事件已触发，来源未报告')
             if self.armed.is_set():
                 errors = emergency((self.cfg['leader'], self.cfg['follower']))
                 if errors:
@@ -875,7 +881,7 @@ class Controller:
                 self.telemetry.flush(self.error, {'mit_assist': self.cfg.get('mit_assist')})
 
     def close(self):
-        self.request_stop()
+        self.request_stop('采集窗口关闭')
         self.thread.join(3)
         if self.thread.is_alive():
             emergency((self.cfg['leader'], self.cfg['follower']))
