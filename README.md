@@ -530,6 +530,7 @@ K
 | `rate_recording_mb_s` | `0` | 正在录制时的上限，`0` = 完全停。**必须保持 0**：2026-12-09 实测开到 10 MB/s 后 `frame_to_write` p95 中位数从 0.24 s 涨到 0.80-0.90 s（max 2.06 s），虽然相机 0 丢帧，但这正是 12-08 掉帧前的特征 |
 | `quiet_s` | `5` | 录制结束后再等几秒才恢复 |
 | `archive_root` | `~/采集数据归档` | 归档根目录 |
+| `compress_hevc` | 开门版 `true` | 已确认搬到 ARM 的新录制自动压成 H.265 CRF 21。设为 `false` 保留后续原件。 |
 
 `enabled` / 限速改完**要重启采集程序**（文件只在启动时读一次）。
 
@@ -546,6 +547,32 @@ K
 关掉采集窗口后，搬运进程会把剩下的队列传完再自己退出（`--parent-pid`）。
 手工跑一趟（采集程序没开时）：`~/piper_live_archive/live_archive.py --settings ~/piper_teleop_cat_door/live_archive.json --once`。
 停采后一次性全量迁移仍可以用 skill `piper-cat-data-transfer` 里的 `migrate.py`，两者不要同时跑。
+
+### ARM 本地 H.265 归档
+
+LubanCat 仍然保存相机原生 MJPEG。数据先按上述流程完成原文件传输、落盘校验和 Cat 搬运确认。ARM 另起低优先级进程，只处理本地已确认搬运的文件。视频采用 libx265、CRF 21、fast、最大关键帧间隔 15 帧、yuv420p，保留原分辨率、帧率和传感器方向。这个步骤节省 ARM 归档空间，传输量和 Cat 采集时的写入量不变。
+
+H.265 是有损压缩。每条仍是原名的单个 HDF5，`archive_format=piper_hevc_mp4_v1`。每个 `observations/images/<cam>` 是一维 uint8 的完整 MP4，帧数见该数据集的 `video_frames`。旧版逐帧 JPEG 的 `cv2.imdecode(ds[i], ...)` 不能用于该格式。动作、关节、底盘、控制流、视角、原始时间戳和审核状态保留在原路径。用解码后的第 i 帧匹配 `action[i]`，用 `timing` 下的原时间戳分析真实采集间隔。视频按名义帧率封装。
+
+每条先核对原始 SHA-256，再写临时文件，逐项核对非图像内容和元数据，并把每路视频全部回解，检查帧数、顺序、尺寸和时间。校验后才替换文件，持久化新的 `SHA256.json` 并核对摘要后才释放原件。失败时保留原文件或 `.hevc/*.original` 恢复链接，待下次运行重试。不要手工清空 `.hevc`。成功记录 `.hevc/*.done` 包含转换前后的大小和摘要。未确认搬运、待审、损坏或异常中断的数据不自动替换。已完整写入并明确手动作废的记录仍标为作废。
+
+窗口底栏显示压缩进度。后台进程在传输结束后继续处理已入队文件。状态和日志位于 `~/.cache/piper-live-archive/hevc-status.json` 和 `hevc-worker.log`。已归档数据不会因安装更新而自动重写。要明确转换一个已关闭批次，可使用最后一行命令，需保留对应的 `log.jsonl` 搬运记录。
+
+```bash
+py="$HOME/piper_teleop_cat/.venv-py310/bin/python"
+app="$HOME/piper_teleop_cat_door"
+batch="$HOME/采集数据归档/LubanCat_live_YYYYMMDD_HHMMSS"  # 替换成实际批次
+# 原样提取三路 MP4 到新目录
+"$py" "$app/episode_video.py" "$batch/raw/episode_001649.hdf5" --output "$HOME/videos-001649"
+# 仅导出通过质检并符合训练条件的条目。全 HEVC 批次的视频直接复制
+"$py" "$app/export_lerobot.py" --raw "$batch/raw" --output "$HOME/lerobot-export"
+# 可选。完成校验后有损替换这一批原件
+"$py" "$HOME/piper_live_archive/video_archive.py" --root "$HOME/采集数据归档" --enqueue "$batch"
+```
+
+历史 H.264 归档默认跳过。确认接受二次有损压缩时，给上面的 `--enqueue` 命令加 `--allow-h264`，该模式只迁移指定批次内有 H.264 完成记录的条目，使用独立的 `.recode` 任务，重试需执行同一命令。文件里的 `archive_original_sha256` 记录原始 JPEG 版 HDF5 的摘要，`archive_source_sha256` 记录本次转码输入的摘要。摘要供核对来源，无法用来恢复像素。
+
+Python 训练代码在导入 `episode_video` 后可使用 `for i, rgb in enumerate(episode_video.iter_rgb(f, 'cam0'))`，其中 `f` 为打开的 HDF5。该接口兼容旧的逐帧 JPEG 和 H.264 文件。LeRobot 导出统一使用 H.265，元数据标注 `hevc`。即使同一批次包含多种格式，已有的 H.265 视频也会原样复制。逐帧 JPEG 和旧 H.264 仅在导出目录中编码为 H.265 CRF 21，原始归档不变。LeRobot 导出仍只输出原训练字段，需使用底盘指令、原始控制流或实际时间戳时请直接读取归档 HDF5。
 
 ### 还是不要做的事
 录制中用文件管理器 / `cp` / `rsync` 直接从 `/mnt/piper_cat` 往外拖数据——那条路就是录制自己的 sftp 通道，

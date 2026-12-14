@@ -22,6 +22,8 @@ def repair(source, output_dir):
     if target.exists() or partial.exists():
         raise FileExistsError('Refusing to overwrite an existing repaired copy: '+str(target))
     with h5py.File(source, 'r') as src:
+        if 'archive_format' in src.attrs:
+            raise ValueError('Frame re-pairing requires the original per-frame JPEG recording')
         cfg = json.loads(src.attrs['config_json'])
         require_storage(dict(cfg,data_root=str(output_dir)))
         output_dir.mkdir(parents=True, exist_ok=True)

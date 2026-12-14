@@ -1,5 +1,6 @@
 {
   "enabled": true,
+  "compress_hevc": true,
   "rate_mb_s": 12.0,
   "rate_recording_mb_s": 0.0,
   "quiet_s": 5.0,

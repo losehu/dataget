@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
-"""Export complete raw episodes to LeRobot v2.1: Parquet + H.264 MP4 + metadata.
+"""Export complete MJPEG, H.264 or H.265 episodes to LeRobot v2.1.
 
-Runs on the robot's Python 3.8; no torch, ROS, model, or network is required.
+H.265 MP4s are copied unchanged even in mixed batches. JPEG and legacy H.264
+inputs are encoded as H.265 CRF 21 for export only. Source files are read-only.
 The output path must not exist. Diagnostic/aborted files are excluded by default.
 """
 import argparse
 import json
+import os
 import tempfile
 from pathlib import Path
 
 import av
-import cv2
 import h5py
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from camera_roles import camera_manifest, write_export_camera_manifest, validate_recorded_camera_manifest
-from storage import require_storage
+from episode_video import copy_mp4, decode_mp4, embedded_mp4, frame_count, iter_rgb
+from storage import MOUNT, require_nvidia_path, require_storage
 
 
 def stats(a):
@@ -25,55 +27,63 @@ def stats(a):
             'count': [len(a)]}
 
 
-def encode(ds, path, fps, width, height):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rgb_sum = np.zeros(3)
-    rgb_sum2 = np.zeros(3)
-    rgb_min, rgb_max = np.ones(3), np.zeros(3)
-    pixels = 0
+def _encode_hevc(ds, path, fps, width, height):
     with av.open(str(path), 'w') as container:
-        stream = container.add_stream('libx264', rate=fps)
+        stream = container.add_stream('libx265', rate=fps)
         stream.width, stream.height, stream.pix_fmt = width, height, 'yuv420p'
-        stream.options = {'crf': '18', 'preset': 'fast', 'g': '15'}
-        for i in range(len(ds)):
-            bgr = cv2.imdecode(ds[i], cv2.IMREAD_COLOR)
-            if bgr is None or bgr.shape != (height, width, 3):
-                raise ValueError('Invalid encoded image at frame ' + str(i))
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            # Stats use a regular spatial subsample, consistently in RGB [0,1].
-            sampled = rgb[::8, ::8].reshape(-1, 3).astype(np.float64) / 255
-            rgb_sum += sampled.sum(0)
-            rgb_sum2 += (sampled ** 2).sum(0)
-            rgb_min = np.minimum(rgb_min, sampled.min(0))
-            rgb_max = np.maximum(rgb_max, sampled.max(0))
-            pixels += len(sampled)
+        stream.options = {'crf': '21', 'preset': 'fast', 'g': '15',
+                          'x265-params': 'pools=none:frame-threads=3:log-level=error:open-gop=0'}
+        stream.codec_context.codec_tag = 'hvc1'
+        stream.thread_count = 3
+        for i, rgb in enumerate(iter_rgb(ds.file, ds.name.rsplit('/', 1)[-1])):
             frame = av.VideoFrame.from_ndarray(rgb, format='rgb24')
+            frame.pts = i
             for packet in stream.encode(frame):
                 container.mux(packet)
         for packet in stream.encode():
             container.mux(packet)
-    # Validate decoded frames, not just header counts.
-    with av.open(str(path)) as container:
-        count = sum(1 for _ in container.decode(video=0))
-    if count != len(ds):
-        raise ValueError('Video frame count mismatch')
+
+
+def encode(ds, path, fps, width, height):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if embedded_mp4(ds) and ds.attrs['video_codec'] == 'hevc':
+        copy_mp4(ds, path)
+    else:
+        _encode_hevc(ds, path, fps, width, height)
+    count = frame_count(ds)
+    rgb_sum = np.zeros(3)
+    rgb_sum2 = np.zeros(3)
+    rgb_min, rgb_max = np.ones(3), np.zeros(3)
+    pixels = 0
+    # Verify the exact training video and compute statistics from its decoded pixels.
+    for rgb in decode_mp4(str(path), count, fps, width, height, codec='hevc'):
+        sampled = rgb[::8, ::8].reshape(-1, 3).astype(np.float64) / 255
+        rgb_sum += sampled.sum(0)
+        rgb_sum2 += (sampled ** 2).sum(0)
+        rgb_min = np.minimum(rgb_min, sampled.min(0))
+        rgb_max = np.maximum(rgb_max, sampled.max(0))
+        pixels += len(sampled)
     mean = rgb_sum / pixels
     st = {'min': rgb_min, 'max': rgb_max, 'mean': mean,
           'std': np.sqrt(np.maximum(rgb_sum2 / pixels - mean ** 2, 0))}
     for k in ('min', 'max', 'mean', 'std'):
         st[k] = np.array(st[k]).reshape(3, 1, 1).tolist()
-    st['count'] = [len(ds)]
+    st['count'] = [count]
     return st
 
 
 def export(raw, output, include_diagnostics=False):
     raw, output = Path(raw), Path(output)
-    if output.exists():
+    if os.path.lexists(output):
         raise FileExistsError('Refusing to overwrite: ' + str(output))
+    require_nvidia_path(raw.resolve())
+    require_nvidia_path(output.resolve())
     files = []
     for p in sorted(raw.glob('episode_*.hdf5')):
         if any(marker in p.name for marker in ('.partial.', '.aborted.', '.pending.')):
             continue
+        source = p.resolve()
+        require_nvidia_path(source)
         with h5py.File(p) as f:
             if not f.attrs.get('complete', False) or not f.attrs.get('quality_checked', True):
                 continue
@@ -104,7 +114,11 @@ def export(raw, output, include_diagnostics=False):
                         or np.any((ages < 0) | (ages > limit)) or len(ages) != len(f['action'])):
                     print('skip invalid image/action timing:', p.name)
                     continue
-            require_storage(dict(recorded_cfg,data_root=str(output)))
+            # A local archive still records its original SSHFS capture host.
+            # Preserve the original storage rule when reading live recordings.
+            if (source.is_relative_to(MOUNT) or output.resolve().is_relative_to(MOUNT)
+                    or recorded_cfg.get('storage_host') != 'nvidia'):
+                require_storage(dict(recorded_cfg, data_root=str(output.resolve())))
         files.append(p)
     if not files:
         raise ValueError('No complete training episodes. Diagnostic/aborted files are excluded.')
@@ -114,7 +128,7 @@ def export(raw, output, include_diagnostics=False):
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=output.name + '.', suffix='.partial') as tmp:
         partial = Path(tmp)
         _write_dataset(files, partial)
-        if output.exists():
+        if os.path.lexists(output):
             raise FileExistsError('Refusing to overwrite: ' + str(output))
         partial.rename(output)
     return output
@@ -147,7 +161,7 @@ def _write_dataset(files, partial):
                         'dtype': 'video', 'shape': [cfg['height'], cfg['width'], 3],
                         'names': ['height', 'width', 'channel'],
                         'info': {'video.height': cfg['height'], 'video.width': cfg['width'],
-                                 'video.codec': 'h264', 'video.pix_fmt': 'yuv420p',
+                                 'video.codec': 'hevc', 'video.pix_fmt': 'yuv420p',
                                  'video.is_depth_map': False, 'video.fps': fps, 'video.channels': 3,
                                  'has_audio': False}}
                 for key in ('timestamp', 'frame_index', 'episode_index', 'index', 'task_index'):
@@ -158,7 +172,7 @@ def _write_dataset(files, partial):
             action = np.asarray(f['action'], np.float32)
             if state.shape != (n, 7) or action.shape != (n, 7) or not np.isfinite(state).all() or not np.isfinite(action).all():
                 raise ValueError('Invalid state/action shape or numbers')
-            if any(len(f['observations/images/' + name]) != n for name in cameras):
+            if any(frame_count(f['observations/images/' + name]) != n for name in cameras):
                 raise ValueError('Unequal image/action lengths')
             measured = float(f.attrs.get('measured_fps', fps))
             if not np.isfinite(measured) or measured <= 0 or abs(measured - fps) > .5:

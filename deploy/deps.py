@@ -392,6 +392,10 @@ for pin in sys.argv[1:]:
     if metadata.version(name) != version:
         raise RuntimeError('Environment requires ' + pin)
 import tkinter, can, numpy, cv2, h5py, msgpack, PIL.ImageTk, pyrealsense2, av, pyarrow.parquet
+av.codec.Codec('libx265', 'w')
+av.codec.Codec('hevc', 'r')
+av.codec.Codec('h264', 'r')
+av.codec.Codec('mjpeg', 'r')
 from piper_sdk.protocol.protocol_v3.piper_protocol_v3 import C_PiperParserV3
 """
 

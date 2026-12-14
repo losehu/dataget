@@ -106,6 +106,10 @@ class LayoutTests(unittest.TestCase):
 
     def test_clean_install_launchers_and_source_allowlist(self):
         out = self.render('arm')
+        for module in ('video_archive.py', 'video_episode.py'):
+            self.assertIn('piper_live_archive/' + module, out)
+        self.assertIn(layout.DOOR + '/episode_video.py', out)
+        self.assertTrue(json.loads(out[layout.DOOR + '/live_archive.json'][0])['compress_hevc'])
         launcher = out['Desktop/Piper-LubanCat-开门版.desktop']
         self.assertEqual(launcher[1], 0o755)
         self.assertIn('Exec=/home/arm-team/piper_teleop_cat_door/start.sh', launcher[0])

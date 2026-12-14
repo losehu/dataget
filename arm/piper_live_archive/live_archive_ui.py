@@ -131,6 +131,12 @@ def _tick(app):
             parts.append('待传 %d 条 / %s%s' % (backlog, human(status.get('backlog_bytes')),
                                              '（%d 秒前）' % age if age > 10 else ''))
         parts.append('本次已搬 %d 条 %s' % (status.get('moved', 0), human(status.get('bytes'))))
+        pack = status.get('hevc') or {}
+        if pack:
+            label = 'H.265 CRF 21 · 已压 %d 条' % pack.get('done', 0)
+            if pack.get('queued'):
+                label += ' · 待压 %d 条' % pack['queued']
+            parts.append(label)
         free = status.get('cat_free')
         age = time.time() - (status.get('free_updated') or status.get('updated', 0))
         stale = age > 10 or ('free_updated' not in status and status.get('current'))
@@ -143,6 +149,10 @@ def _tick(app):
         if status.get('error'):
             color = '#ff7777'
             text += '  |  ' + str(status['error'])
+        problem = status.get('worker_error') or status.get('compression_error') or pack.get('error')
+        if problem:
+            color = '#ff7777'
+            text = 'H.265 异常 · 原件保留：' + str(problem)[:80] + '  |  ' + text
         if status.get('unconfirmed'):
             # Never cleared while the archiver runs: these episodes still need a human.
             text += '  |  ⚠ %d 条删除未确认（%s），ARM 副本已保留：%s' % (

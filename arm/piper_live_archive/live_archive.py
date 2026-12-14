@@ -20,6 +20,7 @@ Settings: the app's live_archive.json (NOT config.json, which teleop.py rewrites
 follow start), overridden by the command line.
 """
 import argparse
+import contextlib
 import ctypes
 import datetime
 import fcntl
@@ -65,6 +66,17 @@ def fsync_dir(d):
     fd = os.open(d, os.O_RDONLY)
     try:
         os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def batch_lock(folder):
+    """Serialize checksum changes with the independent local video packer."""
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
     finally:
         os.close(fd)
 
@@ -192,7 +204,9 @@ class Archiver:
         STATE.mkdir(parents=True, exist_ok=True)
         self.root = Path(opts.archive_root)
         self.dest = None
-        self.rows, self.sha = [], {}
+        self.rows = []
+        self.compressor = None
+        self.next_compressor = 0
         self.copied_path = self.root / '.live_archive_copied_only.json'
         self.copied = json.loads(self.copied_path.read_text()) if self.copied_path.exists() else {}
         self.retry_after = {}
@@ -216,12 +230,21 @@ class Archiver:
         self.status.update(change)
         if force or time.monotonic() - self.last_status > 0.5:
             self.status['updated'] = time.time()
+            if getattr(self.o, 'compress_hevc', False) is True:
+                try:
+                    pack = json.loads((STATE / 'hevc-status.json').read_text())
+                    if isinstance(pack, dict):
+                        self.status['hevc'] = pack
+                except (OSError, ValueError):
+                    pass
             write_json(STATE / 'status.json', self.status)
             self.last_status = time.monotonic()
 
     def ensure_dest(self):
         if self.dest is None:
             d = self.root / time.strftime('LubanCat_live_%Y%m%d_%H%M%S')
+            # Do not reuse a previous session's manifest even on rapid restart.
+            d.mkdir(parents=True, exist_ok=False)
             for sub in ('raw', 'discarded'):
                 (d / sub).mkdir(parents=True, exist_ok=True)
             self.dest = d
@@ -335,6 +358,15 @@ class Archiver:
             st = entry['status']
             self.status['by_status'][st] = self.status['by_status'].get(st, 0) + 1
             self.publish(force=True, cat_free=rep.get('free'))
+            # Only queue confirmed moves. Never change the original digest
+            # used by the Cat delete protocol or roll back after its ACK.
+            if getattr(self.o, 'compress_hevc', False) is True:
+                try:
+                    from video_archive import enqueue
+                    enqueue(self.dest, entry, sums[entry['file']])
+                except Exception as exc:
+                    self.note(event='compression_enqueue_error', id=entry['id'], error=str(exc))
+                    self.publish(force=True, compression_error='原件已保留，H.265 入队失败：' + str(exc))
         else:
             self.copied[key] = json.dumps(files, sort_keys=True)
             write_json(self.copied_path, self.copied)
@@ -361,8 +393,14 @@ class Archiver:
         except BaseException as error:
             self.keep_unverified(entry, files, '%s: %s' % (type(error).__name__, error))
             raise
-        if rep.get('incomplete'):
-            self.keep_unverified(entry, files, rep.get('error'), removed=rep.get('removed'))
+        removed = rep.get('removed') if isinstance(rep, dict) else None
+        if (not isinstance(rep, dict) or rep.get('t') != 'deleted'
+                or type(rep.get('id')) is not int or rep['id'] != entry['id']
+                or rep.get('incomplete') or rep.get('error') or not isinstance(removed, list)
+                or not all(isinstance(name, str) for name in removed)
+                or sorted(removed) != sorted(files)):
+            reason = (rep.get('error') if isinstance(rep, dict) else None) or '删除确认与文件清单不符'
+            self.keep_unverified(entry, files, reason, removed=removed)
             return None
         return rep
 
@@ -382,14 +420,12 @@ class Archiver:
 
     def record(self, entry, sums):
         self.rows = [r for r in self.rows if r['id'] != entry['id']] + [entry]
-        self.sha.update(sums)
-        self.write_meta()
+        self.write_meta(updates=sums)
 
     def rollback(self, entry, sums):
         if self.dest is None:
             return
         for rel in sums:
-            self.sha.pop(rel, None)
             target = self.dest / rel
             if target.exists():
                 self.status['bytes'] -= target.stat().st_size
@@ -397,19 +433,52 @@ class Archiver:
         self.rows = [r for r in self.rows if r['id'] != entry['id']]
         for leftover in self.dest.rglob('*.copying'):
             leftover.unlink()
-        self.write_meta()
+        self.write_meta(remove=sums)
 
-    def write_meta(self):
-        write_json(self.dest / 'manifest.json',
-                   dict(next_id=max((r['id'] for r in self.rows), default=0) + 1,
-                        episodes=self.rows, live_archive=True))
-        write_json(self.dest / 'SHA256.json', self.sha)
+    def write_meta(self, updates=None, remove=()):
+        with batch_lock(self.dest):
+            path = self.dest / 'SHA256.json'
+            sums = json.loads(path.read_text()) if path.exists() else {}
+            for rel in remove:
+                sums.pop(rel, None)
+            sums.update(updates or {})
+            write_json(path, sums)
+            write_json(self.dest / 'manifest.json',
+                       dict(next_id=max((r['id'] for r in self.rows), default=0) + 1,
+                            episodes=self.rows, live_archive=True))
+            fsync_dir(self.dest)
+
+    def maintain_compressor(self):
+        if getattr(self.o, 'compress_hevc', False) is not True:
+            return
+        now = time.monotonic()
+        if self.compressor is not None and self.compressor.poll() is None:
+            return
+        if self.compressor is not None and self.compressor.returncode:
+            self.status['worker_error'] = 'H.265 进程异常退出，原件保留，等待重试'
+        if now < self.next_compressor:
+            return
+        self.next_compressor = now + 30
+        try:
+            python = HOME / 'piper_teleop_cat/.venv-py310/bin/python'
+            script = Path(__file__).with_name('video_archive.py')
+            with (STATE / 'hevc-worker.log').open('a') as log:
+                self.compressor = subprocess.Popen(
+                    [str(python), '-Bu', str(script), '--root', str(self.root),
+                     '--state-dir', str(STATE), '--parent-pid', str(os.getpid())],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                    env=dict(os.environ, OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1'))
+            self.status.pop('worker_error', None)
+        except OSError as exc:
+            self.note(event='compression_start_error', error=str(exc))
+            self.publish(force=True, worker_error='H.265 后台进程启动失败：' + str(exc))
 
     def run(self):
         remote = None
         backoff = 1
         while not stop:
             try:
+                self.maintain_compressor()
                 if remote is None:
                     peer = mounted_peer()
                     if peer not in LOCAL_FOR_PEER:
@@ -483,6 +552,9 @@ def main():
     ap.add_argument('--parent-pid', type=int, help='collector pid; after it exits, finish the backlog then exit')
     o = ap.parse_args()
     cfg = dict(DEFAULTS)
+    # Upgrades preserve existing per-app JSON. Enable the new default only
+    # for the door app. A stored explicit false still opts out.
+    cfg['compress_hevc'] = bool(o.settings and o.settings.parent.name == 'piper_teleop_cat_door')
     if o.settings and o.settings.exists():
         loaded = json.loads(o.settings.read_text())
         cfg.update(loaded.get('live_archive', loaded))

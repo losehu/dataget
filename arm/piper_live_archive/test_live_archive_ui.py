@@ -91,6 +91,16 @@ def main():
         ui.tick(app)
         ok &= check('paused line', '录制中已暂停' in app.live_archive['bar'].text, app.live_archive['bar'].text)
 
+        status(state='waiting', hevc=dict(done=8, queued=2, error=None))
+        ui.tick(app)
+        text = app.live_archive['bar'].text
+        ok &= check('H.265 status', all(x in text for x in ('H.265 CRF 21', '已压 8 条', '待压 2 条')), text)
+        status(state='waiting', hevc=dict(done=8, queued=0, error='episode_000012 SHA-256'))
+        ui.tick(app)
+        text = app.live_archive['bar'].text
+        ok &= check('H.265 error shown', app.live_archive['bar'].fg == '#ff7777'
+                    and '原件保留' in text and 'episode_000012' in text, text)
+
         status(state='waiting', moved=1, unconfirmed=[931, 932],
                warning='第 931 条已存到 ARM，但 LubanCat 删除结果未知')
         ui.tick(app)
