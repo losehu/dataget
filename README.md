@@ -12,6 +12,8 @@
 
 Cat 使用 RK3588 LubanCat 厂商版 Ubuntu 22.04。可通过已有 USB RNDIS 登录，或先填写临时管理网线的 IPv4 地址。两端需要有 sudo 权限的普通账户，Cat 需要开启 SSH。助手按实际序列号配对，在实时预览中选择三路相机视角，采集使用 USB RNDIS。安装过程不启动跟随。手动启动跟随时仍有原来的基础回位。
 
+已有 USB 开门版可用 `./install.sh --supplement` 单独补齐 X1W 底盘手柄采集、ARM 的完全抢占配置、ARM 到 Cat 的 UTC 对时。首次或更换工控机时打开「工控机设置」。全新设备选「完整安装」。请先退出采集，等归档完成。
+
 **先读 [部署与回退说明](deploy/README.md) 和 [离线依赖说明](deploy/OFFLINE.md)。** 下文保留原设备的架构、手工部署资料与实测记录。USB RNDIS 和 CAN 序列号规则已改为模板，**不要把模板直接复制到系统目录**。全新硬件仍需现场验收。
 
 ## 系统结构
@@ -350,7 +352,7 @@ sudo install -m 755 arm/system-config/usr/local/sbin/* /usr/local/sbin/
 sudo install -m 644 arm/system-config/etc/systemd/system/*.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now piper-arm-rt
-sudo systemctl enable --now piper-arm-preempt      # 见下一节：Secure Boot 机器这条会失败
+# 内核抢占交给部署助手按当前内核和 Secure Boot 状态处理，见下一节
 sudo systemctl enable --now piper-cat-storage      # 需要先准备好 /etc/piper-cat/（二-2）
 ```
 
@@ -362,34 +364,11 @@ sudo systemctl enable --now piper-cat-storage      # 需要先准备好 /etc/pip
 - `piper-camera-monitor-arm` / `piper-control-wire` / `piper-arm-control-phases`：可选的诊断监控，
   和 Cat 侧那套对应，采集本身不依赖。
 
-> **这三条 `enable --now` 要分开写、分别确认。** 写成一条时，中间任何一个失败（Secure Boot 下
-> `piper-arm-preempt` 必然失败）会让后面的被跳过，而且事后没有任何报错——症状只是几十条数据里
-> 偶尔一条 `控制样本间隔异常`。
+## 6. ARM 内核与 Secure Boot
 
-## 6. 开了 Secure Boot 的机器：`piper-arm-preempt` 会失败，改用启动参数
+用 `./install.sh --preempt-status` 或助手首页「实时内核状态」只读检查当前启动结果。在支持动态抢占的 Ubuntu 上，助手会检查当前模式和启动参数。Secure Boot 或 lockdown 启用时按需准备 GRUB 配置片段 `/etc/default/grub.d/99-piper-preempt.cfg` 并检查菜单。已经以 `preempt=full` 生效的机器会跳过配置。未锁定的机器使用动态切换服务。
 
-`piper-arm-preempt` 靠 `echo full > /sys/kernel/debug/sched/preempt` 切换抢占模式。
-**Secure Boot 会把内核 lockdown 打到 `integrity`，debugfs 连读都不允许**，于是
-`systemctl enable --now` 报 `... failed because the control process exited with error code`，
-`sudo cat /sys/kernel/debug/sched/preempt` 报「不允许的操作」(EPERM)。
-
-先确认是不是这个原因：
-
-```sh
-cat /sys/kernel/security/lockdown     # 出现 [integrity] 或 [confidentiality] 就是
-mokutil --sb-state                    # SecureBoot enabled
-```
-
-是的话改走 GRUB 启动参数——lockdown 管不着启动参数：
-
-```sh
-sudo sed -i 's/\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 preempt=full"/' /etc/default/grub
-grep GRUB_CMDLINE_LINUX_DEFAULT /etc/default/grub    # 确认只多了 preempt=full 再继续
-sudo update-grub
-sudo systemctl disable piper-arm-preempt             # 启动参数接管后它就多余了，留着每次开机报失败
-sudo reboot
-grep -o 'preempt=full' /proc/cmdline                 # 重启后必须有输出
-```
+显示等待重启时，请先停好设备、退出采集，再手动重启 ARM，并重新核对。遇到启动参数冲突请检查当前配置和日志。完整步骤见 [部署说明](deploy/README.md)。
 
 **只装 `piper-arm-rt` 不切 full 是不够的**：实时控制线程若被唤醒在正跑长内核路径的 CPU 上，
 voluntary 模式下仍要排队（实测唤醒延迟 voluntary p99 1.8 ms / max 2.6 ms，
@@ -576,11 +555,9 @@ K
 [`skills/piper-cat-data-transfer/SKILL.md`](skills/piper-cat-data-transfer/SKILL.md)
 （也是 Claude Code skill：复制到 `~/.claude/skills/piper-cat-data-transfer/` 即可用）。
 
-## LubanCat 的时钟是错的
+## LubanCat 系统时间
 
-没有 RTC 也没有外网对时，开机后系统时间可能差好几天（实测差过 10 天）。对日志时要用两边的
-`date +%s.%N` 现算偏移，不能直接比文件时间戳。录制数据本身用单调时钟加链路时钟同步
-（`ClockMap`，实测不确定度 0.8 ms），不受影响。
+离线启动时 Cat 的系统时间可能与 ARM 相差数天。新版完整安装和增补模式会配置经 USB 认证的 UTC 对时，以 ARM 为时间参考。请先确认 ARM 的系统时间，并在 Cat 上用 `journalctl -u piper-time-sync.service -n 10` 检查结果。采集或归档期间会暂缓校时。分析校准前的旧日志仍需按当时的偏移量换算。录制数据使用原有的单调时钟和链路时钟映射 `ClockMap`。
 
 ## 主臂平时不广播
 

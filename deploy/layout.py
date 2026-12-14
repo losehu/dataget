@@ -101,11 +101,11 @@ def application(role, plan, home, stage):
             if rel.name == 'home_plan.json':
                 continue
             if rel.name == 'base_velocity.json':
+                if plan.get('rebind'):
+                    continue
                 base_cfg = json_at(target) or json.loads(render(p.read_text(), plan))
-                base_cfg['enabled'] = plan['base']
-                if plan['base']:
-                    base_cfg['require_for_record'] = True
-                yield target, base_cfg, 0o600
+                from .joystick import configure_base
+                yield target, configure_base(base_cfg,plan), 0o600
                 continue
             if rel.suffix == '.json' and target.exists():
                 continue
@@ -167,13 +167,17 @@ def system(role, plan):
 def authorized(existing, plan):
     """Replace just the two keys managed for this pair; leave unrelated lines intact."""
     prefix = 'piper-install-' + plan['pair_id'] + '-'
-    lines = [l for l in existing.splitlines() if not l.endswith((prefix+'storage', prefix+'archive'))]
+    lines = existing.splitlines()
     for name, command in [('storage', 'internal-sftp'),
                           ('archive', '/usr/bin/python3 -I '+plan['cat_home']+'/piper_archive/archive_serve.py')]:
         pub = plan[name+'_pub']
         if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/]{65,100}={0,2}', pub):
             raise ValueError('SSH 公钥格式无效')
-        lines.append(f'restrict,from="192.168.56.100",command="{command}" {pub} {prefix}{name}')
+        restriction = f'restrict,from="192.168.56.100",command="{command}" '
+        managed = re.compile(re.escape(restriction) + r'ssh-ed25519 [A-Za-z0-9+/]{65,100}={0,2} ' +
+                             re.escape(prefix + name))
+        lines = [line for line in lines if not managed.fullmatch(line)]
+        lines.append(restriction + pub + ' ' + prefix + name)
     return '\n'.join(lines) + '\n'
 
 
@@ -181,7 +185,12 @@ def assistant(home, plan):
     """Keep a source copy for subsequent deployments without requiring the download drive."""
     from .transport import deploy_files
     root = home/'.local/share/piper-installer'
-    for rel in deploy_files():
+    sources = list(deploy_files())
+    sources.extend(p.relative_to(ROOT) for p in (ROOT/'deploy/tests').glob('*.py')
+                   if p.is_file() and not p.is_symlink())
+    if (ROOT/'README.md').is_file():
+        sources.append(Path('README.md'))
+    for rel in sources:
         if (ROOT/rel).resolve() == root/rel:
             continue
         yield root/rel, ROOT/rel, 0o755 if rel.suffix=='.sh' else 0o644

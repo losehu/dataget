@@ -1,0 +1,404 @@
+"""Authenticated USB-only UTC reference. No network/control module imports.
+
+On the Cat only this root-installed, isolated stdlib program runs with
+CAP_SYS_TIME. It never changes the time zone, RTC or monotonic clock.
+"""
+import base64
+from contextlib import ExitStack, contextmanager
+import fcntl
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+
+SERVER_UNIT = 'piper-time-reference.service'
+CLIENT_UNIT = 'piper-time-sync.service'
+TIMER_UNIT = 'piper-time-sync.timer'
+PROGRAM = '/usr/local/libexec/piper-timesync.py'
+KEY_PATH = '/etc/piper/time.key'
+FEED_LOCK = Path('/dev/shm/piper-base-command.lock')
+ARM, CAT, PORT = '192.168.56.100', '192.168.56.1', 45448
+
+# Exit codes are exposed via systemd, not via a user-writable status file.
+OK, SET, ARM_BUSY, CAT_BUSY, NTP, UNKNOWN, DELAY, OFFLINE, FAILED, INVALID = (0, *range(10, 19))
+MESSAGES = {
+    OK: '两端 UTC 时间差在 50 ms 内',
+    SET: 'LubanCat 已按 ARM 的 UTC 时间校准',
+    ARM_BUSY: 'ARM 正在采集、跟随、读取手柄或归档，空闲后重试',
+    CAT_BUSY: 'LubanCat 有相机连接、未封口录制或归档任务，空闲后重试',
+    NTP: '系统 NTP 已同步或其他校时服务正在管理时钟，未覆盖系统时间',
+    UNKNOWN: '无法确认系统授时状态，暂缓校时',
+    DELAY: 'USB 往返延迟过高或采样期间时钟变化，暂缓校时',
+    OFFLINE: '未收到已认证的 ARM 时间，请检查 USB RNDIS、配对密钥与授时服务',
+    FAILED: 'LubanCat 无法设置系统时钟，请检查校时服务权限',
+    INVALID: 'ARM 日期不在 2020 至 2099 年范围内，请核对参考时钟',
+}
+TOLERANCE = 50_000_000  # nanoseconds
+MAX_RTT = 40_000_000
+PROBE, OFFER, COMMIT, BUSY, STAMP, DONE = range(6)
+PAYLOAD = struct.Struct('!4sB16s16sQ')
+PKTINFO = getattr(socket, 'IP_PKTINFO', 8)  # Linux in_pktinfo
+IFACE = struct.Struct('=I4s4s')
+EMPTY = bytes(16)
+
+
+def units(role):
+    return [SERVER_UNIT] if role == 'arm' else [TIMER_UNIT]
+
+
+def files(role, plan, *, link=None):
+    """Journal.write(path, data, mode) tuples. No original link key is installed here."""
+    if role not in ('arm', 'cat'):
+        raise ValueError('Invalid time sync role')
+    user, home = plan[role + '_user'], plan[role + '_home']
+    if (not re.fullmatch('[a-z_][a-z0-9_-]{0,30}', user) or user == 'root'
+            or home != '/home/' + user):
+        raise ValueError('Invalid operator for time sync')
+    if link is None:
+        link = base64.b64decode(plan['link'], validate=True)
+    if not isinstance(link, bytes) or len(link) != 32:
+        raise ValueError('Invalid link key')
+    key = hmac.digest(link, b'piper/usb-rndis/utc-time/v1', 'sha256')
+    result = [(PROGRAM, Path(__file__).read_text(), 0o644), (KEY_PATH, key, 0o600)]
+    client = role == 'cat'
+    cap = 'CAP_SYS_TIME' if client else ''
+    service = f"""[Unit]
+Description=PiPER USB RNDIS UTC {role}
+After=NetworkManager.service
+StartLimitIntervalSec=0
+
+[Service]
+Type={'oneshot' if client else 'simple'}
+User={user}
+WorkingDirectory=/
+UMask=0077
+ExecStart=/usr/bin/python3 -I -S -B {PROGRAM} {role} {home}
+LoadCredential=clock.key:{KEY_PATH}
+NoNewPrivileges=yes
+CapabilityBoundingSet={cap}
+AmbientCapabilities={cap}
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow={ARM if client else CAT}/32
+Nice=10
+"""
+    if client:
+        service += ('PrivateDevices=yes\nTimeoutStartSec=12s\nSuccessExitStatus=' +
+                    ' '.join(str(v) for v in MESSAGES if v) + '\n')
+        result.append(('/etc/systemd/system/' + TIMER_UNIT, f"""[Unit]
+Description=Retry PiPER UTC alignment when USB returns
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+Unit={CLIENT_UNIT}
+
+[Install]
+WantedBy=timers.target
+""", 0o644))
+    else:
+        service += ('ProtectClock=yes\nRestart=always\nRestartSec=4s\n'
+                    '\n[Install]\nWantedBy=multi-user.target\n')
+    result.append(('/etc/systemd/system/' + (CLIENT_UNIT if client else SERVER_UNIT), service, 0o644))
+    return result
+
+
+def status(role, run):
+    """Run a fresh Cat verification when both sides have finished installing."""
+    try:
+        if run('systemctl', 'is-active', units(role)[0], check=False) != 'active':
+            return False, '时间服务未启动，请检查 ' + units(role)[0]
+        if role == 'arm':
+            return True, 'ARM USB 授时服务已启动'
+        run('systemctl', 'start', CLIENT_UNIT, timeout=16)
+        code = int(run('systemctl', 'show', CLIENT_UNIT, '-p', 'ExecMainStatus', '--value'))
+        return code in (OK, SET), MESSAGES.get(code, '校时服务返回未知状态 ' + str(code))
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return False, '校时检查失败：' + str(exc)
+
+
+def verify(role, run):
+    good, message = status(role, run)
+    return [] if good else [message]
+
+
+class Link:
+    """Require IP_PKTINFO on Linux to bind ingress and egress without CAP_NET_RAW."""
+    def __init__(self, sock, role, key):
+        self.sock, self.key = sock, key
+        if role == 'arm':
+            self.local, self.peer, self.dev = ARM, CAT, 'piperusb0'
+        else:
+            self.local, self.peer, self.dev = CAT, ARM, 'usb0'
+        self.addr = socket.inet_aton(self.local)
+        sock.setsockopt(socket.IPPROTO_IP, PKTINFO, 1)
+        sock.bind((self.local, PORT if role == 'arm' else 0))
+
+    def send(self, peer, kind, nonce, challenge=EMPTY, stamp=0):
+        data = PAYLOAD.pack(b'UTC1', kind, nonce, challenge, stamp)
+        packet = data + hmac.digest(self.key, data, 'sha256')
+        index = socket.if_nametoindex(self.dev)
+        info = IFACE.pack(index, self.addr, bytes(4))
+        self.sock.sendmsg([packet], [(socket.IPPROTO_IP, PKTINFO, info)], 0, peer)
+
+    def receive(self, timeout):
+        until = time.monotonic() + timeout
+        while True:
+            left = until - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            self.sock.settimeout(left)
+            packet, anc, flags, peer = self.sock.recvmsg(PAYLOAD.size + 32, socket.CMSG_SPACE(IFACE.size))
+            if (flags or len(packet) != PAYLOAD.size + 32 or peer[0] != self.peer
+                    or (self.peer == ARM and peer[1] != PORT)):
+                continue
+            interface = socket.if_nametoindex(self.dev)
+            if not any((proto, tag) == (socket.IPPROTO_IP, PKTINFO) and len(raw) == IFACE.size
+                       and IFACE.unpack(raw)[::2] == (interface, self.addr) for proto, tag, raw in anc):
+                continue
+            if not hmac.compare_digest(packet[-32:], hmac.digest(self.key, packet[:-32], 'sha256')):
+                continue
+            magic, kind, nonce, challenge, stamp = PAYLOAD.unpack(packet[:-32])
+            if magic == b'UTC1':
+                return peer, kind, nonce, challenge, stamp
+
+
+def lock_idle(stack, path):
+    """Never wait on a real application lock or follow a substituted file."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    stack.callback(os.close, fd)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise BlockingIOError
+    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+
+def check_recordings(stack, data):
+    # Check live video before touching a potentially large catalog. The
+    # diagnostics directory is created lazily on older installations.
+    for line in Path('/proc/net/tcp').read_text().splitlines()[1:]:
+        row = line.split()
+        if row[1].endswith(':%04X' % 45441) and row[3] == '01':
+            raise BlockingIOError
+    partials = []
+    for directory in ('raw', 'diagnostics'):
+        try:
+            with os.scandir(data / directory) as items:
+                partials.extend(Path(p.path) for p in items if p.name.endswith('.partial.hdf5'))
+        except FileNotFoundError:
+            continue
+    if not partials:
+        return
+    # Never infer age from the wall clock we are about to correct. Only
+    # explicitly quarantined raw files can be exempted. The journal, a
+    # conflicting entry, or an HDF5 writer still holding a lock vetoes a step.
+    if (data / 'manifest.jsonl').exists():
+        raise BlockingIOError
+    for part in partials:
+        lock_idle(stack, part)
+    fd = os.open(data / 'manifest.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as source:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise BlockingIOError
+        rows = json.load(source)['episodes']
+    index = {r['id']: r for r in rows}
+    if len(index) != len(rows):
+        raise BlockingIOError
+    for part in partials:
+        rel = str(part.relative_to(data))
+        match = re.fullmatch(r'raw/episode_(\d+)\.partial\.hdf5', rel)
+        row = index.get(int(match[1]), {}) if match else {}
+        if row.get('status') != 'quarantined' or row.get('file') not in ('', None, rel):
+            raise BlockingIOError
+
+
+@contextmanager
+def idle(role, home):
+    """Retain the application's shared locks until the short final exchange ends."""
+    with ExitStack() as stack:
+        try:
+            if role == 'arm':
+                paths = [home / 'piper_teleop_cat/.app.lock', home / 'piper_calibration/.netcan0.lock',
+                         home / '.cache/piper-live-archive/lock', FEED_LOCK]
+                for log in ('operations.jsonl', 'logs/ui.log'):
+                    try:
+                        age = time.time() - (home / 'piper_teleop_cat_door' / log).stat().st_mtime
+                        if 0 <= age < 5:
+                            raise BlockingIOError
+                    except FileNotFoundError:
+                        pass
+            else:
+                data = home / 'Piper网线遥操数据'
+                paths = [data / '.live-archive.lock']
+            for path in paths:
+                try:
+                    lock_idle(stack, path)
+                except FileNotFoundError:
+                    continue
+            if role == 'cat':
+                check_recordings(stack, data)
+        except (OSError, IndexError, ValueError, TypeError, KeyError):
+            yield False
+        else:
+            yield True
+
+
+def ntp_gate():
+    """Leave an actually synchronized system clock alone, including third-party NTP."""
+    def read(*cmd):
+        return subprocess.check_output(cmd, timeout=2, encoding='utf-8', errors='replace',
+                                       env={'LC_ALL': 'C', 'PATH': '/usr/bin:/bin'}).strip()
+    try:
+        sync = read('/usr/bin/timedatectl', 'show', '-p', 'NTPSynchronized', '--value')
+        if sync == 'yes':
+            return NTP
+        if sync != 'no':
+            return UNKNOWN
+        # Query loaded units once. Missing alternative daemons must not
+        # trigger an error or a permanent deferral on a stock Ubuntu image.
+        active = read('/usr/bin/systemctl', 'list-units', '--no-pager', '--no-legend', '--plain',
+                      '--type=service', '--state=active,activating,reloading')
+        daemons = {'chrony.service', 'chronyd.service', 'ntp.service', 'ntpd.service',
+                   'ntpsec.service', 'openntpd.service'}
+        return NTP if any(row.split()[0] in daemons for row in active.splitlines() if row.strip()) else OK
+    except (OSError, subprocess.SubprocessError):
+        return UNKNOWN
+
+
+def respond(link, home, pending):
+    peer, kind, nonce, challenge, _ = link.receive(30)
+    now = time.monotonic()
+    if kind == PROBE:
+        if len(pending) >= 16:
+            pending.pop(next(iter(pending)))
+        token = secrets.token_bytes(16)
+        pending[peer, nonce] = (token, now)
+        link.send(peer, OFFER, nonce, token, max(time.time_ns(), 0))
+    elif kind == COMMIT:
+        ticket = pending.pop((peer, nonce), None)
+        if not ticket or now - ticket[1] > 6 or ticket[0] != challenge:
+            return
+        with idle('arm', home) as ready:
+            if not ready:
+                link.send(peer, BUSY, nonce, challenge)
+                return
+            link.send(peer, STAMP, nonce, challenge, max(time.time_ns(), 0))
+            # Hold the UI and archive locks across the final exchange only.
+            # No waiting for the client on a normal probe or if the UI is open.
+            until = time.monotonic() + .12
+            while time.monotonic() < until:
+                reply = link.receive(until - time.monotonic())
+                if reply[:4] == (peer, DONE, nonce, challenge):
+                    break
+
+
+def serve(home, key):
+    while True:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                link = Link(sock, 'arm', key)
+                pending = {}
+                while True:
+                    try:
+                        respond(link, home, pending)
+                    except (TimeoutError, socket.timeout):
+                        continue
+        except OSError:
+            # Recreate the binding on late USB enumeration and reconnect.
+            time.sleep(4)
+
+
+def sample(link, nonce, challenge=EMPTY):
+    start = time.monotonic_ns()
+    before = time.time_ns()
+    link.send((ARM, PORT), PROBE if challenge == EMPTY else COMMIT, nonce, challenge)
+    _, kind, echo, token, stamp = link.receive(.35)
+    stop = time.monotonic_ns()
+    rtt = stop - start
+    local = time.time_ns()
+    if echo != nonce or token == EMPTY or (challenge != EMPTY and token != challenge):
+        return OFFLINE, None
+    if kind == BUSY:
+        return ARM_BUSY, None
+    if kind != (OFFER if challenge == EMPTY else STAMP):
+        return OFFLINE, None
+    if not 1577836800 <= stamp // 10**9 < 4102444800:
+        return INVALID, None
+    if not 0 <= rtt <= MAX_RTT or abs(local - before - rtt) > TOLERANCE:
+        return DELAY, None
+    return OK, (token, stamp + rtt // 2 - local, start, stop, local)
+
+
+def align(link, home):
+    nonce = secrets.token_bytes(16)
+    code, first = sample(link, nonce)
+    if code != OK or abs(first[1]) <= TOLERANCE:
+        return code
+    with idle('cat', home) as ready:
+        if not ready:
+            return CAT_BUSY
+        code = ntp_gate()
+        if code != OK:
+            return code
+        code, second = sample(link, nonce, first[0])
+        if code != OK:
+            return code
+        try:
+            token, offset, start, stop, local = second
+            elapsed = time.monotonic_ns() - stop
+            # The reference releases its shared locks after 120 ms even on loss.
+            if (abs(offset - first[1]) > TOLERANCE or stop + elapsed - start > MAX_RTT
+                    or abs(time.time_ns() - local - elapsed) > TOLERANCE):
+                return DELAY
+            if abs(offset) <= TOLERANCE:
+                return OK
+            target = local + offset + elapsed
+            try:
+                time.clock_settime_ns(time.CLOCK_REALTIME, target)
+            except OSError:
+                return FAILED
+            if abs(time.time_ns() - target) > TOLERANCE:
+                return FAILED
+            print('UTC correction %.3f ms, USB RTT %.3f ms' % (offset / 1e6, (stop - start) / 1e6))
+            return SET
+        finally:
+            try:
+                link.send((ARM, PORT), DONE, nonce, token)
+            except OSError:
+                pass
+
+
+def main():
+    role, home = sys.argv[1], Path(sys.argv[2])
+    key = (Path(os.environ['CREDENTIALS_DIRECTORY']) / 'clock.key').read_bytes()
+    if len(key) != 32:
+        raise ValueError('Invalid clock credential')
+    if role == 'arm':
+        serve(home, key)
+    if role != 'cat':
+        raise ValueError('Unknown role')
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            result = align(Link(sock, 'cat', key), home)
+    except OSError:
+        result = OFFLINE
+    print(MESSAGES[result])
+    return result
+
+
+if __name__ == '__main__':
+    sys.exit(main())

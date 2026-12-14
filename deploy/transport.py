@@ -55,6 +55,10 @@ def deploy_files(root=ROOT):
                                'piper-cat-storage-transport','piper-cat-camera-irq',
                                'piper-cat-net-irq','piper-cat-node-rt','open-lubancat-data')):
                 yield rel
+    for name in ('x1w_joystick_feed.sh','x1w_joystick_feed.py','README.txt'):
+        source = Path('ipc/x1w_joystick_feed')/name
+        if (root/source).is_file():
+            yield source
     yield Path('install.sh')
 
 
@@ -143,28 +147,43 @@ def runner(cmd, req, log, *, stream=None, started=None):
 
 
 class Board:
-    def __init__(self, host, user, password, confirm):
+    def __init__(self, host, user, password, confirm, *, via=None, source_ip=None, expected=None):
         self.host = host_ip(host)
         if not USER.fullmatch(user) or user=='root':
             raise ValueError('请提供 Cat 普通账户')
         self.user = user
-        self.tmp = tempfile.TemporaryDirectory(prefix='piper-ssh-')
-        self.folder = Path(self.tmp.name)
-        self.socket = str(self.folder/'master')
         self.dest = user+'@'+self.host
         self.stage = None
         self.master = False
-        self.host_key = self.read_key(self.host)
+        self.host_key = self.read_key(self.host,via=via)
+        if expected and self.host_key!=expected:
+            raise RuntimeError('工控机主机指纹与部署时不同，拒绝更改该主机')
         digest = hashlib.sha256(base64.b64decode(self.host_key.split()[1])).digest()
         fingerprint = 'SHA256:'+base64.b64encode(digest).decode().rstrip('=')
         if not confirm(self.dest,fingerprint):
             raise RuntimeError('已取消连接，未发送登录凭据')
+        self.tmp = tempfile.TemporaryDirectory(prefix='piper-ssh-')
+        self.folder = Path(self.tmp.name)
+        self.socket = str(self.folder/'master')
+        try:
+            self._login(password,via,source_ip)
+        except BaseException:
+            self.close()
+            raise
+
+    def _login(self,password,via,source_ip):
         pinned = self.folder/'known_hosts'
         pinned.write_text(self.host+' '+self.host_key+'\n')
         self.ssh = ['ssh','-F','/dev/null','-T','-S',self.socket,
                     '-o','UserKnownHostsFile='+str(pinned),'-o','GlobalKnownHostsFile=/dev/null',
                     '-o','StrictHostKeyChecking=yes','-o','HostKeyAlgorithms=ssh-ed25519',
                     '-o','ConnectTimeout=8','-o','ServerAliveInterval=5','-o','ServerAliveCountMax=4']
+        if via is not None:
+            # The admin relay terminates at exactly this private address. The IPC
+            # password, user key and session remain end-to-end between ARM and IPC.
+            source = host_ip(source_ip)
+            bridge = via.command('exec /usr/bin/nc -4 -s '+source+' -w 60 '+self.host+' 22')
+            self.ssh.extend(['-o','ProxyCommand='+shlex.join(bridge).replace('%','%%')])
         with askpass(self.folder,password) as extra, tempfile.TemporaryFile() as err:
             login = subprocess.run(self.ssh+['-fMN','-o','ControlPersist=45m','-o','NumberOfPasswordPrompts=1',
                                   '-o','BatchMode='+('no' if password else 'yes'),self.dest],
@@ -172,17 +191,18 @@ class Board:
                                   env=dict(os.environ,**extra),timeout=35)
             if login.returncode:
                 err.seek(0)
-                raise RuntimeError('Cat 登录失败 '+err.read(640).decode(errors='replace'))
-        invoke(self.ssh+['-O','check',self.dest],timeout=8)
+                raise RuntimeError('SSH 登录失败 '+err.read(640).decode(errors='replace'))
         self.master=True
+        invoke(self.ssh+['-O','check',self.dest],timeout=8)
 
     @staticmethod
-    def read_key(host):
-        values = invoke(['ssh-keyscan','-4','-T','5','-t','ed25519',host_ip(host)],timeout=9)
+    def read_key(host, *, via=None):
+        args=['ssh-keyscan','-4','-T','5','-t','ed25519',host_ip(host)]
+        values=invoke(args,timeout=9) if via is None else via.remote(shlex.join(args),timeout=12)
         keys = {' '.join(row.split()[1:3]) for row in values.splitlines()
                 if len(row.split())==3 and row.split()[1]=='ssh-ed25519'}
         if len(keys)!=1:
-            raise RuntimeError('无法唯一确认 LubanCat SSH 主机密钥')
+            raise RuntimeError('无法唯一确认目标 SSH 主机密钥')
         return keys.pop()
 
     def command(self, script):
@@ -191,12 +211,17 @@ class Board:
     def remote(self, script, **kwargs):
         return invoke(self.command(script), **kwargs)
 
-    def upload(self):
+    def upload(self, *, ipc=False):
         path = self.remote('umask 077; mktemp -d /var/tmp/piper-install.XXXXXXXXXX')
         if not re.fullmatch(r'/var/tmp/piper-install\.[a-zA-Z0-9]{10}',path):
             raise RuntimeError('未取得有效的暂存目录')
         self.stage = path
-        self.transfer(ROOT, [p for p in deploy_files() if p.parts[0] in ('cat','deploy')])
+        if ipc:
+            paths=[Path('deploy/joystick_ipc.py'),Path('ipc/x1w_joystick_feed/x1w_joystick_feed.py'),
+                   Path('ipc/x1w_joystick_feed/x1w_joystick_feed.sh')]
+        else:
+            paths=[p for p in deploy_files() if p.parts[0] in ('cat','deploy')]
+        self.transfer(ROOT,paths)
 
     def transfer(self, root, paths, subdir=''):
         assert self.stage and subdir in ('','offline/cat','vendor')

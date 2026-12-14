@@ -41,7 +41,7 @@ import time
 
 TOPIC = '/galileo/joystick_data'                  # geometry_msgs/Twist，不是 Joy，也不是里程计
 SELF = str(Path(__file__).resolve())              # os.chdir 到临时目录之后还要能找回自己
-HOME = Path('/home/galileo')
+HOME = Path.home()  # Fixed by the installed SSH wrapper before import.
 SDK_CONFIG = HOME / 'galileo_nav_stack/install/galileo_robot_sdk/share/galileo_robot_sdk/config/galileo_robot.yaml'
 TELEMETRY = ('192.168.99.105', 7450)              # 本体 zenoh 端点；和配置不一致就拒绝启动
 PRIVATE_DOMAINS = range(80, 100)                  # 只读 SDK 的备用 domain：和 22 完全分开
@@ -99,17 +99,48 @@ class Liveness:
         return not self.timeout or time.monotonic() - self.last < self.timeout
 
 
-def read_only_sdk_config(workdir, domain, guard):
-    """把厂商配置改写成"只读副本"：禁用一切控制路径，RPC 指向本机一个没人监听的端口。"""
+def sdk_template():
+    """Read and validate the vendor configuration. Never modify its file."""
     import yaml
-    guard.bind(('127.0.0.1', 0))                  # 占住端口号但不监听：SDK 的 RPC 发不出去
-    port = guard.getsockname()[1]
     cfg = yaml.safe_load(SDK_CONFIG.read_text())
     if (cfg['server_ip'], cfg['zenoh_port']) != TELEMETRY:
         raise RuntimeError('unexpected telemetry endpoint; verify the current SDK config')
     channel, rpc = cfg['HermesMM']['channel']['backends'], cfg['HermesMM']['rpc']['backends']
     if len(channel) != 1 or channel[0]['type'] != 'zenoh' or len(rpc) != 1 or rpc[0]['type'] != 'zmq':
         raise RuntimeError('unexpected Hermes transport config')
+    if not all(isinstance(entry.get('options'), dict) for entry in (channel[0], rpc[0])):
+        raise RuntimeError('unexpected Hermes transport options')
+    return cfg, channel, rpc
+
+
+def check_environment():
+    """Check imports and SDK resources without starting ROS or opening any socket."""
+    import shutil
+    if os.environ.get('ROS_DISTRO') != 'humble' or not shutil.which('ros2'):
+        raise RuntimeError('需要 ROS 2 Humble，请检查 galileo_nav_stack/setup.bash 及 ros2 命令')
+    from rclpy.node import Node
+    from rclpy.signals import SignalHandlerOptions
+    from rclpy.qos import qos_profile_sensor_data
+    from geometry_msgs.msg import Twist
+    from ament_index_python.packages import get_package_share_directory
+    for name in ('rmw_zenoh_cpp', 'rmw_fastrtps_cpp', 'galileo_robot_sdk'):
+        share = Path(get_package_share_directory(name))
+        if not share.is_dir():
+            raise RuntimeError('缺失 ROS 2 包 ' + name)
+    launch = share / 'launch/galileo_robot_sdk.launch.py'
+    if not launch.is_file() or not SDK_CONFIG.is_file():
+        raise RuntimeError('缺少 Galileo SDK 启动文件或配置，请核对 ' + str(share) + ' 和 ' + str(SDK_CONFIG))
+    sdk_template()
+    print('x1w-joystick-env-ok', flush=True)
+    return 0
+
+
+def read_only_sdk_config(workdir, domain, guard):
+    """把厂商配置改写成"只读副本"：禁用一切控制路径，RPC 指向本机一个没人监听的端口。"""
+    import yaml
+    guard.bind(('127.0.0.1', 0))                  # 占住端口号但不监听：SDK 的 RPC 发不出去
+    port = guard.getsockname()[1]
+    cfg, channel, rpc = sdk_template()
     cfg.update(server_ip='127.0.0.1', rpc_port=port, ros_domain_id=domain,
                enable_control=False,              # 以下每一项都是"不许动机器人"的一部分
                auto_stand_up_on_start=False, idle_zero_keepalive=False,
@@ -170,11 +201,15 @@ def stream(mode, hz, domain, seconds, idle_timeout, liveness, out=sys.stdout):
         try:
             if mode == 'private':
                 for _ in range(7):
+                    if not liveness.alive():
+                        return 0
                     rclpy.spin_once(node, timeout_sec=.12)
                 if len(node.get_node_names_and_namespaces()) != 1:
                     # 这个 domain 上还有别人（上一次没退干净的 SDK / ros2 daemon）。
                     raise RuntimeError('private domain %s is already in use' % domain)
                 config = read_only_sdk_config(work, domain, guard)
+                if not liveness.alive():
+                    return 0
                 bridge = subprocess.Popen(
                     ['ros2', 'launch', 'galileo_robot_sdk', 'galileo_robot_sdk.launch.py',
                      'robot_config:=' + str(config), 'node_name:=x1w_joystick_readonly',
@@ -274,8 +309,11 @@ def main():
                         help='超过这么久没有新消息就退出（让 ARM 写 NaN，而不是保留旧值）')
     parser.add_argument('--heartbeat-timeout', type=float, default=20.,
                         help='stdin 多久没有字节就退出；0 = 关闭（手工调试用）')
+    parser.add_argument('--check', action='store_true', help='只检查 ROS 环境与 SDK，不启动节点')
     parser.add_argument('--selftest', action='store_true')
     args = parser.parse_args()
+    if args.check:
+        return check_environment()
     if args.selftest:
         return selftest()
     liveness = Liveness(args.heartbeat_timeout)

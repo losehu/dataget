@@ -42,7 +42,7 @@ ARM = ('sshfs fuse3 libusb-1.0-0 libgl1 python3-pip python3-tk python3-pil '
        'python3-pil.imagetk')
 BUILD_PYTHON = ('build-essential tk-dev libbz2-dev liblzma-dev libffi-dev libssl-dev '
                 'libsqlite3-dev libreadline-dev zlib1g-dev libgdbm-dev uuid-dev xz-utils')
-CAT = ('openssh-server python3-numpy python3-pil python3-msgpack libhdf5-103-1 '
+CAT = ('openssh-server netcat-openbsd python3-numpy python3-pil python3-msgpack libhdf5-103-1 '
        'build-essential patch librockchip-mpp-dev libjpeg-turbo8-dev libusb-1.0-0 '
        'libelf-dev libssl-dev bc flex bison v4l-utils')
 APT = ['apt-get', '-y', '--no-remove', '--no-install-recommends', '--no-upgrade']

@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from . import devices, layout, transport
+from . import devices, layout, transport, joystick
 
 PY = '/usr/bin/python3'
 USB = transport.REMOTE
@@ -53,6 +53,9 @@ def rollback_pair(perform, roles, tag, log):
                 log(role+' 已恢复受管文件和服务')
             except Exception as exc:
                 failures.append(role+' '+str(exc))
+                # The Cat network is required to recover the IPC. Preserve the
+                # other journals and relay if a dependent rollback failed.
+                break
     if failures:
         raise RuntimeError(f'回退尚未完成，保留备份 {tag}\n'+'\n'.join(failures))
 
@@ -65,7 +68,8 @@ class Session:
         layout.account(self.user,str(self.home))
         self.host = transport.host_ip(options['host'] or USB)
         self.tag = datetime.now().strftime('%Y%m%d-%H%M%S-')+secrets.token_hex(4)
-        self.board = self.preview_worker = None
+        self.board = self.ipc = self.preview_worker = None
+        self.results = []
         self.roles = []
         self.pending = False
         self.rebind = options.get('rebind', False)
@@ -77,6 +81,8 @@ class Session:
                 self.desktop = candidate
 
     def step(self, role, action, *, frames=None, **fields):
+        if role=='ipc':
+            return self.ipc_step(action,**fields)
         local = role=='arm'
         req = dict(role=role,action=action,tag=self.tag, reuse=self.rebind,
                    user=self.user if local else self.board.user,
@@ -95,10 +101,61 @@ class Session:
         self.cat_home, arch = identity
         drift=round(time.time()-float(self.board.remote('date +%s')))
         if abs(drift)>60:
-            self.log('两端系统时钟相差约 %d 分钟，请核对采集时间。未自动改动系统时钟。'%(abs(drift)//60))
+            self.log('两端系统时钟相差约 %d 分钟，部署后将按空闲状态检查授时。'%(abs(drift)//60))
         layout.account(self.board.user,self.cat_home)
         if arch not in ('aarch64','arm64'):
             raise RuntimeError('目标不是 ARM64 的 LubanCat，请核对管理地址')
+
+    def ipc_step(self, action, **fields):
+        if action=='finish':
+            return {}
+        request=dict(tag=self.tag,action=action)
+        request.update(fields)
+        # The IPC management connection is a temporary authenticated session.
+        # Only the two forced commands remain once setup is complete.
+        command='/usr/bin/python3 -I -B '+self.ipc.stage+'/deploy/joystick_ipc.py'
+        return json.loads(self.ipc.remote(command,stdin=json.dumps(request).encode(),timeout=60))
+
+    def open_ipc(self, connection):
+        self.ipc=transport.Board(connection['ipc_host'],connection['ipc_user'],
+            self.options.get('ipc_password',''),self.confirm,via=self.board,
+            source_ip=connection['cat_ip'],expected=connection.get('ipc_key'))
+        self.ipc.upload(ipc=True)
+
+    def pair_feed(self, plan):
+        self.log('检查 Cat 到工控机的专用有线网络')
+        client=self.board.remote('printf "%s" "$SSH_CONNECTION"').split()
+        if len(client)!=4:
+            raise RuntimeError('无法确认管理连接，保持原网口不变')
+        cfg=self.step('cat','joystick-network',connection=joystick.target(self.options),management=client[0])
+        self.log('核对工控机 SSH 指纹与 Galileo 手柄话题环境')
+        self.open_ipc(cfg)
+        check=self.ipc_step('check')
+        if not check.get('ready'):
+            raise RuntimeError('工控机尚未就绪')
+        cfg.update(cat_key=self.board.host_key,cat_user=self.board.user,ipc_key=self.ipc.host_key)
+        pubs=self.step('arm','joystick-keys',connection=cfg)
+        self.step('cat','joystick-relay',connection=dict(cfg,pair_id=plan['pair_id'],relay=pubs['relay']))
+        self.log('安装仅能读取手柄数据的工控机入口')
+        self.roles.insert(0,'ipc')
+        self.ipc_step('install',pub=pubs['feed'],cat_ip=cfg['cat_ip'])
+
+    def recover_ipc(self, tag, roles, *, required=False):
+        # Both local journals can still be rolled back if setup failed before
+        # the remote transaction was ever opened.
+        if self.ipc is None:
+            return
+        history=self.ipc_step('history')
+        state=dict(history).get(tag)
+        if state is None and required:
+            raise RuntimeError('工控机缺少该批次备份，拒绝回退其他节点')
+        if state not in (None,'reverted') and any(k>tag and status!='reverted' for k,status in history):
+            raise RuntimeError('工控机已有更新的手柄部署，拒绝覆盖')
+        if state not in (None,'reverted'):
+            if 'ipc' not in roles:
+                roles.insert(0,'ipc')
+        elif 'ipc' in roles:
+            roles.remove('ipc')
 
     def start(self, role):
         if role not in self.roles:
@@ -232,18 +289,42 @@ class Session:
                 raise RuntimeError('预览进程没有退出，暂不变更驱动')
             self.preview_worker=None
 
+    def common_plan(self, base):
+        pairing=bool(base and self.options.get('pair_joystick'))
+        if self.rebind:
+            pairing=False
+            base=self.previous['base']
+        if pairing:
+            joystick.target(self.options)
+        elif base:
+            current=layout.json_at(self.home/layout.DOOR/'base_velocity.json')
+            if not (current.get('source_command') or (current.get('source') or {}).get('host')):
+                raise ValueError('请在手柄设置中填写工控机连接信息')
+        return dict(arm_user=self.user,arm_home=str(self.home),arm_uid=os.getuid(),arm_gid=os.getgid(),
+                    cat_user=self.board.user,cat_home=self.cat_home,host_key=self.board.host_key,
+                    pair_id=hashlib.sha256(self.board.host_key.encode()).hexdigest()[:16],
+                    base=base,desktop=str(self.desktop),pair_joystick=pairing,rebind=self.rebind)
+
+    def supplement(self, base):
+        self.open()
+        if self.board.host_key!=transport.Board.read_key(USB):
+            raise RuntimeError('USB 目标与管理连接的主机指纹不一致')
+        plan=self.common_plan(base)
+        for role in ('arm','cat'):
+            self.start(role)
+        identities=[self.step(role,'existing')['key_digest'] for role in ('arm','cat')]
+        if identities[0]!=identities[1]:
+            raise RuntimeError('两端密钥不一致，请先进行完整安装')
+        plan.update(supplement=True,key_digest=identities[0],rebind=False)
+        return self.install(plan)
+
     def make_plan(self, arm_serial, cat_serial, assignments, base):
         live=self.inventory()
-        plan=dict(arm_user=self.user,arm_home=str(self.home),arm_uid=os.getuid(),arm_gid=os.getgid(),
-                  cat_user=self.board.user,cat_home=self.cat_home,host_key=self.board.host_key,
-                  pair_id=hashlib.sha256(self.board.host_key.encode()).hexdigest()[:16],
-                  arm_can=select(live['arm'], arm_serial, '主臂 CAN'),
-                  cat_can=select(live['cat'], cat_serial, '从臂 CAN'),
-                  rndis=select(live['rndis'],self.rndis['serial'],'USB 直连'),
-                  assignments=assignments,cameras=self.cameras,mode=self.previous['mode'],
-                  base=base, desktop=str(self.desktop),rebind=self.rebind)
-        if base and not ((self.home/'.ssh/config-x1w-base').is_file() or self.previous['base']):
-            raise ValueError('底盘数据需要工控机配对，请先配置 x1w-base，或取消勾选底盘采集')
+        plan=self.common_plan(base)
+        plan.update(arm_can=select(live['arm'],arm_serial,'主臂 CAN'),
+                    cat_can=select(live['cat'],cat_serial,'从臂 CAN'),
+                    rndis=select(live['rndis'],self.rndis['serial'],'USB 直连'),
+                    assignments=assignments,cameras=self.cameras,mode=self.previous['mode'])
         if self.rebind:
             old=self.previous
             if (plan['arm_can']['id_serial']!=old['arm_serial'] or cat_serial!=old['cat_serial']
@@ -255,27 +336,51 @@ class Session:
 
     def install(self, plan):
         self.stop_preview()
-        if not self.rebind:
+        supplement=bool(plan.get('supplement'))
+        if not self.rebind and not supplement:
             self.log('生成配对密钥，独立配置数据挂载与归档权限')
             plan.update(self.step('arm','keys',plan=plan))
+        if plan.get('pair_joystick'):
+            self.pair_feed(plan)
+        self.results=[]
         warnings=[]
         for role in ('cat','arm'):
-            self.log('安装并启动 '+('LubanCat 服务' if role=='cat' else 'ARM 采集程序和挂载服务'))
-            result=self.step(role,'apply',plan=plan)
+            self.log(('增补已有系统 ' if supplement else '安装配置 ')+role)
+            result=self.step(role,'supplement' if supplement else 'apply',plan=plan)
             warnings.extend(result['warnings'])
-        self.log('检查 USB 路由、服务、CAN 身份、挂载和三路预览')
-        self.verify()
+            if 'preempt' in result:
+                state=result['preempt']
+                self.log(state['message'])
+                (self.results if state['active'] else warnings).append(state['message'])
+        self.log('检查两端新增服务' if supplement else '检查 USB 路由、服务、CAN 身份、挂载和三路预览')
+        for result in self.verify(supplement):
+            if 'time_message' in result:
+                self.log(result['time_message'])
+                (self.results if result['time_ready'] else warnings).append(result['time_message'])
+        if plan.get('base') and not self.rebind:
+            self.log('通过隔离的 ARM 读取器检查手柄流和 50 Hz 样本')
+            try:
+                report=joystick.probe(self.home)
+                self.results.append('底盘手柄实测 %.1f Hz，收到 %d 条有效样本'%(report['hz'],report['lines']))
+            except RuntimeError as exc:
+                if plan.get('pair_joystick'):
+                    raise
+                warnings.append('沿用原手柄配置，未确认可用。'+str(exc))
+        if 'ipc' in self.roles:
+            self.ipc_step('commit')
         for role in ('cat','arm'):
             self.step(role,'commit')
         self.pending=False
         return warnings
 
-    def verify(self):
-        return [self.step(role,'verify') for role in ('cat','arm')]
+    def verify(self,supplement=False):
+        return [self.step(role,'check-features' if supplement else 'verify') for role in ('cat','arm')]
 
     def cancel(self):
         if self.pending:
             self.stop_preview()
+            if 'ipc' in self.roles:
+                self.recover_ipc(self.tag,self.roles)
             rollback_pair(self.step,self.roles,self.tag,self.log)
             self.pending=False
 
@@ -300,10 +405,20 @@ class Session:
                 raise RuntimeError('两端最新备份批次不同，未替换文件')
         if not self.confirm('撤销该批部署，并恢复两端旧文件和服务',tag):
             raise RuntimeError('已取消回退')
+        info=self.step('arm','ipc-info',tag=tag) if 'arm' in roles else None
+        if info:
+            self.log('正在核对工控机上同批次的手柄备份')
+            self.open_ipc(info)
+            self.recover_ipc(tag,roles,required=dict(local).get(tag)=='installed')
         rollback_pair(self.step,roles,tag,self.log)
         return tag
 
     def close(self):
+        for key in ('arm_password','cat_password','cat_sudo','ipc_password'):
+            self.options.pop(key,None)
+        if self.ipc:
+            self.ipc.close()
+            self.ipc=None
         if self.board:
             self.board.close()
             self.board=None

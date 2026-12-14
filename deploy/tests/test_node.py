@@ -166,7 +166,7 @@ class InstallationTests(OfflineRoot):
         link = home / layout.SHARED / 'link.key'
         self.assertEqual(link.read_bytes(), b'X' * 32)
         self.assertEqual(stat.S_IMODE(link.stat().st_mode), 0o600)
-        self.assertEqual(self.enabled, set(layout.SERVICES['arm']))
+        self.assertEqual(self.enabled, set(layout.SERVICES['arm']) | set(node.timesync.units('arm')))
         self.assertTrue(node.verify('arm', home)['verified'])
         self.assertFalse(any('home_planner' in str(c) for c in self.commands))
         self.journal.finish('installed')
@@ -238,7 +238,7 @@ class InstallationTests(OfflineRoot):
         self.assertNotIn('adapter_serials', new)
         self.assertEqual(new['cameras'][0]['serial'], self.plan['cameras'][0]['serial'])
         self.assertFalse(self.journal.meta['services'])
-        self.assertTrue(all(Path(p).name in ('config.json', 'base_velocity.json')
+        self.assertTrue(all(Path(p).name == 'config.json'
                             for p in self.journal.meta['files']))
         self.assertFalse(any(c[0] == 'systemctl' and c[1] in ('stop', 'restart') for c in self.commands))
 

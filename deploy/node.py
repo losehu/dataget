@@ -15,8 +15,8 @@ import sys
 import tempfile
 import time
 
-from . import devices, layout
-from .transaction import Journal, STATE, history
+from . import devices, layout, joystick, preempt, timesync
+from .transaction import Journal, STATE, history, sha
 
 PY = '/usr/bin/python3'
 RGB = Path('/opt/piper-cat-rgb-uvc')
@@ -30,7 +30,7 @@ def run(*cmd, timeout=100, check=True, live=False, env=None):
                             stderr=sys.stderr if live else subprocess.PIPE, env=env,
                             text=True, errors='replace')
     if check and result.returncode:
-        raise RuntimeError(f'{cmd[0]} {cmd[1]} 失败 ({result.returncode}) ' +
+        raise RuntimeError(' '.join(map(str,cmd[:2]))+f' 失败 ({result.returncode}) ' +
                            (result.stderr or result.stdout or '')[-550:])
     return (result.stdout or '').strip()
 
@@ -237,6 +237,66 @@ def check_plan(role, plan):
         raise RuntimeError('RNDIS 设备已更换，请重新发现')
 
 
+def existing_link(role, home):
+    folder = home/(layout.SHARED if role=='arm' else layout.NODE)
+    key = folder/'link.key'
+    if key.is_symlink() or not key.is_file() or key.stat().st_size!=32:
+        raise RuntimeError('找不到已配对的链路密钥，请选完整安装')
+    if not (home/layout.APP[role]/'config.json').is_file():
+        raise RuntimeError('缺少已有的采集程序，请选完整安装')
+    if role=='arm' and layout.json_at(folder/'network.json').get('connection_profile')!='usb_rndis':
+        raise RuntimeError('仅补齐模式要求原系统已经使用 USB RNDIS')
+    return key.read_bytes()
+
+
+def begin_features(journal,role,plan,files,*,link=None):
+    # Stop the timer before an in-progress adjustment. Do not enable the oneshot.
+    units=timesync.units(role)
+    saved=([timesync.CLIENT_UNIT] if role=='cat' else [])+units
+    backup_units(journal,saved)
+    if role=='arm':
+        backup_units(journal,[preempt.UNIT])
+    stop(saved)
+    files.extend(timesync.files(role,plan,link=link))
+    return units
+
+
+def feature_result(role):
+    good, text = timesync.status(role,run)
+    result = dict(time_ready=good, time_message=text)
+    if role=='arm':
+        result['preempt']=preempt.verify(path=Path)
+    return result
+
+
+def supplement(journal,role,plan,home,owner):
+    """An existing USB pair can add these features without reinstalling the capture stack."""
+    link=existing_link(role,home)
+    if sha(link)!=plan['key_digest']:
+        raise RuntimeError('已有链路密钥已变化，取消补齐')
+    files=[]
+    units=begin_features(journal,role,plan,files,link=link)
+    if role=='arm':
+        unit='/etc/systemd/system/piper-arm-preempt.service'
+        files.append((unit,layout.ROOT/'arm/system-config'/unit[1:],0o644))
+        base=home/layout.DOOR/'base_velocity.json'
+        cfg=layout.json_at(base) or json.loads(layout.render((layout.ROOT/'arm'/layout.DOOR/base.name).read_text(),plan))
+        if plan['base'] and not (home/layout.DOOR/'base_feed.py').is_file():
+            raise RuntimeError('采集程序缺少手柄读取器，请用完整安装升级')
+        journal.write(base,joystick.configure_base(cfg,plan),0o600,owner)
+    for path,value,mode in files:
+        journal.write(path,value,mode,(0,0))
+    run('systemctl','daemon-reload')
+    for unit in units:
+        run('systemctl','enable',unit)
+        run('systemctl','restart',unit)
+    result={'warnings':[]}
+    if role=='arm':
+        result['preempt']=preempt.apply(journal,run,path=Path)
+    journal.finish('applied')
+    return result
+
+
 def write_install(journal, role, plan, stage, home, owner):
     from .deps import system_files
     check_plan(role, plan)
@@ -246,22 +306,20 @@ def write_install(journal, role, plan, stage, home, owner):
         if actual != layout.build_cameras(plan['cameras'],plan['assignments']):
             raise RuntimeError('相机身份、端口或标定已变更，请重新预览')
     units = list(layout.SERVICES[role])
-    if role == 'arm' and Path('/sys/kernel/debug/sched/preempt').exists():
-        if os.access('/sys/kernel/debug/sched/preempt', os.W_OK) and 'preempt=full' not in Path('/proc/cmdline').read_text():
-            units.insert(1,'piper-arm-preempt')
     files = [*layout.system(role, plan)]
     if not plan.get('rebind'):
+        units += begin_features(journal,role,plan,files)
         files += [(path, src, mode) for path, (src, mode) in system_files(role, stage).items()]
     if plan.get('rebind'):
-        # Only change camera identities and the optional base feed on a bound pair.
+        # Only change camera identities on a bound pair.
         files = []
         units = ['piper-cat-rgb-uvc','piper-cat-video'] if role == 'cat' else []
     backup_units(journal, units)
     stop(units)
     for path, value, mode in files:
-        journal.write(path, value, mode)
+        journal.write(path, value, mode, (0,0))
     for path, value, mode in layout.application(role, plan, home, stage):
-        if plan.get('rebind') and path.name not in ('config.json','base_velocity.json'):
+        if plan.get('rebind') and path.name != 'config.json':
             continue
         journal.write(path, value, mode, owner)
     if not plan.get('rebind'):
@@ -304,22 +362,17 @@ def write_install(journal, role, plan, stage, home, owner):
         run(PY, RGB/'camera_bindings.py', 'register', state,
             '--config', home/layout.NODE/'config.json', live=True)
     run('systemctl', 'daemon-reload')
-    warnings = []
     for unit in units:
         run('systemctl','enable',unit)
-        try:
-            run('systemctl','restart',unit,timeout=115)
-        except RuntimeError:
-            if unit!='piper-arm-preempt':
-                raise
-            warnings.append('内核未允许动态切换抢占模式，请核对 Secure Boot / preempt=full')
-    if role == 'arm' and 'preempt=full' not in Path('/proc/cmdline').read_text() and not active('piper-arm-preempt'):
-        warnings.append('未确认内核全抢占模式，投入使用前请检查实时调度')
+        run('systemctl','restart',unit,timeout=115)
+    result={'warnings':[]}
+    if role=='arm' and not plan.get('rebind'):
+        result['preempt']=preempt.apply(journal,run,path=Path)
     journal.finish('applied')
-    return dict(warnings=warnings)
+    return result
 
 
-def verify(role, home):
+def verify(role, home, *, features=False):
     required = [u for u in layout.SERVICES[role] if u != 'piper-leader-can-up']
     if role == 'arm' and run('systemctl','show','-p','Result','--value','piper-leader-can-up') != 'success':
         raise RuntimeError('主臂 CAN 接口初始化失败')
@@ -351,11 +404,12 @@ try:
 finally:
     cam.close()"""
         run('runuser','-u',home.name,'--',exe,'-B','-c',script,directory,timeout=32)
-    return dict(services=list(required), verified=True)
+    return dict(services=list(required), verified=True, **(feature_result(role) if features else {}))
 
 
 def undo(journal):
     journal.precheck()
+    preempt.precheck(journal,path=Path)
     end_preview(journal)
     units = journal.meta['services']
     # Never stop the USB gadget that carries our management connection.
@@ -364,15 +418,25 @@ def undo(journal):
     for unit in affected:
         if not units[unit]['enabled']:
             run('systemctl','disable',unit,check=False)
+    joystick.undo_network(journal,run)
     journal.restore()
+    # A boot menu failure must not suppress unrelated service recovery.
+    boot_error = None
+    try:
+        preempt.after_restore(journal,run,path=Path)
+    except Exception as exc:
+        boot_error = exc
     run('systemctl','daemon-reload')
     run('udevadm','control','--reload-rules')
     run('nmcli','connection','reload',check=False)
+    joystick.undo_network(journal,run,restored=True)
     for unit in sorted(affected,key=lambda u: (u=='piper-cat-video', u=='piper-cat-node')):
         if units[unit]['enabled']:
             run('systemctl','enable',unit)
         if units[unit]['active']:
             run('systemctl','start',unit)
+    if boot_error:
+        raise RuntimeError('内核设置回退未完成，请勿重启，修复后重试。'+str(boot_error)) from boot_error
     journal.finish('reverted')
     return dict(reverted=True)
 
@@ -389,7 +453,12 @@ def execute(req):
     if action == 'history':
         return history()
     if action == 'verify':
-        return verify(role, home)
+        return verify(role,home,features=not req.get('reuse'))
+    if action=='ipc-info' and role=='arm':
+        return Journal(req['tag']).meta.get('ipc')
+    if action=='check-features':
+        idle(role,home)
+        return feature_result(role)
     if action not in ('stop-preview','finish','precheck','commit'):
         idle(role,home)
     state = Journal(req['tag'], create=action in ('network','prepare','keys','reuse','begin'))
@@ -405,6 +474,7 @@ def execute(req):
     if action == 'precheck':
         idle(role,home)
         state.precheck()
+        preempt.precheck(state,path=Path)
         return {}
     if action == 'rollback':
         return undo(state)
@@ -416,6 +486,20 @@ def execute(req):
         return {}
     if state.meta['status'] not in ('preparing','applied'):
         raise RuntimeError('此部署批次已结束')
+    if action=='existing':
+        return {'key_digest':sha(existing_link(role,home))}
+    if action=='joystick-network' and role=='cat':
+        if not os.access('/usr/bin/nc',os.X_OK):
+            raise RuntimeError('请先安装 Cat 的 netcat-openbsd，或使用完整安装')
+        return joystick.configure_network(state,req['connection'],req.get('management'),run)
+    if action=='joystick-keys' and role=='arm':
+        keys=joystick.arm_install(state,home,owner,req['connection'],run,owner_dir)
+        state.meta['ipc']=dict(joystick.target(req['connection']),ipc_key=req['connection']['ipc_key'])
+        state.save()
+        return keys
+    if action=='joystick-relay' and role=='cat':
+        joystick.relay_authorization(state,home,owner,req['connection'],owner_dir)
+        return {}
     if action == 'network':
         for name in ('nmcli','ip','udevadm'):
             if not shutil.which(name):
@@ -427,10 +511,12 @@ def execute(req):
         stage.mkdir(mode=0o700,exist_ok=True)
         layout.stage_sources(role,stage)
         return devices.scan()
-    if action in ('keys','apply'):
+    if action in ('keys','apply','supplement'):
         if (plan[role+'_user'] != user or plan[role+'_home'] != str(home)
                 or not re.fullmatch('[a-f0-9]{16}',plan['pair_id'])):
             raise ValueError('安装账户或设备配对信息不符')
+        if action=='supplement':
+            return supplement(state,role,plan,home,owner)
         if action=='keys' and role=='arm':
             return keys(state,plan,home,owner)
         if action=='apply':

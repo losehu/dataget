@@ -12,11 +12,12 @@ from tkinter import ttk, messagebox, filedialog
 
 from PIL import Image, ImageTk
 
-from . import devices, session
+from . import devices, session, joystick, layout, preempt
 
 BG, PANEL, FIELD = '#0d1726', '#182739', '#24384d'
 TEXT, SUB, GOOD, BLUE = '#f1f6fa', '#abc0d4', '#60e6be', '#3065dc'
 FONT = 'Noto Sans CJK SC'
+MODES = ('完整安装', '仅补齐手柄、实时内核和对时', '仅重新分配相机')
 VIEWS = ('腕部相机','左上视角','右上视角')
 RESAMPLE = getattr(Image,'Resampling', Image).LANCZOS
 
@@ -67,6 +68,15 @@ class Wizard:
             vendor=options.vendor,offline_dir=options.offline_dir,usb='').items()}
         self.rebind=tk.BooleanVar(value=options.rebind)
         self.base=tk.BooleanVar(value=self.previous['base'])
+        self.mode=tk.StringVar(value=MODES[2] if options.rebind else MODES[int(bool(getattr(options,'supplement',False)))])
+        home=Path.home()
+        self.has_feed=any(p.is_file() for p in (home/joystick.MANAGED/'ssh_config',home/'.ssh/config-x1w-base'))
+        self.pair=tk.BooleanVar(value=not self.has_feed)
+        self.pair_confirmed=False
+        stored=layout.json_at(home/joystick.MANAGED/'connection.json')
+        for name,value in [('ipc_host',joystick.DEFAULT_HOST),('ipc_user','galileo'),
+                           ('ipc_cidr',joystick.DEFAULT_CIDR),('ipc_interface',''),('ipc_password','')]:
+            self.vars[name]=tk.StringVar(value=stored.get(name,value) if name!='ipc_password' else '')
         self.status=tk.StringVar(value='等待连接')
         self.log_text=tk.StringVar(value='准备好 USB 3 数据线、两端的 USB-CAN 和三台 D435i。')
         self.top=tk.Frame(root,bg=BG)
@@ -149,12 +159,78 @@ class Wizard:
         label(self.body,'离线包留空时由 ARM 联网下载，Cat 无需公网。首次部署会安装软件包并编译驱动。',
               9,SUB).pack(fill='x',padx=20,pady=5)
         row=self.row()
-        self.check(row,'仅重新分配已部署相机，跳过环境安装',self.rebind)
-        self.check(row,'采集底盘手柄指令（已配对工控机）',self.base)
+        label(row,'部署内容',10,SUB,width=15).pack(side='left')
+        mode=choice(row,self.mode,MODES,26)
+        mode.pack(side='left',padx=(0,10))
+        mode.bind('<<ComboboxSelected>>',lambda e:self.set_mode())
+        self.check(row,'采集底盘手柄指令',self.base)
+        button(row,'工控机设置',self.ipc_settings).pack(side='right')
+        self.set_mode()
         row=self.row()
         button(row,'查看部署日志',self.display_log).pack(side='left')
         button(row,'制作离线包',self.bundle).pack(side='left',padx=8)
+        button(row,'实时内核状态',self.kernel_info).pack(side='left')
         self.probe()
+
+    def set_mode(self):
+        self.rebind.set(self.mode.get()==MODES[2])
+        if self.step==0:
+            self.action.configure(text=('连接并准备环境','应用增补配置','连接并预览')[MODES.index(self.mode.get())])
+
+    def kernel_info(self):
+        info=preempt.verify()
+        secure={True:'已开',False:'已关',None:'当前用户无法读取'}[info['secure_boot']]
+        messagebox.showinfo('当前 ARM 内核','Secure Boot '+secure+'    lockdown '+info['lockdown']+
+                            '\n\n'+info['message'],parent=self.root)
+
+    def ipc_settings(self):
+        if self.busy:
+            return False
+        dialog=tk.Toplevel(self.root)
+        dialog.title('底盘手柄 · 工控机设置')
+        dialog.configure(bg=PANEL)
+        dialog.transient(self.root)
+        dialog.resizable(False,False)
+        label(dialog,'ARM  →  LubanCat 有线口  →  X1W 工控机',13,TEXT,True).pack(anchor='w',padx=18,pady=12)
+        fields={}
+        for title,key in [('工控机地址','ipc_host'),('工控机用户','ipc_user'),('工控机 SSH 密码','ipc_password'),
+                          ('Cat 有线地址 / 前缀','ipc_cidr'),('Cat 网口（可留空）','ipc_interface')]:
+            row=tk.Frame(dialog,bg=PANEL)
+            row.pack(fill='x',padx=18,pady=3)
+            fields[key]=tk.StringVar(value=self.vars[key].get())
+            label(row,title,10,SUB,width=20).pack(side='left')
+            tk.Entry(row,textvariable=fields[key],font=(FONT,10),fg=TEXT,bg=FIELD,width=29,
+                     insertbackground=TEXT,relief='flat',show='●' if key=='ipc_password' else '').pack(
+                         side='left',ipady=5)
+        label(dialog,'支持普通 SSH 用户或密钥。密码仅用于本次安装或回退。\n只订阅手柄话题，底盘实测速度不在此数据流中。',
+              9,SUB,justify='left').pack(anchor='w',padx=18,pady=8)
+        pair=tk.BooleanVar(value=self.pair.get())
+        if self.has_feed:
+            row=tk.Frame(dialog,bg=PANEL)
+            row.pack(fill='x',padx=18,pady=4)
+            self.check(row,'重新部署工控机手柄源（取消勾选则沿用现有配对）',pair)
+        saved=[]
+        def save():
+            try:
+                if pair.get():
+                    joystick.target({k:v.get() for k,v in fields.items()})
+            except ValueError as e:
+                messagebox.showwarning('手柄设置',str(e),parent=dialog)
+                return
+            for key,value in fields.items():
+                self.vars[key].set(value.get())
+            self.pair.set(pair.get())
+            self.pair_confirmed=True
+            self.base.set(True)
+            saved.append(True)
+            dialog.destroy()
+        row=tk.Frame(dialog,bg=PANEL)
+        row.pack(fill='x',padx=18,pady=12)
+        button(row,'确认手柄设置',save,True).pack(side='right')
+        button(row,'取消',dialog.destroy).pack(side='right',padx=8)
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        return bool(saved)
 
     def probe(self):
         try:
@@ -203,7 +279,7 @@ class Wizard:
                     name,fingerprint,done,result=value
                     try:
                         result.append(messagebox.askyesno('确认目标',name+'\n\n'+fingerprint+
-                            ('\n\n请核对 Cat 的 SSH 主机指纹后再继续。' if fingerprint.startswith('SHA256:') else ''),
+                            ('\n\n请核对目标机器的 SSH 主机指纹后再继续。' if fingerprint.startswith('SHA256:') else ''),
                             parent=self.root))
                     finally:
                         done.set()
@@ -224,8 +300,10 @@ class Wizard:
                 for card in self.view_cards:
                     self.draw(card)
         finally:
-            if self.root.winfo_exists():
+            try:
                 self.root.after(75,self.pump)
+            except tk.TclError:
+                pass  # A completion callback has closed the last window.
 
     def unlock(self):
         self.busy=False
@@ -360,15 +438,28 @@ class Wizard:
     def login(self,rollback=False):
         if self.busy:
             return
+        supplement=self.mode.get()==MODES[1]
+        if not rollback and not self.rebind.get() and self.base.get() and self.pair.get() and not self.pair_confirmed:
+            if not self.ipc_settings():
+                return
         opts={k:v.get() for k,v in self.vars.items()}
+        opts['base']=self.previous['base'] if self.rebind.get() else self.base.get()
+        opts['pair_joystick']=self.base.get() and self.pair.get()
+        opts['supplement']=supplement
         opts['usb']=self.usbs.get(opts['usb'],'')
         opts['rebind']=self.rebind.get()
-        if opts['offline_dir'] and opts['vendor']:
+        if not rollback and self.mode.get()==MODES[0] and opts['offline_dir'] and opts['vendor']:
             messagebox.showerror('目录冲突','使用离线包时，厂商 deb 应已包含在包内，请清空厂商目录。')
             return
+        detail='继续将允许调整专用网口及服务，可能中断阻尼保持。安装过程不会启动跟随或回位。'
+        if not rollback and not opts['rebind']:
+            detail+='\n将以 ARM 为时间参考，在空闲时校准 Cat。必要时为 ARM 准备系统启动参数，不会自动重启。'
+            if supplement:
+                detail+='\n增补模式不重装相机、CAN 和采集程序。'
+            if self.previous['base'] and not opts['base']:
+                detail+='\n本次未勾选手柄采集，现有手柄采集将关闭。'
         if not messagebox.askokcancel('部署前确认',
-                '请退出采集窗口，等待归档结束。确认现场无人操作，机械臂已断电或可靠支撑。\n\n'
-                '继续将允许调整专用网口及服务，可能中断阻尼保持。安装过程不会启动跟随或回位。'):
+                '请退出采集窗口，等待归档结束。确认现场无人操作，机械臂已断电或可靠支撑。\n\n'+detail):
             return
         def connect():
             if self.job:
@@ -378,18 +469,25 @@ class Wizard:
             def start():
                 if rollback:
                     return self.job.rollback()
+                if supplement:
+                    return self.job.supplement(opts['base'])
                 self.job.connect()
                 return self.job.prepare()
             return self.guarded(start)
         def done(value):
-            for key in ('arm_password','cat_password','cat_sudo'):
+            self.pair_confirmed=False
+            for key in ('arm_password','cat_password','cat_sudo','ipc_password'):
                 self.vars[key].set('')
             if rollback:
                 self.log('已恢复 '+value+' 之前的受管文件与服务')
                 self.status.set('回退完成')
+                self.job.close()
+                self.job=None
+            elif supplement:
+                self.finished(value)
             else:
                 self.show_devices(value)
-        self.work('正在回退' if rollback else '正在准备两端环境',connect,done)
+        self.work('正在回退' if rollback else ('正在补齐三项' if supplement else '正在准备两端环境'),connect,done)
 
     def guarded(self,operation):
         try:
@@ -417,7 +515,7 @@ class Wizard:
             adapters=[m.get(v.get()) for v,m in self.can.values()]
             if not all(adapters):
                 raise ValueError('请选择主、从臂的 USB-CAN 适配器')
-            base=self.base.get()
+            base=self.job.options.get('base',self.base.get())
         except ValueError as exc:
             messagebox.showwarning('请核对设备',str(exc))
             return
@@ -432,23 +530,25 @@ class Wizard:
 
     def finished(self,warnings):
         # Desktop launchers are narrowly scoped to the files this job generated.
-        if not self.rebind.get():
+        extra=self.job.options.get('supplement',False)
+        if not self.job.rebind and not extra:
             for name in ('PiPER-部署助手.desktop','Piper-LubanCat-开门版.desktop','MIT调参.desktop'):
                 try:
                     subprocess.run(['gio','set',str(self.job.desktop/name),'metadata::trusted','true'],
                                    capture_output=True,timeout=2)
                 except (OSError,subprocess.TimeoutExpired):
                     pass
-        self.page(2,'03    双端部署已完成','完成','查看日志')
-        self.status.set('服务已启动，未启动机械臂')
-        for text in ('USB RNDIS 直连与设备身份','主从臂 CAN 接口检查','三路相机预览和视角绑定','SSHFS 采集目录'):
-            label(self.body,'✓   '+text,12,GOOD,True).pack(fill='x',padx=24,pady=8)
-        label(self.body,'请从 ARM 桌面打开开门版采集程序。跟随仍需操作员手动启动。',11).pack(
-            fill='x',padx=24,pady=12)
-        label(self.body,'备份编号  '+self.job.tag,10,SUB).pack(fill='x',padx=24)
+        self.page(2,('增补配置' if extra else '03    双端部署')+('已完成，有待确认项' if warnings else '已完成'),'完成','查看日志')
+        self.status.set('未启动机械臂')
+        items=[] if extra else ['USB RNDIS 与 CAN 身份','三路相机预览、视角和 SSHFS 数据目录']
+        for text in items+self.job.results:
+            label(self.body,'✓   '+text,10,GOOD,True).pack(fill='x',padx=24,pady=3)
+        label(self.body,'备份编号  '+self.job.tag,10,SUB).pack(fill='x',padx=24,pady=6)
         for warning in warnings:
-            label(self.body,warning,10,'#ffc45a').pack(fill='x',padx=24,pady=3)
-        self.log('建议在安全停放后重启一次新设备，让系统级调度配置完整生效。')
+            self.log(warning)
+            label(self.body,'△   '+warning[:160],10,'#ffc45a',wraplength=820,justify='left').pack(fill='x',padx=24,pady=2)
+        self.log('所有警告均可在日志查看。若提示需要重启，请安全停机后手动重启，再点“实时内核状态”。')
+        self.job.close()
 
     def advance(self):
         if self.step==0:
@@ -493,7 +593,9 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--offline-dir',default='')
     parser.add_argument('--vendor',default='')
-    parser.add_argument('--rebind',action='store_true')
+    mode=parser.add_mutually_exclusive_group()
+    mode.add_argument('--rebind',action='store_true')
+    mode.add_argument('--supplement',action='store_true')
     root=tk.Tk()
     Wizard(root,parser.parse_args())
     root.mainloop()

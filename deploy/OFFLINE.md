@@ -110,3 +110,9 @@ sudo /usr/bin/python3 -m deploy.deps prepare --role arm --user arm --home /home/
 - RealSense SDK 和 UVC 上游源码的预期摘要固定在仓库中。ARM wheel 由 pip 按固定版本要求解析，CPython 源码默认从 python.org 经 HTTPS 下载。若另有经核验的 CPython 源码 SHA256，可在制包或联网准备进程中设置 `PIPER_PYTHON_SHA256`。默认仓库没有为每个 ARM wheel 和 CPython 压缩包预置独立摘要。
 - 离线安装检查角色、系统版本、架构、内核、文件集合和每个文件的 SHA256，拒绝符号链接。ARM 还会核对 `requirements.txt`。离线模式不运行 APT 更新，禁用 APT 网络源和 pip 索引，缺少驱动源文件会直接终止。
 - 文件摘要只能检测相对于清单的变化。为防止整个介质及清单一并被替换，请从独立可信渠道核对制包机保存的摘要，并使用 `--manifest-sha256`。仓库源码和安装介质都必须来自可信来源。
+
+## 五、补齐三项时的离线条件
+
+- 已配对的 USB 设备可执行 `./install.sh --supplement`。已有采集环境时直接使用两端本地程序。仅补齐不会下载系统包。
+- 新版 Cat 依赖清单包含 `netcat-openbsd`，新配对工控机时要使用它。请重新制作旧版离线包。工控机数据源脚本随安装包提供，工控机需已有 SSH、ROS 2 Humble、Galileo 导航环境和厂商 SDK。配对通过现场局域网完成。
+- 对时使用系统 Python 3 和 systemd，无需公网时间服务器。请预先校准 ARM。开启 Secure Boot 的机器使用已有 Ubuntu 内核和 GRUB 工具，不随包提供替换内核或签名密钥。

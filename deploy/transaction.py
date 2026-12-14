@@ -103,13 +103,19 @@ class Journal:
         if p.exists() and p.read_bytes() == payload and stat.S_IMODE(p.stat().st_mode) == mode:
             if not owner or (p.stat().st_uid, p.stat().st_gid) == owner:
                 return
-        item['installed'] = sha(payload)
+        # An interrupted second write (relay, then storage/archive keys) may
+        # leave either version on disk. Keep the last committed hash until rename.
+        item['pending'] = sha(payload)
         self.save()
         atomic(p, payload, mode, owner)
+        item['installed'] = item.pop('pending')
+        self.save()
 
     def precheck(self):
         # Do not overwrite files added by another process (especially SSH keys).
         for path, item in self.meta['files'].items():
+            if not any(k in item for k in ('installed', 'pending', 'generated')):
+                continue
             p = Path(path)
             if p.is_symlink() or p.parent.resolve() != p.parent:
                 raise RuntimeError('回退路径已变化 ' + path)
@@ -118,17 +124,19 @@ class Journal:
             if not p.exists() and item.get('backup') and p.name == 'authorized_keys':
                 raise RuntimeError('授权文件已被移除，未恢复旧授权 ' + path)
             if (p.exists() and p.name == 'authorized_keys'
-                    and sha(p.read_bytes()) not in (item.get('installed'), item.get('digest'))):
+                    and sha(p.read_bytes()) not in (item.get('installed'), item.get('pending'), item.get('digest'))):
                 raise RuntimeError('授权文件已被其他程序更改，请先核对 ' + path)
 
     def restore(self):
         self.precheck()
         for path, item in reversed(list(self.meta['files'].items())):
+            if not any(k in item for k in ('installed', 'pending', 'generated')):
+                continue
             p = Path(path)
             if item['backup']:
                 backup = self.folder / item['backup']
                 atomic(p, backup, item['mode'], (item['uid'], item['gid']))
-            elif 'installed' in item or item.get('generated'):
+            else:
                 p.unlink(missing_ok=True)
 
     def finish(self, status):
