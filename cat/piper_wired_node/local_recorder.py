@@ -16,6 +16,10 @@ DATA=Path('/home/cat/Piper网线遥操数据')
 class Samples:
     def __init__(self,diagnostic=False):
         self.history=deque(maxlen=1000);self.lock=threading.Lock();self.episode=None
+        # 活样本计数：START 带来的历史是在 episode 挂上之前灌进来的，所以用
+        # episode 是否已设置就能把「历史」和「录制开始后真正送达的样本」分开。
+        # recorder 用它判断录制是不是才刚起步，别把启动过程当质量事故。
+        self.live=0;self.live_from=None
         self.diagnostic=diagnostic
     def add(self,sample):
         result=dict(sample)
@@ -27,8 +31,20 @@ class Samples:
         if not self.diagnostic and not np.isfinite(result['leader_times']).all():raise ValueError('Invalid leader timestamps')
         if not np.isfinite([result['t'],result['t_send']]).all():raise ValueError('Invalid sample time')
         with self.lock:
-            if self.history and result['t']<=self.history[-1]['t']:raise ValueError('Control samples must remain ordered')
+            if self.history and result['t']<=self.history[-1]['t']:
+                # 幂等：时间戳和历史里某条完全相同 = 同一条样本被重复送达，静默跳过。
+                # 必须在下面的 append_raw 之前判掉，否则重复的会被写进数据集。
+                # 真正的乱序（比最后一条早、又不在历史里）仍然是错误。
+                for known in reversed(self.history):
+                    if known['t']==result['t']:return
+                    if known['t']<result['t']:break
+                raise ValueError('Control samples must remain ordered')
             self.history.append(result)
+            if self.episode is not None:
+                self.live+=1
+                # 第一条活样本的发出时刻。录制刚开始的那几帧图像可能拍在它之前，
+                # 那几帧按定义就配不到活样本，recorder 用它来跳过而不是作废整条。
+                if self.live_from is None:self.live_from=result['t_send']
             episode=self.episode
         if episode and result['t']>=episode.started:episode.append_raw(result)
     def sample_before(self,stamp):
@@ -37,6 +53,13 @@ class Samples:
         if sample is None:raise RuntimeError('缺少图像之前的真实控制样本')
         return sample
     def request_stop(self,reason):
+        """只有致命故障才调这里：RECORDER_STOP 会让 wired_node 锁停从臂（阻尼）。
+
+        数据质量问题（样本偏旧、控制间隔异常、帧数不足、对齐跳号）不要走这里，
+        用 recorder.QualityAbort 作废这条 episode 就够了——数据质量和运行安全是
+        两件事。链路真断了有 Cat 自己的看门狗兜底（WIFI_TIMING 的 peer_lease
+        0.30 s / control_lease 0.35 s），不需要靠录制质检来保安全。
+        """
         if self.diagnostic:return
         try:local_event(dict(type='RECORDER_STOP',reason=str(reason)[:1000]))
         except OSError:pass  # The independent CAN watchdog also checks the peer lease.
@@ -89,10 +112,12 @@ class LocalRecorder:
                 else:raise ValueError('Unknown recording command')
             else:raise ValueError('Unknown recording request')
     def fail(self,error):
+        # 录制控制通道（和预览共用的那条 TCP）出问题：作废这条 episode，但不停机械臂。
+        # 跟随走的是另一条 UDP 链路；空口真断了，peer_lease / control_lease 看门狗会先
+        # 一步锁停从臂，不该让「录制那条连接掉了」自己去停。
         self.error=str(error)
         if self.episode and not self.episode.done.is_set():
-            self.episode.finish(self.error)
-            if self.samples:self.samples.request_stop(self.error)
+            self.episode.finish(self.error,quality_only=True)
     def status(self):
         with self.lock:
             episode=self.episode
@@ -100,7 +125,8 @@ class LocalRecorder:
             done=episode.done.is_set()
             if done and self.report is None:
                 self.report=dict(path=episode.path,frames=episode.frames,error=episode.error,quality=episode.quality,
-                                 started=episode.started,recording_host='cat')
+                                 started=episode.started,recording_host='cat',
+                                 quality_only=bool(getattr(episode,'quality_only',False)))
                 self.report_path=Path(episode.path).with_suffix('.status.json')
                 temp=self.report_path.with_suffix('.tmp')
                 temp.write_text(json.dumps(self.report,ensure_ascii=False,allow_nan=False)+'\n');temp.replace(self.report_path)

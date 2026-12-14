@@ -1,0 +1,3 @@
+# LubanCat 只有这一块无线网卡（M.2 E-key 或 USB），统一改名 piperwifi0，
+# 和 network.json / transport_profiles.py 的 wifi 连接方式对上。
+SUBSYSTEM=="net", ACTION=="add", ENV{DEVTYPE}=="wlan", KERNEL=="wlan*|wlx*|wlp*", NAME="piperwifi0"

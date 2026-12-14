@@ -11,10 +11,16 @@ from wired_client import get_link
 from camera_modes import mode_request
 from jpeg_frame import EncodedFrame, jpeg_dimensions
 from wired_common import assert_wired, finite_number
+from transport_profiles import reduced_bandwidth, timing as link_timing
 
 
 CAPTURE_MAX_AGE = .2
 CAPTURE_REFRESH_TIMEOUT = .060
+
+
+def network_slack(link):
+    """Extra allowance only for time spent crossing the ARM<->LubanCat link (0 on wired)."""
+    return link_timing(link.cfg.get('connection_profile', 'ethernet'))['network_slack']
 
 
 class Cameras:
@@ -56,11 +62,20 @@ class Cameras:
             stream_cfg=link.cfg
             assert_wired(stream_cfg)
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            if self.cfg.get('record_on_nvidia') and link.cfg.get('connection_profile')=='usb_rndis':
+            if self.cfg.get('record_on_nvidia') and reduced_bandwidth(link.cfg.get('connection_profile')):
                 self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,65536)
             self.socket.settimeout(2)
             self.socket.bind((stream_cfg['local_ip'], 0))
             self.socket.connect((stream_cfg['peer_ip'], link.cfg['video_port']))
+            if link_timing(link.cfg.get('connection_profile','ethernet'))['record_channel_priority']:
+                # ARM→Cat 方向这条 TCP 只跑录制控制样本：每 8 ms 几百字节。有线往返不到 1 ms，
+                # 下面两件事都看不见；WiFi 上它们各自会变成实打实的空洞：
+                #   Nagle 会把这包压到上一包的 ACK 回来才发，叠加对端延迟 ACK 是 40 ms 级停顿；
+                #   不标 DSCP 的报文落在 WMM 尽力而为队列，和后台流量一起排队。
+                # 标 0xB8（DSCP EF），和跟随指令的 UDP 同级。TOS 是发送方各自设的：反向的
+                # 预览图由 Cat 在 preview_service.py 标 0x20（CS1 后台），不受这里影响。
+                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.socket.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
             nonce=self.exact(32);self.nonce=nonce
             self.socket.sendall(hmac.digest(link.key, b'video-auth'+nonce, 'sha256'))
             self.socket.sendall(mode_request(self.cfg,link.key,nonce))
@@ -83,7 +98,7 @@ class Cameras:
                                 or header.get('capture_height')!=height or header.get('capture_fps')!=self.cfg['fps']):
                             raise ValueError('预览对应的原始采集模式不符')
                     dimension_ok=(header['width'],header['height'],header.get('jpeg_quality'))==(width,height,95)
-                    if self.cfg.get('record_on_nvidia') and link.cfg.get('connection_profile')=='usb_rndis':
+                    if self.cfg.get('record_on_nvidia') and reduced_bandwidth(link.cfg.get('connection_profile')):
                         dimension_ok=(header['width'],header['height'],header.get('jpeg_quality'))==(480,height*480//width,75)
                     if (header['serial'] != camera['serial'] or not dimension_ok or header['format'] != 'JPEG'
                             or not 1 <= header['size'] <= width*height*4):
@@ -98,8 +113,9 @@ class Cameras:
                     raise RuntimeError(header['error'])
                 arrival = time.monotonic()
                 stamp = link.clock.local(header['t'])
+                slack = network_slack(link)
                 valid = (link.healthy() and (header['flags'] & 0xE000) == 0x2000
-                         and -.005 <= arrival-stamp <= .2)
+                         and -.005-(link.max_uncertainty if slack else 0) <= arrival-stamp <= .2+slack)
                 if jpeg_dimensions(raw) != (header['width'], header['height']):
                     raise ValueError('JPEG 尺寸不符')
                 item = EncodedFrame({'t': stamp, 'arrival_t': arrival, 'clock_valid': valid,
@@ -127,7 +143,8 @@ class Cameras:
             raise RuntimeError('有线摄像头: '+str(self.errors))
         with self.lock:
             result = {name: values[-1] for name, values in self.buffers.items() if values}
-        if len(result) != len(self.cfg['cameras']) or any(time.monotonic()-f['arrival_t'] > .2 for f in result.values()):
+        limit = .2 + network_slack(get_link())
+        if len(result) != len(self.cfg['cameras']) or any(time.monotonic()-f['arrival_t'] > limit for f in result.values()):
             raise RuntimeError('等待 %d 台远程相机 / 有线视频超时' % len(self.cfg['cameras']))
         if any(not f['clock_valid'] for f in result.values()):
             raise RuntimeError('有线时钟不稳定或帧时间戳异常，禁止采集')
@@ -141,6 +158,7 @@ class Cameras:
         if not self.cfg.get('record_on_nvidia'):
             return self.latest()
         link = get_link()
+        slack = network_slack(link)  # status rides the link; Cat-local frame ages stay at CAPTURE_MAX_AGE
         deadline = time.monotonic() + (CAPTURE_REFRESH_TIMEOUT if wait_for_refresh else 0)
         while True:
             status = link.last_status.get('acquisition') or {}
@@ -150,7 +168,7 @@ class Cameras:
             stamp = status.get('t')
             if status.get('error'):
                 raise RuntimeError('LubanCat 相机采集端异常：' + str(status['error']))
-            if not finite_number(stamp) or now - link.clock.local(stamp) > CAPTURE_MAX_AGE:
+            if not finite_number(stamp) or now - link.clock.local(stamp) > CAPTURE_MAX_AGE + slack:
                 raise RuntimeError('LubanCat 本地采集状态心跳中断')
             if any(status.get(key) != self.cfg[key] for key in ('width', 'height', 'fps')):
                 raise RuntimeError('LubanCat 本地采集模式不匹配')
@@ -165,9 +183,9 @@ class Cameras:
                 if not finite_number(arrival) or not 0 <= stamp - arrival <= CAPTURE_MAX_AGE:
                     raise RuntimeError('LubanCat 本地相机采集端心跳异常：' + name)
                 age = now - link.clock.local(arrival)
-                if age > CAPTURE_MAX_AGE + CAPTURE_REFRESH_TIMEOUT:
+                if age > CAPTURE_MAX_AGE + slack + CAPTURE_REFRESH_TIMEOUT:
                     raise RuntimeError('LubanCat 本地相机采集心跳超时：%s（%.0f ms）' % (name, age * 1000))
-                if age > CAPTURE_MAX_AGE:
+                if age > CAPTURE_MAX_AGE + slack:
                     delayed.append('%s（%.0f ms）' % (name, age * 1000))
             if not delayed:
                 return frames

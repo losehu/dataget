@@ -486,7 +486,7 @@ class App:
             if idx is not None:
                 entry=next(e for e in self.library.data['episodes'] if e['id']==idx)
                 entry.update(status='cancelled',error=str(error))
-                try:self.library.save()
+                try:self.library.save(entry)
                 except (RuntimeError,OSError):pass
             self.status.set('未开始录制：'+str(error))
             return
@@ -572,7 +572,7 @@ class App:
                                             text='跟随中' if self.control.ready else ('准备/回位中…' if active else '回位并启动跟随'))
                 self.follow_status.set(('跟随中 · 主臂静默，追到最后位置后保持；在线检查正常'
                                         if self.control.leader_holding else '跟随中 · ARM → %s → LubanCat · 120 Hz' % transport_label())
-                                       if self.control.ready else (self.control.phase if active else '已停止：' + (self.control.error or '操作员停止')))
+                                       if self.control.ready else (self.control.phase if active else '已停止：' + (self.control.error or '操作员停止（没有记录到其它原因）')))
                 if self.control.ready and self.saved_control is not self.control:
                     self.cfg['leader_gripper_closed_raw'] = self.control.initial_gripper_raw
                     self.config_path.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2) + '\n')

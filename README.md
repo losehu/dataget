@@ -11,9 +11,10 @@ ARM 主机 (x86_64, Ubuntu 24.04/6.8)        LubanCat (RK3588, Ubuntu 22.04, 6.1
 ├─ /mnt/piper_cat (sshfs) ← 录制写入       ├─ recorder.py        HDF5 落盘到 eMMC
 └─ piperusb0 192.168.56.100 ── USB ──→     └─ usb0 192.168.56.1 (dwc3 gadget, RNDIS)
                               或网线 ──→      eth1 192.168.1.3  (ARM 侧 eno1 192.168.1.1)
+piperap0 192.168.57.1 ── WiFi 热点 ──→       piperwifi0 192.168.57.2（见四-8）
 ```
 
-两条链路只能二选一，由两端配置里的 `connection_profile` 指定（`usb_rndis` / `ethernet`），
+三条链路只能选一条，由两端配置里的 `connection_profile` 指定（`usb_rndis` / `ethernet` / `wifi`），
 不会自动切换。固定 IP 和网口名写死在 `transport_profiles.py` 里，两端必须对得上。
 
 ## 仓库目录
@@ -413,6 +414,73 @@ chmod +x ~/桌面/*.desktop
 启动器走 `start.sh`，它对 `/home/arm/piper_teleop_cat/.app.lock` 上 flock，
 **同一台机器上只能开一个采集窗口**（这把锁故意放在共享目录，以后再加别的变体也互斥）。
 
+## 8. WiFi 热点链路（`connection_profile: wifi`）
+
+ARM 用自己的无线网卡在同一块射频上再开一个 2.4 GHz 热点（`piperap0`，hostapd），LubanCat 连上它；
+不走网线也不走 USB。5 GHz 在 iwlwifi 自管的 CN 规则下全是 No-IR，开不了 AP，只能 2.4 GHz。
+
+```sh
+# ARM
+sudo apt install hostapd iw
+sudo install -m 755 arm/system-config/usr/local/sbin/piper-wifi-ap-iface \
+                    arm/system-config/usr/local/sbin/piper-wifi-sta-watchdog /usr/local/sbin/
+sudo install -m 644 arm/system-config/etc/NetworkManager/conf.d/90-piper-ap-unmanaged.conf \
+                    arm/system-config/etc/NetworkManager/conf.d/91-piper-wifi-powersave-off.conf /etc/NetworkManager/conf.d/
+sudo nmcli general reload conf          # 不 reload 的话 NM 还会去管 piperap0，hostapd 反复起落
+# 密码只替换 wpa_passphrase 那一行（整文件替换会把注释里的占位符也换成真密码）
+sudo sh -c 'umask 077; sed "s|^wpa_passphrase=@PIPER_AP_PSK@$|wpa_passphrase=<密码>|" \
+     arm/system-config/etc/hostapd/piper-ap.conf > /etc/hostapd/piper-ap.conf'
+sudo install -m 644 arm/system-config/etc/systemd/system/piper-wifi-ap.service \
+                    arm/system-config/etc/systemd/system/piper-wifi-sta-watchdog.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now piper-wifi-ap piper-wifi-sta-watchdog
+# 上网 STA 锁在 2.4 GHz 的一个固定 BSS 上（原因见下）。BSSID 换成自己路由器 2.4 GHz 的那个
+sudo nmcli con modify galileo_office 802-11-wireless.band bg 802-11-wireless.bssid cc:d8:43:c7:85:e1 \
+     802-11-wireless.powersave 2
+# LubanCat（同一个密码；网卡统一改名 piperwifi0；同样只替换 psk= 那一行）
+sudo install -m 644 cat/system-config/etc/udev/rules.d/70-piper-cat-wifi.rules /etc/udev/rules.d/
+sudo sh -c 'umask 077; sed "s|^psk=@PIPER_AP_PSK@$|psk=<密码>|" \
+     "cat/system-config/etc/NetworkManager/system-connections/Piper ARM WiFi.nmconnection" \
+     > "/etc/NetworkManager/system-connections/Piper ARM WiFi.nmconnection"'
+sudo install -m 755 cat/system-config/usr/local/sbin/piper-cat-net-irq /usr/local/sbin/   # 含 iwlwifi 中断绑核
+```
+
+**密码不进仓库**，两份模板里都是占位符 `@PIPER_AP_PSK@`，而且只出现在密码那一行。
+
+两端 `network.json` 选 `wifi`。LubanCat 的 `network.json` 里 `listen_profiles` 同时列了网线 / wifi / USB，
+`wired_node.py` 绑 `0.0.0.0:45440`，切换链路时 LubanCat 这边不用改配置。
+
+### 单射频 AP+STA 的坑（Intel AX211 / iwlwifi，2026-12-11 实测）
+
+- **5 GHz 开不了热点**（自管 CN 规则下全是 No-IR），只能 2.4 GHz。
+- **热点信道必须和 STA 相同**，否则射频在两个信道之间分时切换，控制包被拖几十毫秒。
+  `piper-wifi-ap-iface` 启动时读 STA 当前频率，自动把热点放到同一信道（先等 STA 最多 15 s），
+  `/etc/hostapd/piper-ap.conf` 里的 `channel=` 只是 STA 没连上时的备用值。
+  所以 STA 必须锁 `band bg`：连到 5 GHz 时就跟不上了。
+- **锁 BSSID**：NM 只有在没锁 BSSID 时才给 wpa_supplicant 开 bgscan，bgscan 会定期离开信道扫描。
+- **热点开着时 STA 扫描永远完不成**（`Reject scan trigger since one is already pending`，固件 30 s 后 scan aborted），
+  STA 一掉线就再也连不回去，主机在办公网上失联。`piper-wifi-sta-watchdog` 兜底：STA 掉线超过 30 s，
+  或热点和 STA 信道不一致时，停热点、扫描重连、再起热点（LubanCat 断开约 1 分钟后自动连回）。
+  **采集程序开着（`.app.lock` 被持有）时绝不动热点**，只记日志。日志：`journalctl -u piper-wifi-sta-watchdog`。
+- 桌面上开着 GNOME 设置的 Wi-Fi 页面会每隔几秒请求一次扫描，用完就关掉。
+- 省电：STA 和 LubanCat 的 `piperwifi0` 都关（`powersave=2`）；AP 模式不支持 `set power_save`（-95），不用管。
+- LubanCat 的 iwlwifi 是多队列 MSI，驱动会把各队列中断散到 CPU1（eMMC 派发核）、CPU2（控制核）、
+  CPU4–7（相机核）。`piper-cat-net-irq` 把它们全部绑到 CPU3（接替 USB 控制链路 dwc3 的位置），
+  不放 CPU0：CPU0 扛着 eth0（X1W 底盘）的大量中断。
+
+实测（办公室 2.4 GHz 信道 8 很挤，LubanCat 旁边还有一个 -27 dBm 的同信道 AP），120 Hz ping ARM↔LubanCat：
+p50 2.5–11 ms，p99 70–105 ms，最大 150–190 ms，重传上千次。控制链路能跑，但抖动远比网线 / USB 大。
+**要更稳只能把热点挪到单独的射频上**：ARM 空着的有线口 `enp0s31f6` 接一个 5 GHz 路由器 / AP（推荐），
+或插一块能在 5.8 GHz 开 AP 的非 Intel USB 网卡；或者干脆让这块 Intel 网卡只当热点、换最干净的
+2.4 GHz 信道，ARM 上网改走网线。
+
+无线天然有抖动，所以 `transport_profiles.py` 给 wifi 单独一套 `WIFI_TIMING`，**只放宽跨无线的那部分**：
+指令年龄 25→60 ms、时钟不确定度 2.5→8 ms、各租约/心跳超时、ACK 等待 40→75 ms、ARM 看到的从臂反馈
+和相机状态的到达时间、控制循环间隔和录制质检里的控制间隔。
+**LubanCat 本地的检查完全不变**：从臂 CAN 反馈、三路相机取帧/到达/写盘、相机间对齐、图像-动作对齐都还是
+原来的严格门限。网线和 USB 两条链路的数值也完全没动。
+
+边录边传在 wifi 上自动限速到 3 MB/s（`live_archive.py` 的 `WIFI_RATE_MB_S`），把空口留给控制链路。
+
 ---
 
 # 五、装完必须逐项核对
@@ -442,6 +510,11 @@ systemctl is-active piper-arm-rt piper-cat-storage piper-leader-can-up
 grep -o 'preempt=full' /proc/cmdline    # Secure Boot 机器必须有；否则 sudo cat /sys/kernel/debug/sched/preempt 应显示 (full)
 mountpoint /mnt/piper_cat               # 数据盘已挂上
 ip -4 addr show piperusb0               # 192.168.56.100/24
+# wifi 链路时改看这几条：
+systemctl is-active piper-wifi-ap piper-wifi-sta-watchdog
+ip -4 addr show piperap0                # 192.168.57.1/24
+iw dev piperap0 station dump | grep Station   # LubanCat 已连上
+iw dev wlp0s20f3 link | grep freq; grep ^channel= /run/piper-wifi-ap.conf   # 信道一致
 ip -d link show can0 | grep -o 'bitrate 1000000'
 ls /dev/shm/piper-rt-threads/ | wc -l   # 平时应接近 0；堆了一堆就是 piper-arm-rt 没在跑
 ```

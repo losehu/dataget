@@ -1,0 +1,68 @@
+#!/bin/sh
+# 在「采集优先」和「主机上网」之间切换共用射频 wlp0s20f3。
+#
+# 热点 piperap0 是 wlp0s20f3 上的虚拟接口，一块 Intel 射频不能既当办公网客户端又当热点：
+# 2026-12-11 实测两者并存时 Cat 收不到信标（iwlwifi "No beacon heard"），每 10-35 秒掉一次，
+# 下行 75% 的包要重传，录制样本年龄到 280 ms，整条 episode 作废。
+# 射频专给热点（并且让 NetworkManager 别去扫描它）之后：样本年龄 max 8.5 ms，0 帧偏旧。
+#
+#   off     采集优先：射频专给热点，主机没有 WiFi 上网（默认，开机即此状态）
+#   on      上网优先：连办公 WiFi；热点会被 piper-wifi-ap-iface 拖到 STA 的信道，
+#           录制质量退回信道 8 的水平
+#   status  只看现状，不做改动
+#
+# on/off 都会重启热点，所以采集程序开着时拒绝执行。
+set -eu
+STA=${PIPER_AP_PARENT:-wlp0s20f3}
+OFFICE=${PIPER_OFFICE_CONN:-galileo_office}
+
+app_running() { lslocks -n -o PATH 2>/dev/null | grep -q '/piper_teleop_cat/\.app\.lock$'; }
+
+require_app_closed() {
+    if app_running; then
+        echo "采集程序正在运行：切换会重启热点、打断控制链路。请先关闭采集程序。" >&2
+        exit 1
+    fi
+}
+
+show() {
+    printf '模式: '
+    if nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -q "^$STA:unmanaged$"; then
+        echo "采集优先（射频专给热点）"
+    else
+        echo "上网优先（$STA 由 NetworkManager 接管）"
+    fi
+    iw dev piperap0 info 2>/dev/null | sed -n 's/^[[:space:]]*channel/热点信道: channel/p'
+    ip route show 192.168.57.0/24 2>/dev/null | sed 's/^/路由: /'
+    iw dev piperap0 station dump 2>/dev/null | sed -n 's/^[[:space:]]*signal:[[:space:]]*/Cat 信号: /p'
+    nmcli -t -f DEVICE,STATE,CONNECTION device 2>/dev/null | sed -n "s/^$STA:/上网口: /p"
+}
+
+case "${1:-status}" in
+on)
+    require_app_closed
+    nmcli device set "$STA" managed yes
+    nmcli connection modify "$OFFICE" connection.autoconnect yes
+    nmcli -w 40 connection up "$OFFICE" >/dev/null || echo "警告: $OFFICE 没连上" >&2
+    systemctl start piper-wifi-sta-watchdog
+    # watchdog 发现热点和 STA 不同信道时会重启热点，最多等它一轮（5 s 轮询 + 重启）。
+    sleep 10
+    ;;
+off)
+    require_app_closed
+    systemctl stop piper-wifi-sta-watchdog || true
+    nmcli connection modify "$OFFICE" connection.autoconnect no || true
+    nmcli connection down "$OFFICE" >/dev/null 2>&1 || true
+    # 光断开不够：NetworkManager 就算不连网也会周期扫描，扫描把射频拉离信道，
+    # 实测 RTT p90 从 9.4 ms 恶化到 32.1 ms。必须 unmanaged。
+    nmcli device set "$STA" managed no || true
+    # 重启热点，让它按 /etc/hostapd/piper-ap.conf 里的信道（13）重新起来，
+    # 而不是停留在之前跟着 STA 走的那个信道。
+    systemctl restart piper-wifi-ap
+    sleep 10
+    ;;
+status) ;;
+*) echo "usage: $0 on|off|status" >&2; exit 2 ;;
+esac
+
+show

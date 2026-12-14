@@ -39,7 +39,11 @@ STATE = HOME / '.cache' / 'piper-live-archive'
 KEY = HOME / '.config' / 'piper-live-archive' / 'id_ed25519'
 KNOWN = HOME / '.config' / 'piper-live-archive' / 'known_hosts'
 MOUNT = '/mnt/piper_cat'
-LOCAL_FOR_PEER = {'192.168.1.3': '192.168.1.1', '192.168.56.1': '192.168.56.100'}
+LOCAL_FOR_PEER = {'192.168.1.3': '192.168.1.1', '192.168.56.1': '192.168.56.100',
+                  '192.168.57.2': '192.168.57.1'}
+# The WiFi hotspot also carries the 120 Hz control link; never let the archive saturate it.
+WIFI_PEERS = {'192.168.57.2'}
+WIFI_RATE_MB_S = 3.0
 FINAL = ('accepted', 'retained_issues', 'discarded')
 FOLDERS = ('raw', 'discarded')
 REL = re.compile(r'(raw|discarded)/episode_\d+\.[A-Za-z0-9._-]+$')
@@ -93,6 +97,7 @@ def mounted_peer():
 
 class Remote:
     def __init__(self, peer):
+        self.peer = peer
         local = LOCAL_FOR_PEER[peer]
         cmd = ['ssh', '-T', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
                '-o', 'UserKnownHostsFile=' + str(KNOWN), '-o', 'StrictHostKeyChecking=yes',
@@ -249,8 +254,12 @@ class Archiver:
         dest = self.ensure_dest()
         target = dest / rel
         tmp = target.with_name(target.name + '.copying')
-        remote.call(op='send', rel=rel, sig=s, rate=self.o.rate_mb_s * 1e6,
-                    rate_recording=self.o.rate_recording_mb_s * 1e6, quiet_s=self.o.quiet_s)
+        rate, rate_rec = self.o.rate_mb_s, self.o.rate_recording_mb_s
+        if remote.peer in WIFI_PEERS:
+            rate = min(rate, WIFI_RATE_MB_S)
+            rate_rec = min(rate_rec, WIFI_RATE_MB_S)
+        remote.call(op='send', rel=rel, sig=s, rate=rate * 1e6,
+                    rate_recording=rate_rec * 1e6, quiet_s=self.o.quiet_s)
         h, got = hashlib.sha256(), 0
         t0, base = time.monotonic(), 0          # speed shown since the last pause
         with tmp.open('wb') as f:

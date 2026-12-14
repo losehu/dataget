@@ -515,7 +515,7 @@ def selected_route():
     config = json.loads((ARM_APP / 'network.json').read_text())
     interface, local, peer, port, profile = (config[key] for key in (
         'interface', 'local_ip', 'peer_ip', 'control_port', 'connection_profile'))
-    if (profile not in ('usb_rndis', 'ethernet') or not re.fullmatch(r'[a-zA-Z0-9_.-]{1,15}', interface)
+    if (profile not in ('usb_rndis', 'ethernet', 'wifi') or not re.fullmatch(r'[a-zA-Z0-9_.-]{1,15}', interface)
             or type(port) is not int or not 1 <= port <= 65535):
         raise ValueError('Invalid direct camera status route')
     return interface, str(ipaddress.IPv4Address(local)), str(ipaddress.IPv4Address(peer)), port, profile

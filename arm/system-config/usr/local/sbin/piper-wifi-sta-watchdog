@@ -1,0 +1,57 @@
+#!/bin/sh
+# 热点 piperap0 和上网 STA 共用一块 Intel 射频（iwlwifi），有两个坑这里兜底：
+#  1) 热点开着时 STA 的扫描永远完不成（wpa_supplicant 反复 "Reject scan trigger since one is
+#     already pending"，固件 30 s 后 scan aborted）。STA 一旦掉线就再也连不回去，
+#     2026-12-11 实测掉线后主机在 192.168.31.x 上一直失联，只能先停热点再扫描重连。
+#  2) 开机时热点可能比 STA 先起来，用了配置文件里的备用信道；STA 随后连到别的信道，
+#     射频就要在两个信道之间分时切换，控制链路会出现几十毫秒的停顿。
+# 处理办法都是重启热点：LubanCat 会断开几秒再自动连回来。所以只在采集程序没开时才动手，
+# 判断依据是 start.sh 持有的 .app.lock。采集程序开着时只记日志，绝不打断控制链路。
+set -u
+STA=${PIPER_AP_PARENT:-wlp0s20f3}
+CONF=/run/piper-wifi-ap.conf
+DOWN_AFTER=${PIPER_STA_DOWN_AFTER:-30}   # STA 连续掉线多少秒才处理
+MIN_GAP=${PIPER_AP_RESTART_GAP:-120}      # 两次重启热点至少间隔多少秒
+
+sta_freq() { iw dev "$STA" link 2>/dev/null | sed -n 's/^[[:space:]]*freq: \([0-9]*\).*/\1/p'; }
+app_running() { lslocks -n -o PATH 2>/dev/null | grep -q '/piper_teleop_cat/\.app\.lock$'; }
+
+down_since=''; last_restart=0; deferred=''
+while sleep 5; do
+    systemctl -q is-active piper-wifi-ap || { down_since=''; continue; }
+    now=$(date +%s)
+    freq=$(sta_freq)
+    reason=''
+    if [ -z "$freq" ]; then
+        [ -n "$down_since" ] || down_since=$now
+        [ $((now - down_since)) -ge "$DOWN_AFTER" ] && reason="STA $STA disconnected for $((now - down_since))s"
+    else
+        down_since=''
+        ap_ch=$(sed -n 's/^channel=//p' $CONF 2>/dev/null)
+        if [ "$freq" -ge 2412 ] && [ "$freq" -le 2472 ] && [ -n "$ap_ch" ]; then
+            sta_ch=$(( (freq - 2407) / 5 ))
+            [ "$sta_ch" = "$ap_ch" ] || reason="hotspot on channel $ap_ch but STA on channel $sta_ch"
+        fi
+    fi
+    if [ -z "$reason" ]; then deferred=''; continue; fi
+    [ $((now - last_restart)) -ge "$MIN_GAP" ] || continue
+    if app_running; then
+        [ "$deferred" = "$reason" ] || echo "$reason; collection app is running, not touching the hotspot"
+        deferred=$reason
+        continue
+    fi
+    deferred=''
+    echo "$reason; restarting the hotspot"
+    last_restart=$now
+    systemctl stop piper-wifi-ap
+    if [ -z "$freq" ]; then
+        sleep 1
+        nmcli device wifi rescan ifname "$STA" >/dev/null 2>&1 || true
+        sleep 4
+        nmcli -w 40 device connect "$STA" >/dev/null 2>&1 || true
+        freq=$(sta_freq)
+        if [ -n "$freq" ]; then echo "STA reconnected at $freq MHz"; else echo "STA still disconnected"; fi
+    fi
+    systemctl start piper-wifi-ap
+    down_since=''
+done

@@ -1,0 +1,33 @@
+# LubanCat 连 ARM 主机的 2.4 GHz 热点（hostapd，见 arm/system-config/etc/hostapd/piper-ap.conf）。
+# 装到 /etc/NetworkManager/system-connections/，权限必须 600。
+# psk 部署时从本地密钥文件替换 @PIPER_AP_PSK@，不要把真实密码提交到仓库。
+# 网口名 piperwifi0 由 70-piper-cat-wifi.rules 改名而来。对端 ARM 固定 192.168.57.1。
+[connection]
+id=Piper ARM WiFi
+uuid=0a1f6c52-4d2e-4b7a-9d31-7f0e2c5a3101
+type=wifi
+interface-name=piperwifi0
+autoconnect=true
+autoconnect-priority=999
+autoconnect-retries=0
+
+[wifi]
+mode=infrastructure
+ssid=piper-cat-link
+band=bg
+# 2 = 关省电：省电模式下 AP 会缓存下行包，控制回包会被拖到下一个 beacon（~100 ms）。
+powersave=2
+
+[wifi-security]
+key-mgmt=wpa-psk
+psk=@PIPER_AP_PSK@
+
+[ipv4]
+method=manual
+address1=192.168.57.2/24
+never-default=true
+
+[ipv6]
+method=disabled
+
+[proxy]

@@ -1,0 +1,112 @@
+#!/bin/sh
+# 对比两种无线方案下 主机→LubanCat 的延迟，测完一定恢复原状：
+#   A：现状，热点和办公室 WiFi（上网 STA）共用信道
+#   B：断开办公室 WiFi，热点换到扫描出来最干净的 2.4 GHz 信道
+# 用法（root）：piper-wifi-chtest            跑测试，结果在 /var/log/piper-wifi-chtest/<时间>/
+#              piper-wifi-chtest restore    只做恢复：重连办公室 WiFi、热点回到 STA 信道、开看门狗
+# 测试期间持有采集程序的 .app.lock，start.sh 会提示"已经打开"而不会启动；采集程序开着就等它关
+# （最多 WAIT_APP 秒）。热点重启时 LubanCat 会断开十几秒。
+set -u
+STA=${PIPER_AP_PARENT:-wlp0s20f3}
+CAT=192.168.57.2
+CONF=/etc/hostapd/piper-ap.conf
+LOCK=/home/Ghn11/piper_teleop_cat/.app.lock
+DUR=${DUR:-60}            # 每种方案 ping 多少秒
+WAIT_APP=${WAIT_APP:-1800}
+
+wait_cat() {  # 等 LubanCat 连上热点并能 ping 通
+    n=0
+    while [ $n -lt "${1:-120}" ]; do
+        ping -n -c1 -W1 $CAT >/dev/null 2>&1 && { echo "LubanCat reachable after ${n}s"; return 0; }
+        n=$((n + 1)); sleep 1
+    done
+    echo "LubanCat NOT reachable after ${n}s"; return 1
+}
+
+restore() {
+    echo "== restore $(date +%T)"
+    systemctl stop piper-wifi-ap
+    [ -n "${orig_ch:-}" ] && sed -i "s/^channel=.*/channel=$orig_ch/" $CONF
+    if ! nmcli -w 40 device connect "$STA"; then
+        sleep 2; nmcli device wifi rescan ifname "$STA" >/dev/null 2>&1; sleep 5
+        nmcli -w 40 device connect "$STA"
+    fi
+    systemctl start piper-wifi-ap
+    systemctl start piper-wifi-sta-watchdog
+    iw dev "$STA" link | grep -E 'SSID|freq'
+    sed -n 's/^channel=/hotspot channel /p' /run/piper-wifi-ap.conf
+    wait_cat 90
+}
+
+if [ "${1:-}" = restore ]; then restore; exit; fi
+
+OUT=/var/log/piper-wifi-chtest/$(date +%Y%m%d-%H%M%S)
+mkdir -p "$OUT"; chmod 755 /var/log/piper-wifi-chtest "$OUT"
+exec >"$OUT/run.log" 2>&1
+exec 9>>"$LOCK"
+echo "waiting for the collection app to close (max ${WAIT_APP}s) $(date +%T)"
+flock -w "$WAIT_APP" 9 || { echo "collection app still open; abort"; exit 1; }
+echo "== start $(date +%T)"
+orig_ch=$(sed -n 's/^channel=//p' $CONF)
+trap restore EXIT
+trap 'exit 1' INT TERM HUP
+systemctl stop piper-wifi-sta-watchdog
+
+measure() {  # $1 = label
+    echo "== measure $1 $(date +%T)"
+    iw dev piperap0 info | grep -E 'channel'
+    iw dev "$STA" link | grep -E 'SSID|freq' || echo "STA not connected"
+    iw dev piperap0 station dump | grep -E 'signal:|tx bitrate|rx bitrate|tx retries|tx failed' > "$OUT/$1.sta_before"
+    iw dev piperap0 survey dump 2>/dev/null | grep -B1 -A5 'in use' > "$OUT/$1.survey_before"
+    ping -n -D -i 0.0083 -s 200 -w "$DUR" $CAT > "$OUT/$1.ping"
+    iw dev piperap0 station dump | grep -E 'signal:|tx bitrate|rx bitrate|tx retries|tx failed' > "$OUT/$1.sta_after"
+    iw dev piperap0 survey dump 2>/dev/null | grep -B1 -A5 'in use' > "$OUT/$1.survey_after"
+    python3 - "$OUT/$1.ping" "$1" <<'EOF' | tee -a "$OUT/summary.txt"
+import re, sys
+text = open(sys.argv[1]).read()
+rtt = sorted(float(x) for x in re.findall(r'time=([\d.]+) ms', text))
+m = re.search(r'(\d+) packets transmitted, (\d+) received', text)
+sent, got = (int(m.group(1)), int(m.group(2))) if m else (0, len(rtt))
+q = lambda p: rtt[min(len(rtt)-1, int(p*len(rtt)))] if rtt else float('nan')
+print('%-10s sent %d lost %d (%.2f%%)  p50 %.1f  p90 %.1f  p99 %.1f  p99.9 %.1f  max %.1f ms  >20ms %d  >50ms %d  >100ms %d' % (
+    sys.argv[2], sent, sent-got, 100*(sent-got)/max(sent,1), q(.5), q(.9), q(.99), q(.999),
+    rtt[-1] if rtt else float('nan'), sum(r>20 for r in rtt), sum(r>50 for r in rtt), sum(r>100 for r in rtt)))
+EOF
+}
+
+wait_cat 30 && measure A_office_ch$(sed -n 's/^channel=//p' /run/piper-wifi-ap.conf)
+
+echo "== disconnect office STA, survey 2.4 GHz $(date +%T)"
+systemctl stop piper-wifi-ap
+nmcli device disconnect "$STA"
+sleep 2
+: > "$OUT/scan.txt"
+for i in 1 2 3; do iw dev "$STA" scan >> "$OUT/scan.txt" 2>&1; sleep 2; done
+best=$(python3 - "$OUT/scan.txt" <<'EOF' | tee -a "$OUT/summary.txt" | sed -n 's/^best //p'
+import re, sys
+bss = {}
+for block in re.split(r'\nBSS ', '\n' + open(sys.argv[1]).read())[1:]:
+    mac = block[:17]
+    f = re.search(r'freq: (\d+)', block); s = re.search(r'signal: (-?[\d.]+) dBm', block)
+    ssid = re.search(r'\n\s*SSID: (.*)', block)
+    if f and s and 2412 <= int(float(f.group(1))) <= 2472:
+        ch = (int(float(f.group(1))) - 2407) // 5
+        sig = float(s.group(1))
+        if mac not in bss or bss[mac][1] < sig:
+            bss[mac] = (ch, sig, ssid.group(1) if ssid else '')
+weight = {0: 1, 1: .7, 2: .4, 3: .15, 4: .05}
+print('2.4 GHz networks seen:')
+for mac, (ch, sig, ssid) in sorted(bss.items(), key=lambda kv: kv[1][0]):
+    print('  ch %2d  %6.1f dBm  %s' % (ch, sig, ssid))
+score = {c: sum(10 ** (sig / 10) * weight.get(abs(ch - c), 0) for ch, sig, _ in bss.values()) for c in range(1, 14)}
+for c in range(1, 14):
+    print('  candidate ch %2d interference %.3g mW' % (c, score[c]))
+print('best', min(range(1, 14), key=lambda c: (score[c], c not in (1, 6, 11, 13))))
+EOF
+)
+[ -n "$best" ] || { echo "scan failed"; exit 1; }
+echo "== hotspot -> channel $best $(date +%T)"
+sed -i "s/^channel=.*/channel=$best/" $CONF
+systemctl start piper-wifi-ap
+wait_cat 120 && measure B_noSTA_ch$best
+echo "== done $(date +%T)"

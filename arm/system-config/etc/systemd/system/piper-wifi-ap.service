@@ -1,0 +1,17 @@
+[Unit]
+Description=Piper 2.4 GHz hotspot for the LubanCat control link (piperap0, 192.168.57.1)
+After=NetworkManager.service sys-subsystem-net-devices-wlp0s20f3.device
+Wants=sys-subsystem-net-devices-wlp0s20f3.device
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/piper-wifi-ap-iface up
+ExecStart=/usr/sbin/hostapd /run/piper-wifi-ap.conf
+# 等 hostapd 把 piperap0 置 up 之后再设样本流 TCP 的 RTO 下限（见脚本 route 分支）。
+ExecStartPost=/usr/local/sbin/piper-wifi-ap-iface route
+ExecStopPost=/usr/local/sbin/piper-wifi-ap-iface down
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

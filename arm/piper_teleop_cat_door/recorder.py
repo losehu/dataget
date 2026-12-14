@@ -20,6 +20,49 @@ import numpy as np
 from camera_roles import camera_manifest, stored_image_attributes
 from camera_usb import require_usb3
 from storage import require_storage
+from transport_profiles import timing as link_timing
+
+# 图像必须配到这个年龄以内的控制样本；超过说明样本流上出现了空洞。
+CONTROL_SAMPLE_MAX_AGE = .05
+
+# 录制刚开始、第一条活样本还没到之前，允许跳过多久的图像而不判定质量。
+# START 那条流水线（映射 + 114 KB 传输 + 解析 + 建 HDF5）实测 0.6~12 s，但 2 s 之后
+# 还一条活样本都没有，就不是启动慢，而是样本流真的不通了。
+CONTROL_SAMPLE_STARTUP = 2.0
+
+
+class QualityAbort(RuntimeError):
+    """数据质量不达标：只结束这条 episode，不动机械臂。
+
+    数据质量和运行安全是两件事。链路真断了由 Cat 自己的看门狗兜底
+    （transport_profiles 里的 peer_lease / control_lease），不需要也不应该
+    靠录制质检来保安全——那只会把「少几帧」升级成「从臂锁停阻尼」。
+    加新的中止原因时请守住这条线：质量类（样本偏旧、控制间隔异常、帧数不足、
+    对齐跳号）用 QualityAbort，不调 request_stop；致命类（存储写不进去、
+    相机掉线/USB 降速、CAN 错误、控制链路真的断了）才用普通异常。
+    """
+
+
+def classify_control_sample_age(sample_age, hard_sample_age):
+    """图像配到的控制样本有多旧，决定这一帧怎么办。
+
+    返回 'ok'（正常）或 'stale'（照常写，但标记为偏旧）；要中止时抛异常。
+    hard_sample_age = 0（有线）保持老行为：超过 50 ms 就作废这条 episode。
+    hard_sample_age > 0（WiFi）：50 ms 到硬上限之间照常写并标记，超过硬上限才作废
+    这条 episode。
+
+    注意超硬上限也是 QualityAbort，不停机械臂：样本通道卡住说明不了跟随链路死了——
+    那条是独立的 UDP，死没死由 peer_lease / control_lease 看门狗说了算。
+    2026-12-11 把这里判成致命，结果录制一开始就 request_stop 停跟随，正是要根除的病。
+    """
+    if sample_age <= CONTROL_SAMPLE_MAX_AGE:
+        return 'ok'
+    if not hard_sample_age:
+        raise QualityAbort('图像与控制样本间隔超过 50 ms')
+    if sample_age > hard_sample_age:
+        raise QualityAbort('图像与控制样本间隔超过 %.0f ms，样本通道中断' % (hard_sample_age * 1000))
+    return 'stale'
+
 
 # 底盘记录的是操作员的手柄指令，不是实测速度。写死在文件属性里，分析时不用再猜。
 BASE_COMMAND_ATTRS = {
@@ -205,6 +248,8 @@ class Episode:
         self.raw = queue.Queue(maxsize=600)
         self.error, self.path, self.frames = None, None, 0
         self.abort_reason = None
+        self.quality_only = False
+        self.abort_quality_only = False
         self.discard_requested = False
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -213,8 +258,10 @@ class Episode:
         if not self.stop.is_set():
             self.raw.put_nowait(sample)
 
-    def finish(self, reason=None):
+    def finish(self, reason=None, quality_only=False):
+        # quality_only=True：这条 episode 作废，但不是安全事件，别停机械臂。
         self.abort_reason = reason
+        self.abort_quality_only = quality_only
         self.stop.set()
 
     def discard(self):
@@ -242,6 +289,24 @@ class Episode:
         ds.resize(start+len(a), axis=0)
         ds[start:] = a
 
+    def sample_diagnostics(self, anchor, sample):
+        """中止时带上定位需要的数字：是样本根本没送到，还是送到了被 t_send 筛掉了。
+
+        2026-12-11：frames=0 的中止只报一个「间隔超过 N ms」，光凭它分不清这两种情况，
+        为此来回猜了一整天。宁可让错误信息长一点，也别再让人靠猜。
+        sample_before 取的是 t_send <= 图像时间 的最新一条，所以「缓冲里有新样本、
+        但配到的是老的」就说明卡在 t_send 这个筛选条件上，而不是链路没送到。
+        """
+        try:
+            history = list(getattr(self.controller, 'history', None) or ())
+            newest = history[-1] if history else None
+            return ('（诊断: 图像 t=%.3f；配到 t=%.3f t_send=%.3f；缓冲 %d 条；最新 t=%s t_send=%s；已写 %d 帧）'
+                    % (anchor['t'], sample['t'], sample['t_send'], len(history),
+                       ('%.3f' % newest['t']) if newest else '无',
+                       ('%.3f' % newest['t_send']) if newest else '无', self.frames))
+        except Exception as error:                      # 诊断本身绝不能把中止搞砸
+            return '（诊断不可用: %s）' % error
+
     def run(self):
         root = Path(self.cfg['data_root']) / ('diagnostics' if self.diagnostic else 'raw')
         name = ('episode_%06d' % self.episode_id) if self.episode_id is not None else 'episode_' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
@@ -253,6 +318,10 @@ class Episode:
         duplicates, largest_skew = 0, 0.0
         last_sync = time.monotonic()
         batch = FrameBatch()
+        # WiFi 下样本偶尔偏旧不再当场中止录制，改成记进数据事后筛选。0 = 有线，行为不变。
+        hard_sample_age = link_timing(self.cfg.get('connection_profile'))['control_sample_hard_age']
+        stale_samples, max_sample_age = 0, 0.0
+        startup_at = time.monotonic()
         public_config = self.cfg.copy()
         if self.cfg.get('recording_host')=='nvidia':
             relative = Path(self.cfg['data_root']).relative_to('/home/nvidia/Piper网线遥操数据')
@@ -322,14 +391,55 @@ class Episode:
                     skew = max(frame['t'] for frame in pair)-min(frame['t'] for frame in pair)
                     largest_skew = max(largest_skew, skew)
                     duplicates += int(other['number'] == last_other)
+                    # live_from = 第一条「录制开始后才产生」的样本的 t_send。属性不存在
+                    # （ARM 本地录制，控制器就在本进程里）时取 -inf，等于这段完全不生效。
+                    live_from = getattr(self.controller, 'live_from', float('-inf'))
+                    if live_from is None:
+                        live_from = float('inf')      # 录制已开始，但活样本一条都还没到
+                    if (anchor['t'] < live_from
+                            and time.monotonic() - startup_at <= CONTROL_SAMPLE_STARTUP):
+                        # START 里的历史是 __init__ 时的快照，之后还要：映射 120 条样本 ->
+                        # sendall 114 KB -> Cat 解析 114 KB JSON -> 120 次 Samples.add ->
+                        # 建 HDF5。实测这条流水线要 0.6~12 s。而第一帧图像在 episode 开始后
+                        # 20 ms 就被配对，那时活样本还没跨过链路，只能拿快照里最后一条去配，
+                        # 于是必然「样本比图像旧几百毫秒」，整条 episode 当场作废（frames=0）。
+                        # 那不是数据质量出了问题，是录制还没真正开始。
+                        # 判据不能只是「活样本到了没」：第一条活样本的 t_send 往往比第一帧
+                        # 图像还新，sample_before 取的是 t_send <= 图像时间 的最新一条，于是
+                        # 照样配回快照里那条旧的。2026-12-11 实测就是这样——缓冲 121 条、最新
+                        # 样本 25508.435 比图像 25508.406 还新，却仍然判了「间隔 1.085 s」。
+                        # 真正配不出来的是「拍摄时刻早于第一条活样本」的那几帧，等下一帧就好。
+                        # 超过 CONTROL_SAMPLE_STARTUP 活样本还没跨过图像时间，说明样本流真的
+                        # 不通，再走下面原来的判定去作废——真断了的信号一点没弱化。
+                        time.sleep(.001)
+                        continue
                     if self.diagnostic and self.controller is None:
                         sample = {'t': anchor['t'], 't_send': anchor['t'], 'state': np.zeros(7),
                                   'action': np.zeros(7), 'leader': np.zeros(7),
                                   'state_times': np.full(4, anchor['t']), 'leader_times': np.full(4, anchor['t'])}
                     else:
                         sample = self.controller.sample_before(anchor['t'])
-                    if anchor['t'] - sample['t'] > .05:
-                        raise RuntimeError('图像与控制样本间隔超过 50 ms')
+                    # 空口丢一两个包就能在样本流上挖出上百毫秒的空洞。为此中止录制、进而锁停
+                    # 从臂，代价远大于「这几帧的样本旧了一点」：WiFi 下照常写这一帧，把年龄记进
+                    # 数据、在质检报告里标出来，事后再决定丢帧还是丢整条。
+                    # 年龄按 t_send 量，不按 t。sample_before 已经用 t_send <= 图像时间 保证了
+                    # 因果，再用 t 算年龄，等于把「指令等从臂确认」那一段算第二遍。
+                    # 2026-12-11 实测：确认 p50 16 ms / p95 38 / p99 65，而同一条链路 RTT 只有
+                    # p50 2.8 ms——慢的是 Cat 写完 CAN 才回 ACK，不是空口。这段被算进年龄后，
+                    # 第 0 帧就超 300 ms，WiFi 下每条 episode 当场作废（frames=0）。
+                    # 动作真正作用到从臂上的时刻就是 t_send，图像-动作对齐要量的就是它。
+                    sample_age = anchor['t'] - sample['t_send']
+                    # 确认延迟单独记一列。就是这个量害得人分不清「样本没送到」和「送到了被筛掉」，
+                    # 让它在数据里直接看得见，别再靠猜。
+                    command_ack_lag = sample['t_send'] - sample['t']
+                    try:
+                        stale_samples += classify_control_sample_age(sample_age, hard_sample_age) == 'stale'
+                    except QualityAbort as error:
+                        raise QualityAbort(str(error) + self.sample_diagnostics(anchor, sample))
+                    if hard_sample_age:
+                        max_sample_age = max(max_sample_age, sample_age)
+                        batch.append('timing/control_sample_age', sample_age, 'float64')
+                        batch.append('timing/control_command_ack_lag', command_ack_lag, 'float64')
                     batch.append('timestamp', self.frames / self.cfg['fps'], 'float64')
                     batch.append('timing/anchor_monotonic', anchor['t'], 'float64')
                     batch.append('timing/control_monotonic', sample['t'], 'float64')
@@ -388,12 +498,17 @@ class Episode:
                 f.attrs['camera_pairing_dropped_json'] = json.dumps(pairer.dropped)
                 f.attrs['operator_discarded'] = self.discard_requested
                 if self.abort_reason:
-                    raise RuntimeError(self.abort_reason)
+                    raise (QualityAbort if self.abort_quality_only else RuntimeError)(self.abort_reason)
                 if self.frames < 2 and not self.discard_requested:
-                    raise RuntimeError('不足两帧，未保存为训练数据')
+                    raise QualityAbort('不足两帧，未保存为训练数据')
                 if self.frames > 1:
                     actual = f['timing/anchor_monotonic'][:]
                     f.attrs['measured_fps'] = (len(actual) - 1) / (actual[-1] - actual[0])
+                if hard_sample_age:
+                    f.attrs['control_sample_age_limit_s'] = CONTROL_SAMPLE_MAX_AGE
+                    f.attrs['control_sample_hard_age_s'] = hard_sample_age
+                    f.attrs['control_sample_stale_frames'] = stale_samples
+                    f.attrs['control_sample_max_age_s'] = max_sample_age
                 f.attrs['cam1_reused_frames'] = duplicates
                 f.attrs['max_camera_frame_skew_s'] = largest_skew
                 f.attrs['complete'] = not self.discard_requested
@@ -404,11 +519,13 @@ class Episode:
             self.path = str(target)
         except Exception as e:
             self.error = str(e)
+            self.quality_only = isinstance(e, QualityAbort)
             self.stop.set()
             try:
                 with h5py.File(partial, 'a') as f:
                     f.attrs['complete'] = False
                     f.attrs['error'] = self.error
+                    f.attrs['quality_only_abort'] = self.quality_only
                     f.attrs['operator_discarded'] = self.discard_requested
                     f.attrs['camera_pairing_dropped_json'] = json.dumps(pairer.dropped)
                 target = root / (name + '.aborted.hdf5')
@@ -416,7 +533,8 @@ class Episode:
                 self.path = str(target)
             except Exception:
                 self.path = str(partial)
-            if self.controller:
+            # 质量问题只作废这条 episode，手臂继续跟随；只有致命故障才停机械臂。
+            if self.controller and not self.quality_only:
                 self.controller.request_stop('记录失败: ' + self.error)
         finally:
             try:
@@ -555,10 +673,36 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             report['frame_to_write_ms'] = metrics(delta)
         if 'control/t' in f:
             deltas = np.diff(f['control/t'][:])
-            gaps = int((deltas > 1.8 / cfg['control_hz']).sum())
+            # Control samples are paced by the link round trip; only that limit follows the profile.
+            interval_limit = link_timing(cfg.get('connection_profile'))['control_interval_factor'] / cfg['control_hz']
+            gaps = int((deltas > interval_limit).sum())
             report['control_timing_gaps'] = gaps
             if gaps or np.any(deltas <= 0):
                 report['issues'].append('控制样本间隔异常 %d 次' % gaps)
+        if 'timing/control_sample_age' in f:
+            # WiFi：样本偏旧不再当场炸掉录制，在这里变成一条可以事后筛选的标记。
+            ages = np.asarray(f['timing/control_sample_age'][:], dtype=float) * 1000
+            limit = float(f.attrs.get('control_sample_age_limit_s', CONTROL_SAMPLE_MAX_AGE)) * 1000
+            report['control_sample_age_ms'] = metrics(ages)
+            stale = int((ages > limit).sum())
+            report['control_sample_stale_frames'] = stale
+            if len(ages) and stale:
+                ratio = stale / len(ages)
+                report['control_sample_stale_ratio'] = ratio
+                text = ('图像配到的控制样本偏旧 %d 帧（共 %d 帧，占 %.2f%%，最大 %.1f ms，阈值 %.0f ms）'
+                        % (stale, len(ages), ratio * 100, ages.max(), limit))
+                # 偶尔几帧只是标记；占比过高说明这条的时间对齐整体不可信，挑出来人工审。
+                report['issues' if ratio > .02 else 'warnings'].append(text)
+        if 'timing/control_command_ack_lag' in f:
+            # 指令从 ARM 发出到被从臂确认用了多久。这不是录制的毛病，但它直接决定样本的
+            # t_send，2026-12-11 为它查了一整天：p50 16 ms 而链路 RTT 只有 2.8 ms，
+            # 慢在 Cat 写完 CAN 才回 ACK。放进报告里，下次一眼就能看见是不是它在恶化。
+            lag = np.asarray(f['timing/control_command_ack_lag'][:], dtype=float) * 1000
+            report['control_command_ack_lag_ms'] = metrics(lag)
+            if len(lag) and lag.max() > 50:
+                report['warnings'].append('跟随指令确认偏慢（p50 %.1f ms，最大 %.1f ms）：'
+                                          '控制循环会被它拖慢，样本也会出现空洞'
+                                          % (float(np.median(lag)), lag.max()))
         if 'control/leader_hold' in f:
             report['leader_silent_hold_samples'] = int(f['control/leader_hold'][:].sum())
             ages = (f['control/t'][:] - f['control/leader_link_response'][:]) * 1000
@@ -569,7 +713,9 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             report['network_command_ack_rtt_ms'] = metrics(f['control/network_rtt_ms'][:])
             uncertainty = f['control/network_clock_uncertainty_ms'][:]
             report['network_clock_uncertainty_ms'] = metrics(uncertainty)
-            if np.any(uncertainty > cfg.get('clock_uncertainty_limit_ms', 2.5)):
+            clock_limit = max(cfg.get('clock_uncertainty_limit_ms', 2.5),
+                              link_timing(cfg.get('connection_profile'))['clock_uncertainty'] * 1000)
+            if np.any(uncertainty > clock_limit):
                 report['issues'].append('网络时钟映射误差界超过阈值')
         if 'control/gripper_target_saturated' in f:
             report['gripper_target_saturated_samples'] = int(f['control/gripper_target_saturated'][:].sum())

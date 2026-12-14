@@ -13,7 +13,7 @@ import threading
 import time
 
 from wired_common import ROOT,assert_wired,config,key_bytes
-from transport_profiles import endpoint_profiles
+from transport_profiles import endpoint_profiles, reduced_bandwidth
 from camera_modes import verify_mode
 from local_capture import LocalCameras,local_event
 from local_recorder import LocalRecorder
@@ -49,7 +49,7 @@ def send_preview(conn,packet,stopped,shutdown,byte_rate=None):
 def preview_image(frame, profile):
     raw = frame['jpeg']
     width, height = frame['width'], frame['height']
-    if profile != 'usb_rndis':
+    if not reduced_bandwidth(profile):
         return raw, width, height, 95
     # Only the disposable preview is downsized. LocalCameras retains the
     # original JPEG byte-for-byte for the writer.
@@ -91,7 +91,7 @@ def session(conn,address,profiles,key,shutdown):
     if selected is None:raise ValueError('Viewer is not on an allowlisted direct link')
     assert_wired(selected)
     profile=selected.get('connection_profile','ethernet')
-    preview_rate=USB_PREVIEW_BYTES_PER_SECOND if profile=='usb_rndis' else None
+    preview_rate=USB_PREVIEW_BYTES_PER_SECOND if reduced_bandwidth(profile) else None
     conn.settimeout(2);conn.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
     conn.setsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF,32768 if preview_rate else 262144)
     conn.setsockopt(socket.IPPROTO_IP,socket.IP_TOS,0x20)

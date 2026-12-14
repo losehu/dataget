@@ -1,0 +1,65 @@
+#!/bin/sh
+# Create/remove the hotspot virtual interface piperap0 on the same radio as the
+# office STA. Used by piper-wifi-ap.service.  usage: piper-wifi-ap-iface up|down
+set -eu
+PHY_DEV=${PIPER_AP_PARENT:-wlp0s20f3}
+AP=piperap0
+case "${1:-}" in
+up)
+    if ! [ -e /sys/class/net/$AP ]; then
+        iw dev "$PHY_DEV" interface add $AP type __ap
+    fi
+    # The virtual interface must not share the STA's MAC: set the locally
+    # administered bit on the parent address.
+    base=$(cat /sys/class/net/$PHY_DEV/address)
+    first=$(printf '%02x' $(( 0x${base%%:*} | 0x02 )))
+    mac="$first:${base#*:}"
+    ip link set $AP down
+    ip link set $AP address "$mac"
+    ip addr replace 192.168.57.1/24 dev $AP
+    # 样本流那条 TCP 的 RTO 下限在下面的 route 分支里设，不在这里：这个时候 $AP 还是
+    # down（要等 hostapd 才置 up），在这里加路由会报 "Device for nexthop is not up"，
+    # 而 set -eu 会让整个脚本退出、热点起不来。2026-12-11 这么干过一次，热点直接挂了。
+    # 同一块射频：热点信道跟着上网 STA 走（STA 在 2.4 GHz 时用它的信道），避免两信道分时切换带来的
+    # 几十毫秒空口停顿。STA 不在 2.4 GHz（或没连上）时保留配置文件里的信道。
+    conf=/run/piper-wifi-ap.conf
+    umask 077
+    # 开机时 STA 往往比热点晚几秒连上，先等它最多 15 s，免得热点落在备用信道上。
+    n=0
+    while :; do
+        freq=$(iw dev "$PHY_DEV" link 2>/dev/null | sed -n 's/^[[:space:]]*freq: \([0-9]*\).*/\1/p')
+        [ -n "$freq" ] || [ $n -ge 15 ] && break
+        n=$((n + 1)); sleep 1
+    done
+    if [ -n "$freq" ] && [ "$freq" -ge 2412 ] && [ "$freq" -le 2472 ]; then
+        ch=$(( (freq - 2407) / 5 ))
+        sed "s/^channel=.*/channel=$ch/" /etc/hostapd/piper-ap.conf > $conf
+    else
+        cp /etc/hostapd/piper-ap.conf $conf
+    fi
+    echo "piperap0 channel: $(sed -n 's/^channel=//p' $conf) (STA freq ${freq:-none})"
+    ;;
+route)
+    # hostapd 起来、把 $AP 置 up 之后才能设路由属性，所以这一步挂在 ExecStartPost 上。
+    # 样本流那条 TCP 丢一个包，就按 Linux 默认的 200 ms RTO 下限停一次：2026-12-11 实测
+    # 60 秒 3 次 TCPTimeouts，样本年龄变成 266/280 ms，整条 episode 作废。下限压到 80 ms，
+    # 站在链路 RTT 尾部之上（实测 p99 38.5 ms / max 44.9 ms），丢包停顿 200 -> 80 ms。
+    # 同一天先试的 20 ms 是错的：按 p99 22 ms 拍、站在尾部之下，3606 次重传里 3350 次
+    # 是多余的（TCPDSACKRecv），反而把跟随指令挤晚。80 ms 下实测 TCPDSACKRecv ≈ 0。
+    # 要再动这个数，看 TCPDSACKRecv 的增长速率，别看 p99。
+    # 因果要说清楚：把录制救回来的是干净信道（piper-ap.conf channel=13，样本年龄
+    # max 280 ms -> 8.5 ms），这一行只是偶发丢包时的保险。
+    # 末尾的 || true 是硬要求：这一步失败绝不允许把热点带下去。
+    n=0
+    while [ "$(cat /sys/class/net/$AP/operstate 2>/dev/null)" != up ] && [ $n -lt 100 ]; do
+        n=$((n + 1)); sleep 0.1
+    done
+    ip route replace 192.168.57.0/24 dev $AP proto kernel scope link src 192.168.57.1 \
+        rto_min 80ms || echo "rto_min not applied (interface not ready); hotspot unaffected" >&2
+    ;;
+down)
+    [ -e /sys/class/net/$AP ] && iw dev $AP del || true
+    rm -f /run/piper-wifi-ap.conf
+    ;;
+*) echo "usage: $0 up|route|down" >&2; exit 2 ;;
+esac

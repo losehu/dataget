@@ -19,6 +19,19 @@ done
 echo 3 > /proc/irq/$dwc/smp_affinity_list
 echo 1 > /proc/irq/$mmc/smp_affinity_list
 echo f3 > /sys/devices/virtual/workqueue/cpumask
+# WiFi 控制链路（piperwifi0，iwlwifi 多队列 MSI）接替 dwc3 的角色，也放 CPU3。
+# 不处理的话驱动把 queue_N 按 CPU 逐个分散：2026-12-11 实测 default_queue/queue_2 在 CPU1
+# （eMMC 派发核，正是上面 10-27 ms 那个坑），queue_3 在 CPU2（控制核），queue_5..8 在相机核。
+# 没有无线网卡就跳过；网卡可能比 dwc3 晚出现，最多再等 10 s。
+if ls /sys/class/net/*/phy80211 >/dev/null 2>&1 || lspci 2>/dev/null | grep -q 'Network controller'; then
+    n=0
+    while [ $n -lt 10 ] && ! grep -q iwlwifi /proc/interrupts; do n=$((n + 1)); sleep 1; done
+fi
+for irq in $(awk '/iwlwifi/ {sub(/:$/, "", $1); print $1}' /proc/interrupts); do
+    echo 3 > /proc/irq/$irq/smp_affinity_list
+    [ "$(cat /proc/irq/$irq/effective_affinity_list)" = 3 ] || { echo "iwlwifi IRQ $irq not on CPU3" >&2; exit 1; }
+done
+grep -q iwlwifi /proc/interrupts && echo "iwlwifi IRQs $(awk '/iwlwifi/ {sub(/:$/, "", $1); printf "%s ", $1}' /proc/interrupts)-> CPU3"
 echo "dwc3 IRQ $dwc -> CPU$(cat /proc/irq/$dwc/effective_affinity_list); mmc0 IRQ $mmc -> CPU$(cat /proc/irq/$mmc/effective_affinity_list); unbound workqueues $(cat /sys/devices/virtual/workqueue/cpumask)"
 # CPU2 is reserved for the control endpoint (piper-cat-node, SCHED_FIFO).
 for p in $(ps -eo pid=); do

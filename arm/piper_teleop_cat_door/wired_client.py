@@ -10,8 +10,8 @@ import time
 import uuid
 
 from control_timing import current_cycle, request_realtime
-from wired_common import (ClockMap, MAX_CLOCK_UNCERTAINTY, CLOCK_RECOVERY_WINDOW,
-                          CLOCK_RECOVERY_PING_INTERVAL, CLOCK_STABLE_SAMPLES,
+from transport_profiles import timing as link_timing
+from wired_common import (ClockMap, CLOCK_RECOVERY_PING_INTERVAL, CLOCK_STABLE_SAMPLES,
                           assert_wired, config, decode, encode, key_bytes,
                           udp_receive, udp_send, udp_socket)
 
@@ -32,17 +32,24 @@ def send_stop():
 
 
 class FollowClockRecovery:
-    def __init__(self, token, sent_at):
+    def __init__(self, token, sent_at, timing):
         self.token = token
         self.started = time.monotonic()
-        self.deadline = sent_at + CLOCK_RECOVERY_WINDOW
-        self.clock = ClockMap(CLOCK_STABLE_SAMPLES)
+        self.deadline = sent_at + timing['recovery_window']
+        self.clock = ClockMap(CLOCK_STABLE_SAMPLES, timing['clock_uncertainty'])
 
 
 class Link:
+    # 类级默认值：stop_actor 是停机路径，不能因为某个实例没走过 __init__
+    # （测试里的 object.__new__、或将来别处的构造方式）就抛 AttributeError 而漏停。
+    _last_stop_reason = None
+
     def __init__(self):
         self.cfg = config()
         assert_wired(self.cfg)
+        # Profile timing is fixed for the life of a Link; switching transports builds a new one.
+        self.timing = link_timing(self.cfg.get('connection_profile', 'ethernet'))
+        self.max_uncertainty = self.timing['clock_uncertainty']
         self.key = key_bytes(self.cfg)
         self.sock = udp_socket(self.cfg)
         self.peer = (self.cfg['peer_ip'], self.cfg['control_port'])
@@ -51,14 +58,16 @@ class Link:
         self.boot = None
         self.sequence = 0
         self.remote_sequence = -1
-        self.clock = ClockMap(CLOCK_STABLE_SAMPLES)
+        self.clock = self.new_clock()
         self.clock_recovery = None
         self.peer_seen = mp.get_context('spawn').Value('d', 0.0, lock=False)
         self.metadata = None
         self.last_status = {}
         self.actor = None
+        self._last_stop_reason = None
         self.receivers = set()
         self.pending = {}
+        self.last_follow_ok = float('-inf')  # last confirmed follow CMD (monotonic)
         self.lock = threading.RLock()
         self.tx_lock = threading.Lock()
         self.closed = threading.Event()
@@ -71,6 +80,9 @@ class Link:
         self.route_thread.start()
         self.thread = threading.Thread(target=self.run, name='Ethernet-CAN', daemon=True)
         self.thread.start()
+
+    def new_clock(self):
+        return ClockMap(CLOCK_STABLE_SAMPLES, self.max_uncertainty)
 
     def send(self, kind, *, clock_map=None, **fields):
         timing = current_cycle() if kind == 'CMD' else None
@@ -89,10 +101,12 @@ class Link:
             # HELLO/PING can obtain the initial estimate. Timed control cannot.
             if kind not in ('HELLO', 'PING'):
                 offset, uncertainty, estimate = (clock_map or self.clock).packet_estimate(sent)
-                if uncertainty > MAX_CLOCK_UNCERTAINTY:
-                    if self.actor:
-                        self.actor[3].set()
-                    raise RuntimeError('ARM 校时样本不足或误差超过 2.50 ms，停止保护')
+                if uncertainty > self.max_uncertainty:
+                    # 实际误差也要带出来：只报上限，事后分不清「刚过线」还是「彻底失联」。
+                    self.stop_actor('ARM 校时样本不足或误差 %.2f ms 超过上限 %.2f ms，停止保护（%s 发包）'
+                                    % (uncertainty*1000, self.max_uncertainty*1000, kind))
+                    raise RuntimeError('ARM 校时样本不足或误差超过 %.2f ms，停止保护'
+                                       % (self.max_uncertainty*1000))
                 message.update(offset=offset, uncertainty=uncertainty)
             packet = encode(message, self.key)
             if timing is not None:
@@ -112,8 +126,8 @@ class Link:
 
     def healthy(self):
         now = time.monotonic()
-        return (self.metadata is not None and self.clock.uncertainty <= MAX_CLOCK_UNCERTAINTY
-                and now-self.peer_seen.value <= .12 and self.route_error is None
+        return (self.metadata is not None and self.clock.uncertainty <= self.max_uncertainty
+                and now-self.peer_seen.value <= self.timing['peer_timeout'] and self.route_error is None
                 and now-self.route_checked <= .6)
 
     def monitor_route(self):
@@ -125,11 +139,46 @@ class Link:
                 self.route_error = None
             except Exception as error:
                 self.route_error = str(error)
-                actor = self.actor
-                if actor:
-                    actor[3].set()
+                self.stop_actor('网口校验失败：' + str(error))
             finally:
                 self.route_checked = time.monotonic()
+
+    def follow_miss(self, kind, follow, recovery, what):
+        """WiFi only: skip one late/unconfirmed follow command while another was confirmed within miss_budget."""
+        budget = self.timing.get('miss_budget', 0)
+        if not (kind == 'CMD' and follow and recovery is None and budget > 0):
+            return False
+        since = time.monotonic() - self.last_follow_ok
+        if since > budget:
+            return False
+        print(json.dumps({'event': 'follow_command_missed', 'reason': what,
+                          'since_confirmed_ms': round(since*1000, 1)}, ensure_ascii=False), flush=True)
+        return True
+
+    def stop_actor(self, reason):
+        """停跟随，并且一定留下原因。
+
+        2026-12-11：这里原来是 8 处裸的 actor[3] 置位。它们只置 Controller.stop、
+        不写 Controller.error，于是跟随循环是「正常退出」而不是报错退出：
+        界面按 (error or '操作员停止') 显示成「已停止：操作员停止」——一句假话；
+        teleop.py 的 follow_stopped 要 error 非空才记，所以 operations.jsonl 里没有；
+        ui.log 一个字都没有。手臂静默停跟随，查了一整天查不出是谁停的。
+        这里只负责把原因记下来：该停还是停，停的时机一毫秒都没有变。
+        """
+        actor = self.actor
+        if not actor:
+            return
+        # 同一个原因只说一次。Cat 一旦 latched，每条 STATUS 都会走到这里：
+        # 2026-12-11 实测一次就刷了 1972 行，真正有用的那两行被埋在里面。
+        if reason != self._last_stop_reason:
+            self._last_stop_reason = reason
+            print(json.dumps({'event': 'follow_stopped_by_link', 'reason': reason},
+                             ensure_ascii=False), flush=True)
+        fail = actor[4] if len(actor) > 4 else None
+        if fail is not None:
+            fail(reason)          # Controller.stop_async: 先写 error，再置 stop
+        else:
+            actor[3].set()        # 没挂回调时退回老行为，绝不因为记日志而漏停
 
     def rpc(self, kind, *, follow=False, **fields):
         timing = current_cycle() if follow and kind == 'CMD' else None
@@ -138,10 +187,9 @@ class Link:
         recovery = self.clock_recovery if kind == 'CMD' and follow else None
         if recovery is not None:
             if time.monotonic() >= recovery.deadline:
-                if self.actor:
-                    self.actor[3].set()
+                self.stop_actor('跟随重新校时超时，停止保护')
                 raise RuntimeError('跟随重新校时超时，停止保护')
-            if recovery.clock.uncertainty > MAX_CLOCK_UNCERTAINTY:
+            if recovery.clock.uncertainty > self.max_uncertainty:
                 return None
             fields['resume_token'] = recovery.token
         if follow:
@@ -158,28 +206,34 @@ class Link:
         try:
             sent_at, estimate = self.send(kind, request=request,
                 clock_map=recovery.clock if recovery is not None else None, **fields)
-            ack_wait = .04 if recovery is None else min(.04, max(0.0, recovery.deadline-time.monotonic()))
+            limit = self.timing['ack_wait']
+            ack_wait = limit if recovery is None else min(limit, max(0.0, recovery.deadline-time.monotonic()))
             received = done.wait(ack_wait)
             if timing is not None:
                 timing.mark('rpc_ack_wait_return' if received else 'rpc_ack_timeout')
             if not received:
-                if self.actor:
-                    self.actor[3].set()
+                if self.follow_miss(kind, follow, recovery, 'ack_timeout'):
+                    return None
+                self.stop_actor('链路指令 %.0f ms 未确认（已超出容忍时长），停止并锁定本次跟随' % (limit*1000))
                 if recovery is not None:
                     raise RuntimeError('重新校时后的新指令未获确认，停止保护')
-                raise RuntimeError('有线指令 40 ms 未确认；停止并锁定本次跟随')
+                raise RuntimeError('链路指令 %.0f ms 未确认；停止并锁定本次跟随' % (limit*1000))
             if not result.get('ok'):
                 token = result.get('resume_token')
                 if (kind == 'CMD' and follow and recovery is None and result.get('retry') == 'clock_resync'
                         and isinstance(token, str) and len(token) == 32
                         and all(c in '0123456789abcdef' for c in token)):
                     with self.lock:
-                        self.clock_recovery = FollowClockRecovery(token, sent_at)
+                        self.clock_recovery = FollowClockRecovery(token, sent_at, self.timing)
                     print(json.dumps({'event': 'follow_clock_resync', 'reason': result.get('error'),
                                       **estimate}, ensure_ascii=False), flush=True)
                     return None
+                if result.get('retry') == 'stale_skip' and self.follow_miss(kind, follow, recovery, result.get('error')):
+                    return None
                 raise RuntimeError('从臂拒绝指令: ' + result.get('error', 'unknown'))
             self.last_rpc_rtt_ms = (time.monotonic()-sent_at)*1000
+            if kind in ('CMD', 'CLAIM'):
+                self.last_follow_ok = time.monotonic()
             if recovery is not None:
                 with self.lock:
                     if self.clock_recovery is not recovery:
@@ -195,11 +249,12 @@ class Link:
             if timing is not None:
                 timing.mark('rpc_pending_cleared')
 
-    def begin_control(self, heartbeat, ui_heartbeat, armed, stop):
+    def begin_control(self, heartbeat, ui_heartbeat, armed, stop, fail=None):
         self.require_ready()
         with self.lock:
             self.operation = uuid.uuid4().hex
-            self.actor = (heartbeat, ui_heartbeat, armed, stop)
+            self._last_stop_reason = None      # 新的一次跟随，原因重新计
+            self.actor = (heartbeat, ui_heartbeat, armed, stop, fail)
         try:
             self.rpc('CLAIM')
         except Exception:
@@ -219,7 +274,7 @@ class Link:
         while not self.closed.is_set():
             now = time.monotonic()
             try:
-                if now-hello_at >= .2 and (self.boot is None or now-self.peer_seen.value > .3):
+                if now-hello_at >= .2 and (self.boot is None or now-self.peer_seen.value > self.timing['hello_after']):
                     self.send('HELLO')
                     hello_at = now
                 ping_interval = CLOCK_RECOVERY_PING_INTERVAL if self.clock_recovery is not None else .05
@@ -230,7 +285,7 @@ class Link:
                         and now-heartbeat_at >= .02):
                     with self.lock:
                         if self.actor and self.clock_recovery is None:
-                            control, ui, armed, stop = self.actor
+                            control, ui, armed, stop = self.actor[:4]
                             self.send('HB', control_age=max(0, now-control.value),
                                       ui_age=max(0, now-ui.value), stop=stop.is_set())
                             heartbeat_at = now
@@ -249,22 +304,22 @@ class Link:
                     message = decode(packet, self.key)
                     arrived = time.monotonic()
                     if message['type'] == 'HELLO':
-                        if self.boot is not None and self.boot != message['boot'] and self.actor:
-                            self.actor[3].set()
+                        if self.boot is not None and self.boot != message['boot']:
+                            self.stop_actor('LubanCat 已重启（boot 标识改变），停止保护')
                         if self.boot != message['boot']:
                             self.remote_sequence = -1
                             with self.lock:
-                                self.clock = ClockMap(CLOCK_STABLE_SAMPLES)
+                                self.clock = self.new_clock()
                                 self.clock_recovery = None
                         self.boot = message['boot']
                         self.metadata = message['metadata']
                     if message.get('boot') != self.boot or message['seq'] <= self.remote_sequence:
                         continue
-                    if self.peer_seen.value and arrived-self.peer_seen.value > .12:
-                        if self.actor:
-                            self.actor[3].set()
+                    if self.peer_seen.value and arrived-self.peer_seen.value > self.timing['peer_timeout']:
+                        self.stop_actor('%.0f ms 未收到 LubanCat 报文，停止保护'
+                                        % ((arrived-self.peer_seen.value)*1000))
                         with self.lock:
-                            self.clock = ClockMap(CLOCK_STABLE_SAMPLES)
+                            self.clock = self.new_clock()
                             self.clock_recovery = None
                     self.remote_sequence = message['seq']
                     self.peer_seen.value = arrived
@@ -276,7 +331,7 @@ class Link:
                         self.last_status = message
                         if (self.actor and message.get('operation') == self.operation
                                 and message.get('latched')):
-                            self.actor[3].set()
+                            self.stop_actor('LubanCat 看门狗已锁停（latched）')
                     elif kind == 'ACK':
                         with self.lock:
                             pending = self.pending.get(message.get('request'))
@@ -288,7 +343,7 @@ class Link:
                                                       ack_reader_tid=threading.get_native_id(),
                                                       ok=message.get('ok'))
                                 pending[0].set()
-                    elif kind == 'FRAMES' and self.clock.uncertainty <= MAX_CLOCK_UNCERTAINTY:
+                    elif kind == 'FRAMES' and self.clock.uncertainty <= self.max_uncertainty:
                         import can
                         for cid, data, remote_stamp in message['frames']:
                             stamp = self.clock.local(remote_stamp)
@@ -305,8 +360,7 @@ class Link:
                     self.error = None
             except (OSError, ValueError, KeyError, RuntimeError) as error:
                 self.error = str(error)
-                if self.actor:
-                    self.actor[3].set()
+                self.stop_actor('链路线程异常：' + (str(error) or type(error).__name__))
                 self.closed.wait(.01)
 
     def close(self):

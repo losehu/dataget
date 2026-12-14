@@ -1,0 +1,12 @@
+[Unit]
+Description=Piper hotspot/STA watchdog (reconnect the office STA and keep piperap0 on its channel while the collection app is closed)
+After=piper-wifi-ap.service NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/piper-wifi-sta-watchdog
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -18,6 +18,12 @@
       "peer_ip": "192.168.1.1"
     },
     {
+      "connection_profile": "wifi",
+      "interface": "piperwifi0",
+      "local_ip": "192.168.57.2",
+      "peer_ip": "192.168.57.1"
+    },
+    {
       "connection_profile": "usb_rndis",
       "interface": "usb0",
       "local_ip": "192.168.56.1",

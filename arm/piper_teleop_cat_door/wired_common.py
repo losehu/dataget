@@ -57,10 +57,12 @@ def decode(packet, key):
 
 
 def assert_wired(cfg):
-    """Fail closed rather than route robot traffic through Wi-Fi or a tunnel."""
+    """Fail closed: only the explicit wifi profile may use a wireless interface; never a tunnel."""
     interface = cfg['interface']
-    if (Path('/sys/class/net') / interface / 'wireless').exists():
-        raise RuntimeError('Robot transport requires an Ethernet interface')
+    net = Path('/sys/class/net') / interface
+    wireless = (net / 'wireless').exists() or (net / 'phy80211').exists()
+    if wireless != (cfg.get('connection_profile') == 'wifi'):
+        raise RuntimeError('所选连接方式与网口类型不符（WiFi 仅限 wifi 连接方式）: ' + interface)
     if (Path('/sys/class/net') / interface / 'carrier').read_text().strip() != '1':
         raise RuntimeError('所选连接未接通: ' + interface)
     from transport_profiles import validate_arm_device
@@ -209,15 +211,15 @@ def finite_number(value):
         return False
 
 
-def age_rejection(now, sent, offset, uncertainty, limit=.025):
+def age_rejection(now, sent, offset, uncertainty, limit=.025, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
     """Preserve the command gate and distinguish the reason for a rejection."""
     if not all(map(finite_number, (now, sent, offset, uncertainty))):
         return '指令时间字段无效'
     age = now - (sent + offset)
     if not math.isfinite(age) or uncertainty < 0:
         return '指令时间字段无效'
-    if uncertainty > MAX_CLOCK_UNCERTAINTY:
-        return '校时不确定度超限（%.2f ms，上限 2.50 ms）' % (uncertainty*1000)
+    if uncertainty > max_uncertainty:
+        return '校时不确定度超限（%.2f ms，上限 %.2f ms）' % (uncertainty*1000, max_uncertainty*1000)
     if age < -uncertainty - CLOCK_FUTURE_MARGIN:
         return '指令时间戳超前（计算年龄 %.2f ms，校时不确定度 %.2f ms）' % (age*1000, uncertainty*1000)
     if age > limit:
@@ -225,15 +227,15 @@ def age_rejection(now, sent, offset, uncertainty, limit=.025):
     return None
 
 
-def valid_age(now, sent, offset, uncertainty, limit=.025):
-    return age_rejection(now, sent, offset, uncertainty, limit) is None
+def valid_age(now, sent, offset, uncertainty, limit=.025, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
+    return age_rejection(now, sent, offset, uncertainty, limit, max_uncertainty) is None
 
 
-def mild_future_error(now, sent, offset, uncertainty):
+def mild_future_error(now, sent, offset, uncertainty, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
     """Classify only the narrow band just outside the usual future limit."""
     if not all(map(finite_number, (now, sent, offset, uncertainty))):
         return False
-    if not 0 <= uncertainty <= MAX_CLOCK_UNCERTAINTY:
+    if not 0 <= uncertainty <= max_uncertainty:
         return False
     age = now - (sent + offset)
     limit = -uncertainty - CLOCK_FUTURE_MARGIN
@@ -241,9 +243,10 @@ def mild_future_error(now, sent, offset, uncertainty):
 
 
 class ClockMap:
-    def __init__(self, stable_samples=1):
+    def __init__(self, stable_samples=1, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
         self.samples = []
         self.stable_samples = stable_samples
+        self.max_uncertainty = max_uncertainty
         # Publish one immutable sample for the concurrent send and receive paths.
         self._sample = (0.0, float('inf'), 0.0)  # arrival, RTT, remote minus local
 
@@ -263,7 +266,7 @@ class ClockMap:
         candidates = self.samples
         if self.stable_samples > 1:
             candidates = [sample for sample in self.samples
-                          if self.bound(sample, t3) <= MAX_CLOCK_UNCERTAINTY][-self.stable_samples:]
+                          if self.bound(sample, t3) <= self.max_uncertainty][-self.stable_samples:]
             if len(candidates) < self.stable_samples:
                 return
             lower = max(sample[2] - self.bound(sample, t3) for sample in candidates)
