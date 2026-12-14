@@ -182,7 +182,7 @@ class Views(unittest.TestCase):
                    factory_serial='dcxin-'+port,serial='dcxin-'+port) for port in ports]
         detected=dict(cameras=rows,arm=[plan['arm_can']],cat=[plan['cat_can']])
         w.show_devices(detected)
-        self.assertEqual(w.capture_modes[w.resolution.get()],(1920,1200,30))
+        self.assertEqual(w.capture_modes[w.resolution.get()],(1280,720,30))
         first, second, third = w.view_cards
         self.assertEqual(third['dev'].get(),gui.UNUSED_VIEW)
         third['dev'].set(first['dev'].get())

@@ -22,7 +22,7 @@ ROLES = {'cam0': ('wrist', '腕部相机', 1, 0),
          'cam1': ('top_left', 'top left', 0, 0),
          'cam2': ('top_right', 'top right', 2, 90)}
 MODES = {'640x480_30': (640, 480, 30), '1280x720_30': (1280, 720, 30)}
-DCXIN_MODES = ((1920, 1200, 30), (1920, 1080, 30), (1280, 720, 30))
+DCXIN_MODES = ((1280, 720, 30), (1920, 1080, 30), (1920, 1200, 30))
 DCXIN = dict(identity_method='uvc_port', usb_vid='1bcf', usb_pid='2d50', pixel_format='MJPG')
 USB_ROOT = Path('/sys/bus/usb/devices')
 NODE = Path(os.environ.get('PIPER_CAT_NODE', '/home/cat/piper_wired_node'))
