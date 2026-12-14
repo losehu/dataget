@@ -717,3 +717,46 @@ K
 0 到达间隔、0 漏帧，帧延迟最大 41.9–46.1 ms；控制间隔最大 8.8–10.5 ms；ACK 往返最大 2.5–4.8 ms。
 
 LubanCat 的内核没有 `PREEMPT_DYNAMIC`，切不了 full，所以那边改用独占 CPU + 中断绑核达到同样效果。
+
+# 九、索引格式：`manifest.jsonl` 与 `manifest.json`
+
+本分支把 episode 索引改成了**追加式** `manifest.jsonl`（一次录制约 125 字节），整份
+`manifest.json` 只在采集程序正常退出时写一次。改这个是因为原来每次 `reserve/pending/decide`
+都在 Tk UI 线程上重写 3.64 MB 的 `manifest.json` 并 `fsync`，走 sshfs 实测 773~932 ms，
+超过 LubanCat 的 `ui_lease`（WiFi 下 800 ms），直接导致看门狗锁停、从臂阻尼停机。
+
+`manifest.json` 仍然保留，因为有三个外部读者只认它，它们都不知道 jsonl 的存在：
+
+* `cat/piper_archive/archive_serve.py`（边录边传判断哪些 episode 可以搬走）
+* `skills/piper-cat-data-transfer/scripts/migrate.py`
+* 归档目录里自己那份 meta
+
+**副作用（必须知道）**：采集期间 `manifest.json` 不再更新，所以本次会话里新审核通过的
+episode，边录边传要等程序退出后才看得见。上次会话遗留的积压不受影响，照常搬。
+
+## 在本分支和 main 之间来回切换时
+
+`Library._load()` 是**优先读 `manifest.jsonl`** 的，没有才回落到 `manifest.json`。于是：
+
+* 从本分支切回 main（main 只读写 `manifest.json`，完全不碰 jsonl）→ 两份索引开始分叉；
+* 之后再切回本分支 → 它读那份停在切换时刻的旧 jsonl，**无视更新得多的 `manifest.json`**，
+  中间录的全部条目从索引里消失。
+
+所以切回 main 之前要走这两步：
+
+```sh
+# 1) 把 jsonl 回灌成整份 manifest.json（默认只报告，不写盘）
+python3 -I jsonl_to_manifest.py --root /home/cat/Piper网线遥操数据
+#    报告没问题再加 --apply；它会自动备份 manifest.json.bak-<时间>
+python3 -I jsonl_to_manifest.py --root /home/cat/Piper网线遥操数据 --apply
+
+# 2) 把 jsonl 改名存档，让以后回到本分支时正确地从 manifest.json 迁移
+mv manifest.jsonl manifest.jsonl.migrated-$(date +%Y%m%d-%H%M%S)
+```
+
+`jsonl_to_manifest.py` 的解析规则是逐字照抄 `library.py` 的 `_load()`（重复 id 后写覆盖、
+`_next_id` 控制行取最大、崩溃残行跳过），并有两条拒绝保护：jsonl 里缺少 `manifest.json`
+已有的条目、或 jsonl 的 `next_id` 更小，都拒绝覆盖并原样退出。
+
+**两步都必须在采集程序关闭时做**（锁文件 `~/piper_teleop_cat/.app.lock`）。程序运行期间
+它把索引放在内存里、退出时整份写回，这时候改盘上的文件只会被它覆盖掉。
