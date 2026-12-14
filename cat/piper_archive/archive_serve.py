@@ -10,7 +10,7 @@ Why it looks like this (all measured on this board, see README 边录边传):
     fill that would evict the camera processes' code pages (= simultaneous frame stalls);
   * this process and its sshd parent run SCHED_IDLE + nice 19 + ionice idle on CPU 0-1
     only, away from control (CPU2), dwc3 USB-NIC IRQ (CPU3) and cameras (CPU4-7);
-  * it stops sending while any *.partial.hdf5 exists (= recording) and for quiet_s after,
+  * it stops sending while an active or unverified *.partial.hdf5 exists and for quiet_s after,
     and it is rate limited otherwise;
   * a file is unlinked only if the manifest entry is unchanged and final, the stat
     signature is unchanged, and the SHA-256 ARM computed equals the one computed here
@@ -106,19 +106,100 @@ def safe(rel):
     return p
 
 
+_partials = {}
+QUARANTINE_IDLE_S = 30
+
+
+def _idle_quarantine(path):
+    # A lost acknowledgement can leave an explicitly quarantined file forever.
+    # Only release the global pause for a known, stable file without a writer.
+    # Its own episode stays ineligible for both transfer and deletion.
+    match = re.fullmatch(r'episode_(\d+)\.partial\.hdf5', path.name)
+    if path.parent != ROOT / 'raw' or not match:
+        return False
+    current = sig(path)
+    now = time.monotonic()
+    previous = _partials.get(path)
+    if not previous or previous[0] != current:
+        _partials[path] = current, now
+        return False
+    if now - previous[1] < QUARANTINE_IDLE_S:
+        return False
+    row = manifest().get(int(match[1]), {})
+    if (row.get('status') != 'quarantined'
+            or row.get('file') not in (None, '', str(path.relative_to(ROOT)))):
+        return False
+    with path.open('rb') as f:
+        fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return sig(path) == current
+
+
 def recording():
+    paths = set()
     for folder in WATCH:
         try:
             with os.scandir(ROOT / folder) as it:
-                if any(e.name.endswith('.partial.hdf5') for e in it):
-                    return True
+                paths.update(Path(e.path) for e in it if e.name.endswith('.partial.hdf5'))
         except FileNotFoundError:
             pass
-    return False
+    for old in _partials.keys() - paths:
+        del _partials[old]
+    try:
+        return any(not _idle_quarantine(path) for path in paths)
+    except (OSError, ValueError):
+        return True  # locked, raced with a rename or uncertain state
+
+
+_catalog_cache = None
+
+
+def _version(path):
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def manifest():
-    return {e['id']: e for e in json.loads((ROOT / 'manifest.json').read_text())['episodes']}
+    """Same committed view for listing and removal, including in-session journals."""
+    global _catalog_cache
+    snap, log = ROOT / 'manifest.json', ROOT / 'manifest.jsonl'
+    version = (_version(snap), _version(log))
+    if _catalog_cache is not None and _catalog_cache[0] == version:
+        return _catalog_cache[1]
+    data = json.loads(snap.read_bytes()) if version[0] else {'next_id': 1, 'episodes': []}
+    entries = {e['id']: e for e in data['episodes']}
+    if len(entries) != len(data['episodes']):
+        raise ValueError('duplicate episode ID')
+    if version[1]:
+        # A WiFi journal is a complete catalog. Never prefer a stale journal
+        # over newer or conflicting terminal states in a JSON snapshot.
+        logged, next_id = {}, 1
+        with log.open('rb') as source:
+            for line in source:
+                if not line.endswith(b'\n'):
+                    raise ValueError('incomplete index append')
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                if '_next_id' in entry:
+                    next_id = max(next_id, int(entry['_next_id']))
+                else:
+                    logged[entry['id']] = entry
+        if max(next_id, max(logged, default=0) + 1) < data['next_id']:
+            raise ValueError('stale journal')
+        for idx, old in entries.items():
+            new = logged.get(idx)
+            if new != old and (not new or old['status'] not in ('pending', 'writing')
+                               or new.get('created') != old.get('created')
+                               or (old['status'] == 'pending' and new['status'] == 'writing')):
+                raise ValueError('snapshot/journal conflict at episode %d' % idx)
+        entries = logged
+    if version != (_version(snap), _version(log)):
+        raise ValueError('catalog changed during read')
+    _catalog_cache = version, entries
+    return entries
 
 
 def groups():
@@ -161,8 +242,17 @@ class Pacer:
         self.quiet = float(req.get('quiet_s', 5))
         self.quiet_until = 0.0
         self.t0, self.sent = time.monotonic(), 0
-        self.next_check = 0.0
+        self.next_check = self.next_space = 0.0
         self.rec = False
+
+    def space(self):
+        # Progress heartbeats continue during long recordings. Sample the
+        # filesystem itself instead of repeatedly publishing an old snapshot.
+        now = time.monotonic()
+        if now < self.next_space:
+            return {}
+        self.next_space = now + 2
+        return {'free': free_bytes()}
 
     def before(self, n):
         while True:
@@ -177,7 +267,7 @@ class Pacer:
                     self.t0, self.sent = now, 0
             paused = (self.rec and self.rate_rec <= 0) or (not self.rec and now < self.quiet_until)
             if paused:
-                reply(dict(t='pause', recording=self.rec))
+                reply(dict(t='pause', recording=self.rec, **self.space()))
                 time.sleep(0.1)
                 self.t0, self.sent = time.monotonic(), 0
                 continue
@@ -232,7 +322,8 @@ def op_send(req):
             if not direct:
                 os.posix_fadvise(fd, off, n, os.POSIX_FADV_DONTNEED)
             h.update(view[:n])
-            out.write(b'{"t":"d","n":%d}\n' % n)
+            header = dict(t='d', n=n, **pacer.space())
+            out.write(json.dumps(header, separators=(',', ':')).encode() + b'\n')
             out.write(view[:n])
             off += n
         out.flush()
@@ -269,6 +360,9 @@ def op_delete(req):
     if live != entry or live.get('status') not in FINAL or live.get('file') not in files:
         return refuse(error='manifest entry changed or not final', id=i)
     current = groups().get(i, {})
+    if (sum(rel.endswith('.hdf5') for rel in current) != 1
+            or not live['file'].endswith('.hdf5') or any('.partial.' in rel for rel in current)):
+        return refuse(error='ambiguous or incomplete recording', id=i)
     if set(current) != set(files):
         return refuse(error='episode files changed', id=i)
     for rel, s in files.items():

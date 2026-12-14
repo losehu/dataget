@@ -8,6 +8,7 @@ import time
 import uuid
 
 import numpy as np
+from recorder import QualityAbort, mark_arm_drops
 from wired_client import get_link
 from storage import require_storage
 from camera_usb import require_usb3
@@ -28,12 +29,16 @@ class RemoteEpisode:
         self.request=uuid.uuid4().hex;self.started=time.monotonic();self.requested_started=self.started
         self.requested_wall=datetime.datetime.now().astimezone().isoformat()
         self.preparing=True;self.frames=0;self.error=self.path=None;self.quality={'issues':[]}
+        self.quality_only=False;self.dropped_samples=0
         self.stop,self.done=threading.Event(),threading.Event()
         self.discard_requested=False;self.abort_reason=None;self.raw=queue.Queue(maxsize=600)
         self.pending=queue.Queue(maxsize=8);self.link=get_link()
         history=[]
         if controller is not None:
             with controller.lock:history=list(controller.history)[-120:]
+        self.history_age=(time.monotonic()-history[-1]['t']) if history else float('inf')
+        self.history_span=(history[-1]['t']-history[0]['t']) if len(history)>1 else 0.0
+        self.sent_samples=0
         self.start_command=dict(type='START',request=self.request,cfg=cfg.copy(),task=task,diagnostic=diagnostic,
              duration=duration,episode_id=episode_id,has_controller=controller is not None,
              requested_wall=self.requested_wall,
@@ -52,51 +57,163 @@ class RemoteEpisode:
             output[name]=value
         return output
     def append_raw(self,sample):
-        if not self.stop.is_set():self.raw.put_nowait((sample,self.link.clock.offset))
+        """A full recording queue must never block the control loop."""
+        if self.stop.is_set():return
+        try:
+            self.raw.put_nowait((sample,self.link.clock.offset))
+        except queue.Full:
+            self.dropped_samples+=1
     def finish(self,reason=None):
         if self.stop.is_set():return
         self.abort_reason=reason;self.stop.set();self.pending.put_nowait(dict(type='FINISH',reason=reason))
     def discard(self):
         if self.stop.is_set():return
         self.discard_requested=True;self.stop.set();self.pending.put_nowait(dict(type='DISCARD'))
+    def arm_side_summary(self):
+        return ('ARM 侧: START 历史 %d 条/跨度 %.2f s/最新一条在 %.2f s 前(ARM 本地钟)；'
+                '录制期间已发 %d 条样本，丢弃 %d 条；clock offset=%.3f uncertainty=%.1f ms'
+                % (len(self.start_command.get('history') or ()),self.history_span,self.history_age,
+                   self.sent_samples,self.dropped_samples,
+                   self.link.clock.offset,self.link.clock.uncertainty*1000))
+
+    @staticmethod
+    def read_report(path,attempts=16,delay=.05):
+        """Allow a short retry for SSHFS metadata propagation."""
+        last = None
+        for _ in range(attempts):
+            try:
+                report = json.loads(Path(path).read_text())
+                if not (isinstance(report, dict) and 'error' in report
+                        and (report['error'] is None or isinstance(report['error'], str))
+                        and isinstance(report.get('path'), str)
+                        and type(report.get('frames')) is int and report['frames'] >= 0
+                        and isinstance(report.get('quality'), dict)
+                        and isinstance(report['quality'].get('issues'), list)
+                        and all(isinstance(s, str) for s in report['quality']['issues'])):
+                    raise ValueError('保存报告字段不完整')
+                q = report['quality']
+                for key in ('dropped_control_samples', 'arm_dropped_control_samples'):
+                    if type(q.get(key, 0)) is not int or q.get(key, 0) < 0:
+                        raise ValueError('保存报告丢样计数无效')
+                if q.get('arm_dropped_control_samples', 0) > q.get('dropped_control_samples', 0):
+                    raise ValueError('保存报告丢样计数不一致')
+                return report
+            except (OSError, ValueError) as error:
+                last = error
+                time.sleep(delay)
+        raise QualityAbort('LubanCat 保存报告读取失败：%s' % last)
+
+    def _send_record(self, message):
+        try:
+            if self.dropped_samples:
+                message['arm_dropped_control_samples'] = self.dropped_samples
+            self.cameras.send_record(message)
+        except (OSError, RuntimeError) as error:
+            if not self.link.healthy():
+                raise RuntimeError('控制连接中断，本地录制已请求停止') from error
+            raise QualityAbort('记录控制连接异常：' + (str(error) or type(error).__name__)) from error
+
+    def _complete(self, status):
+        self.stop.set()
+        try:
+            if not status.get('report'):
+                raise QualityAbort('LubanCat 保存报告不可用')
+            report = self.read_report(client_path(status['report']))
+            if (report.get('request', self.request) != self.request
+                    or report['frames'] != status['frames'] or report['path'] != status.get('path')
+                    or (status.get('error') and not report['error'])):
+                raise QualityAbort('LubanCat 报告与本次录制不匹配')
+        except QualityAbort as error:
+            # A read failure cannot erase a storage or hardware fault already
+            # published by the recorder over the live status channel.
+            if status.get('error') and status.get('quality_only') is not True:
+                raise RuntimeError(str(status['error'])) from error
+            raise
+        self.path = client_path(report['path'])
+        self.frames = report['frames']
+        self.error, self.quality = report['error'], report['quality']
+        self.quality_only = report.get('quality_only') is True
+        if not self.error and self.quality.get('fatal_error'):
+            self.error = str(self.quality['fatal_error'])
+            self.quality_only = False
+        self.quality['quality_only'] = self.quality_only
+        if not self.quality['issues']:
+            if self.quality.get('quality_checked', True) is not True:
+                self.quality['issues'].append('LubanCat 质检未完成，禁止训练导出')
+            elif self.quality.get('dropped_control_samples'):
+                self.quality['issues'].append('控制样本丢失，禁止训练导出')
+            elif '.aborted.' in self.path or self.quality_only:
+                self.quality['issues'].append('录制未正常完成，禁止训练导出')
+        if self.error:
+            if self.quality_only:
+                self.quality['fatal_error'] = None
+            if not self.quality_only and self.controller:
+                self.controller.request_stop('LubanCat 保存失败：' + self.error)
+            if not self.quality['issues']:
+                self.quality['issues'].append(self.error)
+            self.quality['issues'].append(self.arm_side_summary())
+        if self.frames < 2 and not self.discard_requested and not self.quality['issues']:
+            self.quality['issues'].append('不足两帧，禁止训练导出')
+
     def run(self,history):
         started_deadline=time.monotonic()+5;remote_seen=False
         final_deadline=None
         try:
             self.start_command['history']=[self.mapped(s,self.link.clock.offset) for s in history]
-            self.cameras.send_record(self.start_command)
+            self._send_record(self.start_command)
             while True:
+                if not self.link.healthy():
+                    raise RuntimeError('控制连接中断，本地录制已请求停止')
+                acquisition = self.link.last_status.get('acquisition') or {}
+                if acquisition.get('error'):
+                    raise RuntimeError('LubanCat 相机采集端异常：' + str(acquisition['error']))
                 samples=[]
                 for _ in range(120):
                     try:samples.append(self.mapped(*self.raw.get_nowait()))
                     except queue.Empty:break
-                if samples:self.cameras.send_record(dict(type='SAMPLES',request=self.request,samples=samples))
-                while not self.pending.empty():
-                    command=self.pending.get_nowait();command['request']=self.request;self.cameras.send_record(command)
+                if samples:
+                    self._send_record(dict(type='SAMPLES',request=self.request,samples=samples))
+                    self.sent_samples+=len(samples)
+                # Drain all already queued samples before sending FINISH.
+                if not self.pending.empty() and (self.raw.empty() or self.abort_reason or self.discard_requested):
+                    command = self.pending.get_nowait()
+                    command['request'] = self.request
+                    self._send_record(command)
                 acquisition=self.link.last_status.get('acquisition') or {}
                 status=acquisition.get('record') or {}
                 if status.get('request')==self.request:
-                    remote_seen=True;self.preparing=False
+                    remote_seen = True
+                    self.preparing = not (status['frames'] or status.get('stopping') or status.get('done'))
                     self.started=self.link.clock.local(status['started']);self.frames=status['frames']
                     if status.get('path'):self.path=client_path(status['path'])
                     if status.get('stopping'):self.stop.set()
                     if status.get('done'):
-                        report_path=client_path(status['report'])
-                        report=json.loads(Path(report_path).read_text())
-                        self.path=client_path(report['path']);self.frames=report['frames']
-                        self.error=report['error'];self.quality=report['quality']
-                        if self.error and self.controller:self.controller.request_stop('LubanCat 保存失败：'+self.error)
+                        self._complete(status)
                         return
-                if not remote_seen and time.monotonic()>started_deadline:raise RuntimeError('LubanCat 本地录制 5 秒未就绪')
+                if not remote_seen and time.monotonic()>started_deadline:raise QualityAbort('LubanCat 本地录制 5 秒未就绪')
                 if self.stop.is_set():
                     if final_deadline is None:final_deadline=time.monotonic()+12
-                    if time.monotonic()>final_deadline:raise RuntimeError('LubanCat 保存完成确认超时')
-                if not self.link.healthy():raise RuntimeError('控制连接中断，本地录制已请求停止')
-                if self.cameras.errors:raise RuntimeError('记录控制连接异常：'+str(self.cameras.errors))
+                    if time.monotonic()>final_deadline:raise QualityAbort('LubanCat 保存完成确认超时')
+                if self.cameras.errors:raise QualityAbort('记录控制连接异常：'+str(self.cameras.errors))
                 time.sleep(.008)
         except Exception as error:
-            self.error=str(error);self.quality={'issues':['LubanCat 本地录制中止：'+self.error],'fatal_error':self.error}
-            if self.controller:self.controller.request_stop(self.error)
-            try:self.cameras.send_record(dict(type='FINISH',request=self.request,reason=self.error))
-            except (OSError,RuntimeError):pass
-        finally:self.stop.set();self.done.set()
+            self.error = str(error) or type(error).__name__
+            self.quality_only = isinstance(error, QualityAbort) and self.link.healthy()
+            self.quality = {'issues': ['LubanCat 本地录制中止：' + self.error, self.arm_side_summary()],
+                            'fatal_error': None if self.quality_only else self.error,
+                            'quality_only': self.quality_only, 'quality_checked': False}
+            if self.controller and not self.quality_only:
+                self.controller.request_stop(self.error)
+            try:
+                self.cameras.send_record(dict(type='FINISH', request=self.request,
+                                              reason=self.error, quality_only=self.quality_only,
+                                              arm_dropped_control_samples=self.dropped_samples))
+            except (OSError, RuntimeError):
+                pass
+        finally:
+            self.stop.set()
+            try:
+                # Older Cat versions do not echo the ARM drop counter.
+                mark_arm_drops(self.quality, self.dropped_samples)
+            finally:
+                self.done.set()

@@ -15,8 +15,11 @@ The result is clipped per joint, slew-limited and masked to assist_joints.
 The software tracking guard (control.TrackingGuard) is unchanged.
 """
 import math
+import queue
+import tempfile
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 
 import numpy as np
@@ -133,7 +136,10 @@ class MitAssist:
         self.f_max = float(c.get('max_force_n', 20.0))
         self.engage_window = float(m.get('engage_window_s', .5))
         self.engage_max = math.radians(float(m.get('engage_max_error_deg', 4.0)))
-        self.dh = int(cfg.get('dh_is_offset', 1))
+        dh = m.get('dh_is_offset', cfg.get('dh_is_offset', 1))
+        if dh not in (0, 1):
+            raise RuntimeError('dh_is_offset 必须为 0 或 1')
+        self.dh = int(dh)
         if (not 0 < self.slew <= 200 or not 0 <= self.vel_max <= 10 or not 0 <= self.k_cart <= 20000
                 or not 0 <= self.db_cart <= .05 or not 0 <= self.f_max <= 80
                 or not 0 < self.engage_window <= 2 or not 0 < self.engage_max <= math.radians(10)):
@@ -142,9 +148,17 @@ class MitAssist:
 
     def retune(self, new, now, ramp=.3):
         """Adopt gains from another (validated) MitAssist while following; kp/kd ramp over `ramp` s."""
+        if not math.isfinite(ramp) or ramp <= 0:
+            raise ValueError('MIT 增益过渡时间必须为正值')
+        # Start a fresh check at the next target, without erasing a prior check
+        # that is still in force. Slider changes can arrive faster than a window.
+        if self.started is not None and now - self.started <= self.engage_window:
+            self._prior_checks.append((self.started, self.e0, self.engage_window, self.engage_max))
+        self.started = self.e0 = None
+        self._confirm = getattr(new, '_confirm', None)
         self.ramp = (now, ramp, self.kp.copy(), self.kd.copy(), new.kp.copy(), new.kd.copy())
         for name in ('deadband', 'gain', 'tmax', 'mask', 'slew', 'vel_ff', 'vel_max', 'vel_tau', 'pos_tau', 'space',
-                     'k_cart', 'db_cart', 'f_max'):
+                     'k_cart', 'db_cart', 'f_max', 'engage_window', 'engage_max', 'dh'):
             setattr(self, name, getattr(new, name))
 
     def _apply_ramp(self, now):
@@ -158,6 +172,8 @@ class MitAssist:
 
     def reset(self):
         self.ramp = None
+        self._prior_checks = []
+        self._confirm = None
         self.tau = np.zeros(6)
         self.vel_f = np.zeros(6)
         self.ref = None           # filtered position target (state)
@@ -182,18 +198,28 @@ class MitAssist:
             tau = np.clip(tau, -self.tmax, self.tmax)
         return np.where(self.mask, tau, 0.0), force
 
+    @staticmethod
+    def _check_growth(now, error, start, baseline, window, limit):
+        if now - start > window:
+            return
+        growth = error - baseline
+        if np.max(growth) > limit:
+            j = int(np.argmax(growth))
+            raise RuntimeError('MIT 接管或调参 %.2f s 内 J%d 偏离增加 %.1f°（%.1f°→%.1f°，上限 +%.1f°），停止'
+                               % (now-start, j+1, math.degrees(growth[j]), math.degrees(baseline[j]),
+                                  math.degrees(error[j]), math.degrees(limit)))
+
     def step(self, target, q, now):
         """Advance the assist torque. Returns (tau, vel_ref)."""
         self._apply_ramp(now)
-        e = np.asarray(target[:6], float) - np.asarray(q[:6], float)
+        error = np.abs(np.asarray(target[:6], float) - np.asarray(q[:6], float))
+        if self._prior_checks:
+            self._prior_checks = [c for c in self._prior_checks if now - c[0] <= c[2]]
+            for check in self._prior_checks:
+                self._check_growth(now, error, *check)
         if self.started is None:
-            self.started, self.e0 = now, np.abs(e)
-        growth = np.abs(e) - self.e0
-        if now - self.started <= self.engage_window and np.max(growth) > self.engage_max:
-            j = int(np.argmax(growth))
-            raise RuntimeError('MIT 接管 %.2f s 内 J%d 偏离增加 %.1f°（%.1f°→%.1f°，上限 +%.1f°），停止；请检查 kp/kd'
-                               % (now-self.started, j+1, math.degrees(growth[j]), math.degrees(self.e0[j]),
-                                  math.degrees(abs(e[j])), math.degrees(self.engage_max)))
+            self.started, self.e0 = now, error
+        self._check_growth(now, error, self.started, self.e0, self.engage_window, self.engage_max)
         desired, force = self.desired_torque(target, q)
         if self.prev is None:
             dt, vel = 0.0, np.zeros(6)
@@ -224,8 +250,9 @@ class MitAssist:
         target = self.smooth_target(target, now)
         tau, vel = self.step(target, q, now)
         frames = [(MIT_IDS[j], encode_mit(target[j], vel[j], self.kp[j], self.kd[j], tau[j])) for j in range(6)]
-        sent_pos = np.array([decode_mit(d)[0] for _, d in frames])
-        return frames, sent_pos
+        decoded = np.asarray([decode_mit(d) for _, d in frames])
+        self.last['encoded_tau'] = decoded[:, 4].copy()
+        return frames, decoded[:, 0]
 
     def command(self, bus, target, q, now, cfg, *, follow=False, refresh_mode=False):
         """MIT counterpart of hardware.command_target; returns the quantized values sent."""
@@ -242,30 +269,43 @@ class MitAssist:
                 transmit(bus, *MIT_MODE_FRAME)
             for cid, data in frames:
                 transmit(bus, cid, data)
+        self.last['sent_tau'] = self.last.pop('encoded_tau')
+        if self.ramp is None and self._confirm is not None:
+            self._confirm()  # queue only, watcher owns file I/O
+            self._confirm = None
         return np.r_[sent_pos, grip / 1e6]
 
 
-def read_efforts(reader):
-    """Joint torque (Nm) from 0x251-0x256 if the bridge forwards them, else NaN."""
+def read_efforts(reader, *, strict=False):
+    """Only position mode may omit the high-speed effort frames."""
     try:
         frames = reader.get(list(HIGH_SPEED_IDS), max_age=.1)
-    except Exception:
+        if len(frames) != 6 or any(len(d) < 4 or not math.isfinite(t) for d, t in frames):
+            raise ValueError('力矩帧不完整或时间无效')
+        cur = np.array([int.from_bytes(d[2:4], 'big', signed=True) for d, _ in frames], dtype=float)
+    except Exception as error:
+        if strict:
+            raise RuntimeError('MIT 振荡保护缺少有效力矩反馈（时限 100 ms），已停止：'
+                               + (str(error) or type(error).__name__)) from error
         return np.full(6, np.nan)
-    cur = np.array([int.from_bytes(d[2:4], 'big', signed=True) for d, _ in frames], dtype=float)
     return cur * EFFORT_COEF / 1000.0
 
 
 class MitTelemetry:
-    """Fixed-size ring, filled on the control thread without I/O; saved in a background thread."""
+    """One row per successful send. t/q/effort describe the cycle before sending,
+    target/tau the decoded command, and t_send the bus timestamp in the ARM clock.
+    The first 26 columns preserve the original layout.
+    """
     COLS = (['t'] + ['target%d' % j for j in range(1, 7)] + ['q%d' % j for j in range(1, 7)]
-            + ['effort%d' % j for j in range(1, 7)] + ['tau_assist%d' % j for j in range(1, 7)] + ['mit'])
+            + ['effort%d' % j for j in range(1, 7)] + ['tau_assist%d' % j for j in range(1, 7)] + ['mit', 't_send'])
 
     def __init__(self, folder, rows=120*60*15):
         self.folder = Path(folder)
-        self.buf = np.full((rows, len(self.COLS)), np.nan, dtype=np.float32)
+        # Absolute monotonic seconds exceed float32 resolution at 120 Hz.
+        self.buf = np.full((rows, len(self.COLS)), np.nan, dtype=np.float64)
         self.n = 0
 
-    def add(self, now, target, q, effort, tau, mit):
+    def add(self, now, target, q, effort, tau, mit, *, sent_at=None):
         i = self.n % len(self.buf)
         row = self.buf[i]
         row[0] = now
@@ -274,6 +314,7 @@ class MitTelemetry:
         row[13:19] = effort
         row[19:25] = tau
         row[25] = 1.0 if mit else 0.0
+        row[26] = np.nan if sent_at is None else sent_at
         self.n += 1
 
     def flush(self, reason, meta):
@@ -285,14 +326,22 @@ class MitTelemetry:
         self.n = 0
 
         def write():
+            tmp = None
             try:
                 self.folder.mkdir(exist_ok=True)
                 path = self.folder / time.strftime('mit_telemetry_%Y%m%d_%H%M%S.npz')
-                np.savez_compressed(path, data=data, columns=np.array(self.COLS),
-                                    stop_reason=str(reason or ''), meta=str(meta))
+                with tempfile.NamedTemporaryFile(dir=self.folder, suffix='.tmp', delete=False) as tmp:
+                    np.savez_compressed(tmp, data=data, columns=np.array(self.COLS),
+                                        stop_reason=str(reason or ''), meta=str(meta))
+                Path(tmp.name).replace(path)
             except Exception as error:   # telemetry must never affect control
+                if tmp is not None:
+                    with suppress(OSError):
+                        Path(tmp.name).unlink(missing_ok=True)
                 print('MIT telemetry write failed: ' + str(error), flush=True)
-        threading.Thread(target=write, name='mit-telemetry-writer', daemon=True).start()
+        worker = threading.Thread(target=write, name='mit-telemetry-writer', daemon=False)
+        worker.start()
+        return worker
 
 
 class OscillationGuard:
@@ -305,14 +354,17 @@ class OscillationGuard:
     def __init__(self, p2p_limit=(8, 8, 8, 3, 3, 3), window=.3, reversals=4):
         self.limit = np.broadcast_to(np.asarray(p2p_limit, float), (6,)).copy()
         self.window, self.reversals = float(window), int(reversals)
+        if not np.all(np.isfinite(self.limit) & (self.limit > 0)):
+            raise ValueError('MIT 振荡保护阈值必须为有限正值')
         self.t, self.f = [], []
 
     def reset(self):
         self.t, self.f = [], []
 
     def update(self, now, effort):
-        if not np.isfinite(effort).all():
-            return
+        if np.shape(effort) != (6,) or not np.isfinite(effort).all():
+            self.reset()
+            raise RuntimeError('MIT 振荡保护力矩反馈无效，已停止')
         self.t.append(now)
         self.f.append(np.asarray(effort, float).copy())
         while self.t and self.t[0] < now - self.window:
@@ -339,12 +391,14 @@ class GainWatcher:
         self.path, self.cfg, self.log_dir, self.period = Path(path), dict(cfg), Path(log_dir), period
         self.lock = threading.Lock()
         self.pending = None
+        self.confirmed = queue.SimpleQueue()
         self.stop = threading.Event()
         try:
             self.mtime = self.path.stat().st_mtime_ns
         except OSError:
             self.mtime = None
-        threading.Thread(target=self.run, name='mit-gain-watcher', daemon=True).start()
+        self.thread = threading.Thread(target=self.run, name='mit-gain-watcher', daemon=True)
+        self.thread.start()
 
     def take(self):
         with self.lock:
@@ -360,28 +414,46 @@ class GainWatcher:
             tmp.replace(self.log_dir / 'mit_live_ack.json')
             with (self.log_dir / 'mit_gain_changes.jsonl').open('a') as f:
                 f.write(self._json.dumps(dict(fields, wall=time.time()), ensure_ascii=False) + '\n')
-        except OSError:
-            pass
+        except OSError as error:
+            print('MIT 参数回执写入失败:', error, flush=True)
 
     def run(self):
-        while not self.stop.wait(self.period):
+        while True:
+            done = self.stop.wait(self.period)
+            while not self.confirmed.empty():
+                self._ack(**self.confirmed.get_nowait())
+            if done:
+                return
             try:
                 m = self.path.stat().st_mtime_ns
             except OSError:
                 continue
             if m == self.mtime:
                 continue
-            self.mtime = m
+            with self.lock:
+                self.pending = None
             try:
                 mit_cfg = self._json.loads(self.path.read_text())
+                if self.path.stat().st_mtime_ns != m:
+                    continue
+                for key in ('enabled', 'telemetry', 'oscillation_p2p_nm'):
+                    if mit_cfg.get(key) != self.cfg['mit_assist'].get(key):
+                        raise ValueError(key + ' 仅在停止后重新启动跟随时读取')
                 new = MitAssist(dict(self.cfg, mit_assist=mit_cfg))
             except Exception as error:   # half-written or invalid: keep the running gains
-                self._ack(ok=False, error=str(error)[:200])
+                self.mtime = m
+                self._ack(ok=False, mtime_ns=m, error=str(error)[:200])
                 continue
+            self.mtime = m
+            # Polling a valid file alone cannot prove that the new command ran.
+            receipt = dict(ok=True, mtime_ns=m, kp=new.kp.tolist(), kd=new.kd.tolist(),
+                           gain=np.deg2rad(new.gain).tolist(), max_torque=new.tmax.tolist(),
+                           engage_window_s=new.engage_window, engage_max_error_deg=math.degrees(new.engage_max),
+                           dh_is_offset=new.dh)
+            new._confirm = lambda r=receipt, out=self.confirmed: out.put(r)
             with self.lock:
                 self.pending = new
-            self._ack(ok=True, kp=[round(x, 2) for x in new.kp], kd=[round(x, 3) for x in new.kd],
-                      gain=[round(float(x) / 57.29578, 3) for x in new.gain], max_torque=list(map(float, new.tmax)))
 
     def close(self):
         self.stop.set()
+        self.thread.join(timeout=.3)

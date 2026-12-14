@@ -6,6 +6,7 @@ The output path must not exist. Diagnostic/aborted files are excluded by default
 """
 import argparse
 import json
+import tempfile
 from pathlib import Path
 
 import av
@@ -69,16 +70,26 @@ def export(raw, output, include_diagnostics=False):
     raw, output = Path(raw), Path(output)
     if output.exists():
         raise FileExistsError('Refusing to overwrite: ' + str(output))
-    partial = output.with_name(output.name + '.partial')
-    if partial.exists():
-        raise FileExistsError('Previous incomplete export: ' + str(partial))
     files = []
     for p in sorted(raw.glob('episode_*.hdf5')):
-        if '.partial.' in p.name or '.aborted.' in p.name:
+        if any(marker in p.name for marker in ('.partial.', '.aborted.', '.pending.')):
             continue
         with h5py.File(p) as f:
-            if not f.attrs.get('complete', False):
+            if not f.attrs.get('complete', False) or not f.attrs.get('quality_checked', True):
                 continue
+            if 'quality_checked' in f.attrs and 'quality_json' not in f.attrs:
+                print('skip missing quality report:', p.name)
+                continue
+            if 'quality_json' in f.attrs and not f.attrs.get('diagnostic', False):
+                try:
+                    q = json.loads(f.attrs['quality_json'])
+                except (TypeError, ValueError):
+                    q = None
+                if (not isinstance(q, dict) or q.get('issues') != [] or q.get('fatal_error')
+                        or q.get('quality_checked', True) is not True or q.get('quality_only')
+                        or q.get('dropped_control_samples') or q.get('arm_dropped_control_samples')):
+                    print('skip failed quality report:', p.name)
+                    continue
             if f.attrs.get('diagnostic', False) and not include_diagnostics:
                 continue
             if not f.attrs.get('diagnostic', False):
@@ -86,11 +97,30 @@ def export(raw, output, include_diagnostics=False):
                     print('skip unreviewed or quality-flagged episode:', p.name)
                     continue
             recorded_cfg=json.loads(f.attrs['config_json'])
+            if not f.attrs.get('diagnostic', False) and 'timing/control_sample_age' in f:
+                ages = np.asarray(f['timing/control_sample_age'][:], dtype=float) * 1000
+                limit = float(recorded_cfg.get('max_image_action_skew_ms', 20))
+                if (not np.isfinite(limit) or limit <= 0 or not np.isfinite(ages).all()
+                        or np.any((ages < 0) | (ages > limit)) or len(ages) != len(f['action'])):
+                    print('skip invalid image/action timing:', p.name)
+                    continue
             require_storage(dict(recorded_cfg,data_root=str(output)))
         files.append(p)
     if not files:
         raise ValueError('No complete training episodes. Diagnostic/aborted files are excluded.')
-    partial.mkdir(parents=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Each attempt owns just its own staging path. An interrupted older export
+    # is left intact and can never be mistaken for the new output.
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=output.name + '.', suffix='.partial') as tmp:
+        partial = Path(tmp)
+        _write_dataset(files, partial)
+        if output.exists():
+            raise FileExistsError('Refusing to overwrite: ' + str(output))
+        partial.rename(output)
+    return output
+
+
+def _write_dataset(files, partial):
     meta = partial / 'meta'
     meta.mkdir()
     tasks, episodes, episode_stats, provenance = [], [], [], []
@@ -104,6 +134,8 @@ def export(raw, output, include_diagnostics=False):
             names = [c['name'] for c in cfg['cameras']]
             this_fps = int(f.attrs['fps'])
             n = len(f['action'])
+            if n < 2 or this_fps <= 0:
+                raise ValueError('Invalid frame count or fps: ' + str(source))
             if config0 is None:
                 config0, fps, cameras = cfg, this_fps, names
                 camera_roles = camera_manifest(cfg)
@@ -129,7 +161,7 @@ def export(raw, output, include_diagnostics=False):
             if any(len(f['observations/images/' + name]) != n for name in cameras):
                 raise ValueError('Unequal image/action lengths')
             measured = float(f.attrs.get('measured_fps', fps))
-            if abs(measured - fps) > .5:
+            if not np.isfinite(measured) or measured <= 0 or abs(measured - fps) > .5:
                 raise ValueError('Recording rate deviates from configured fps: ' + str(source))
             task = str(f.attrs['task'])
             if task not in tasks:
@@ -183,8 +215,6 @@ def export(raw, output, include_diagnostics=False):
                           'max': np.max([s['max'] for s in ss], axis=0).tolist(),
                           'mean': mean.tolist(), 'std': np.sqrt(variance).tolist(), 'count': [int(weights.sum())]}
     (meta / 'stats.json').write_text(json.dumps(aggregate))
-    partial.rename(output)
-    return output
 
 
 if __name__ == '__main__':

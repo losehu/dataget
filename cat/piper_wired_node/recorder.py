@@ -29,6 +29,48 @@ _active_cat_recordings = 0
 _restore_automatic_gc = False
 MAX_FEEDBACK_AGE = .025
 MIN_FREE_RECORDING_BYTES = 128 * 1024 * 1024
+# The acquisition cutoff is independent of the stricter training/export check.
+CONTROL_SAMPLE_MAX_AGE = .05
+CONTROL_SAMPLE_STARTUP = 2.0
+
+
+class QualityAbort(RuntimeError):
+    """Abort the episode only. Camera, control and storage failures remain fatal."""
+
+
+def mark_arm_drops(report, dropped):
+    # ARM transmits a cumulative counter with SAMPLES/FINISH. Merge it once,
+    # even when both sides independently report the same overflow.
+    previous = report.get('arm_dropped_control_samples', 0)
+    if dropped <= previous:
+        return
+    report['arm_dropped_control_samples'] = dropped
+    report['dropped_control_samples'] = report.get('dropped_control_samples', 0) + dropped - previous
+    report['issues'].append('ARM 样本队列已满，丢弃 %d 条控制样本，禁止训练导出' % dropped)
+
+
+def measured_fps(stamps):
+    if len(stamps) < 2 or not np.isfinite(stamps).all() or np.any(np.diff(stamps) <= 0):
+        raise QualityAbort('图像时间戳无效或未严格递增，无法计算帧率')
+    value = (len(stamps) - 1) / float(stamps[-1] - stamps[0])
+    if not np.isfinite(value) or value <= 0:
+        raise QualityAbort('无效的实测帧率')
+    return value
+
+
+def classify_control_sample_age(sample_age, hard_sample_age):
+    """Return ok/stale or abort the recording at the selected link's cutoff."""
+    if not np.isfinite(sample_age) or sample_age < 0:
+        raise QualityAbort('图像与控制样本时间戳无效')
+    if sample_age <= CONTROL_SAMPLE_MAX_AGE:
+        return 'ok'
+    if not hard_sample_age:
+        raise QualityAbort('图像与控制样本间隔超过 50 ms')
+    if sample_age > hard_sample_age:
+        raise QualityAbort('图像与控制样本间隔超过 %.0f ms，样本通道中断' % (hard_sample_age * 1000))
+    return 'stale'
+
+
 # 底盘记录的是操作员的手柄指令，不是实测速度。写死在文件属性里，分析时不用再猜。
 BASE_COMMAND_ATTRS = {
     'base_command_semantics':
@@ -303,18 +345,28 @@ class Episode:
         self.stop = threading.Event()
         self.done = threading.Event()
         self.raw = queue.Queue(maxsize=600)
+        self.dropped_samples = 0
+        self.arm_dropped_samples = 0
         self.error, self.path, self.frames = None, None, 0
         self.abort_reason = None
+        self.quality_only = False
+        self.abort_quality_only = False
         self.discard_requested = False
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
     def append_raw(self, sample):
         if not self.stop.is_set():
-            self.raw.put_nowait(sample)
+            try:
+                self.raw.put_nowait(sample)
+            except queue.Full:
+                self.dropped_samples += 1
 
-    def finish(self, reason=None):
-        self.abort_reason = reason
+    def finish(self, reason=None, quality_only=False):
+        # A late recording error must not replace a previously reported control fault.
+        if not getattr(self, 'abort_reason', None) or (reason and not quality_only and self.abort_quality_only):
+            self.abort_reason = reason
+            self.abort_quality_only = quality_only
         self.stop.set()
 
     def discard(self):
@@ -361,6 +413,18 @@ class Episode:
                 raise
         batch.flush(f)
 
+    def sample_diagnostics(self, anchor, sample):
+        """Add timing context without interfering with abort handling."""
+        try:
+            history = list(getattr(self.controller, 'history', None) or ())
+            newest = history[-1] if history else None
+            return ('（诊断: 图像 t=%.3f；配到 t=%.3f t_send=%.3f；缓冲 %d 条；最新 t=%s t_send=%s；已写 %d 帧）'
+                    % (anchor['t'], sample['t'], sample['t_send'], len(history),
+                       ('%.3f' % newest['t']) if newest else '无',
+                       ('%.3f' % newest['t_send']) if newest else '无', self.frames))
+        except Exception as error:                      # 诊断本身绝不能把中止搞砸
+            return '（诊断不可用: %s）' % error
+
     def _record(self):
         root = Path(self.cfg['data_root']) / ('diagnostics' if self.diagnostic else 'raw')
         name = ('episode_%06d' % self.episode_id) if self.episode_id is not None else 'episode_' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
@@ -372,6 +436,12 @@ class Episode:
         duplicates, largest_skew = 0, 0.0
         last_sync = time.monotonic()
         batch = FrameBatch()
+        hard_sample_age = 0.0  # Wired recording cutoff: 50 ms.
+        stale_samples, max_sample_age = 0, 0.0
+        startup_at = time.monotonic()
+        skipped = 0
+        first_anchor_delay = None
+        created = False
         public_config = self.cfg.copy()
         if self.cfg.get('recording_host')=='cat':
             relative = Path(self.cfg['data_root']).relative_to('/home/cat/Piper网线遥操数据')
@@ -387,6 +457,11 @@ class Episode:
                 elapsed = max(0.0, self.started - self.cfg['record_requested_monotonic'])
                 started_wall = requested_wall + datetime.timedelta(seconds=elapsed)
             with h5py.File(partial, 'x') as f:
+                created = True
+                f.attrs['quality_checked'] = False
+                f.attrs['image_action_export_limit_ms'] = self.cfg.get('max_image_action_skew_ms', 20)
+                f.attrs['control_sample_age_limit_s'] = CONTROL_SAMPLE_MAX_AGE
+                f.attrs['control_sample_hard_age_s'] = hard_sample_age or CONTROL_SAMPLE_MAX_AGE
                 f.attrs.update({'schema': 'piper_teleop_v1', 'sim': False, 'compress': True,
                                 'complete': False, 'review_status': 'pending',
                                 'diagnostic': self.diagnostic, 'fps': self.cfg['fps'],
@@ -443,14 +518,40 @@ class Episode:
                     skew = max(frame['t'] for frame in pair)-min(frame['t'] for frame in pair)
                     largest_skew = max(largest_skew, skew)
                     duplicates += int(other['number'] == last_other)
+                    # The START history can predate the first usable live sample.
+                    live_from = getattr(self.controller, 'live_from', float('-inf'))
+                    if live_from is None or anchor['t'] < live_from:
+                        if time.monotonic() - startup_at > CONTROL_SAMPLE_STARTUP:
+                            raise QualityAbort('录制启动 2 秒内没有与图像匹配的实时控制样本')
+                        skipped += 1
+                        time.sleep(.001)
+                        continue
+                    if first_anchor_delay is None:
+                        first_anchor_delay = max(0., float(anchor['t'] - self.started))
                     if self.diagnostic and self.controller is None:
                         sample = {'t': anchor['t'], 't_send': anchor['t'], 'state': np.zeros(7),
                                   'action': np.zeros(7), 'leader': np.zeros(7),
                                   'state_times': np.full(4, anchor['t']), 'leader_times': np.full(4, anchor['t'])}
                     else:
-                        sample = self.controller.sample_before(anchor['t'])
-                    if anchor['t'] - sample['t'] > .05:
-                        raise RuntimeError('图像与控制样本间隔超过 50 ms')
+                        try:
+                            sample = self.controller.sample_before(anchor['t'])
+                        except QualityAbort:
+                            self.flush_frame_batch(root, f, batch)
+                            raise
+                    # t_send is CAN enqueue time. Preserve the original t for a
+                    # separate cycle-to-enqueue statistic on every transport.
+                    sample_age = anchor['t'] - sample['t_send']
+                    command_ack_lag = sample['t_send'] - sample['t']
+                    try:
+                        stale_samples += classify_control_sample_age(sample_age, hard_sample_age) == 'stale'
+                    except QualityAbort as error:
+                        # Preserve the last one or two previously valid rows
+                        # for inspection in the aborted file.
+                        self.flush_frame_batch(root, f, batch)
+                        raise QualityAbort(str(error) + self.sample_diagnostics(anchor, sample))
+                    max_sample_age = max(max_sample_age, sample_age)
+                    batch.append('timing/control_sample_age', sample_age, 'float64')
+                    batch.append('timing/control_command_ack_lag', command_ack_lag, 'float64')
                     batch.append('timestamp', self.frames / self.cfg['fps'], 'float64')
                     batch.append('timing/anchor_monotonic', anchor['t'], 'float64')
                     batch.append('timing/control_monotonic', sample['t'], 'float64')
@@ -508,9 +609,9 @@ class Episode:
                 f.attrs['camera_pairing_dropped_json'] = json.dumps(pairer.dropped)
                 f.attrs['operator_discarded'] = self.discard_requested
                 if self.abort_reason:
-                    raise RuntimeError(self.abort_reason)
+                    raise (QualityAbort if self.abort_quality_only else RuntimeError)(self.abort_reason)
                 if self.frames < 2 and not self.discard_requested:
-                    raise RuntimeError('不足两帧，未保存为训练数据')
+                    raise QualityAbort('不足两帧，未保存为训练数据')
                 if (self.cfg.get('recording_host') == 'cat' and not self.diagnostic
                         and not self.discard_requested and 'control/state_times' in f):
                     # Later control samples may contain feedback captured before
@@ -518,40 +619,87 @@ class Episode:
                     realign_recorded_feedback(f)
                 if self.frames > 1:
                     actual = f['timing/anchor_monotonic'][:]
-                    f.attrs['measured_fps'] = (len(actual) - 1) / (actual[-1] - actual[0])
+                    f.attrs['measured_fps'] = measured_fps(actual)
+                f.attrs['control_sample_stale_frames'] = stale_samples
+                f.attrs['control_sample_max_age_s'] = max_sample_age
                 f.attrs['cam1_reused_frames'] = duplicates
                 f.attrs['max_camera_frame_skew_s'] = largest_skew
                 f.attrs['complete'] = not self.discard_requested
                 _sync_episode_file(f, self.cfg)
             target = root / (name + ('.hdf5' if self.diagnostic else '.pending.hdf5'))
+            if target.exists():
+                raise FileExistsError(str(target))
             partial.rename(target)
             self.path = str(target)
         except Exception as e:
-            self.error = str(e)
+            self.error = str(e) or type(e).__name__
+            self.quality_only = isinstance(e, QualityAbort)
             self.stop.set()
-            try:
-                with h5py.File(partial, 'a') as f:
-                    f.attrs['complete'] = False
-                    f.attrs['error'] = self.error
-                    f.attrs['operator_discarded'] = self.discard_requested
-                    f.attrs['camera_pairing_dropped_json'] = json.dumps(pairer.dropped)
-                target = root / (name + '.aborted.hdf5')
-                partial.rename(target)
-                self.path = str(target)
-            except Exception:
-                self.path = str(partial)
-            if self.controller:
+            if created:
+                try:
+                    with h5py.File(partial, 'r+') as f:
+                        f.attrs['complete'] = False
+                        f.attrs['error'] = self.error
+                        f.attrs['quality_only_abort'] = self.quality_only
+                        f.attrs['operator_discarded'] = self.discard_requested
+                        f.attrs['camera_pairing_dropped_json'] = json.dumps(pairer.dropped)
+                    target = root / (name + '.aborted.hdf5')
+                    if target.exists():
+                        raise FileExistsError(str(target))
+                    partial.rename(target)
+                    self.path = str(target)
+                except Exception as cleanup:
+                    self.error += '；保存中止记录失败：' + (str(cleanup) or type(cleanup).__name__)
+                    self.quality_only = False
+            if self.controller and not self.quality_only:
                 self.controller.request_stop('记录失败: ' + self.error)
         finally:
-            try:
-                self.quality = inspect_quality(self.path, self.cfg, self.camera_start,
-                                               self.cameras.counter_snapshot(), self.error)
-                with h5py.File(self.path, 'r+') as f:
-                    f.attrs['quality_json'] = json.dumps(self.quality, ensure_ascii=False)
-                    f.flush()
-                    os.fsync(f.id.get_vfd_handle())
-            except Exception as e:
-                self.quality = {'issues': ['质量检查失败: ' + str(e)], 'fatal_error': self.error}
+            if created:
+                self._quality_report(skipped, first_anchor_delay)
+            else:
+                self.quality = {'issues': [self.error], 'fatal_error': self.error}
+
+    def _quality_report(self, skipped, first_anchor_delay):
+        try:
+            report = inspect_quality(self.path, self.cfg, self.camera_start,
+                                     self.cameras.counter_snapshot(), self.error)
+            report.update(startup_skipped_frames=skipped, startup_delay_s=first_anchor_delay,
+                          duplicate_samples=getattr(self.controller, 'duplicates', 0),
+                          dropped_control_samples=self.dropped_samples,
+                          quality_only=self.quality_only)
+            if self.quality_only:
+                report['fatal_error'] = None
+            if self.dropped_samples:
+                report['issues'].append('本地录制样本队列已满，丢失 %d 条，禁止训练导出' % self.dropped_samples)
+            mark_arm_drops(report, self.arm_dropped_samples)
+            if self.error:
+                self.frames = report.get('frames', self.frames)
+            report['quality_checked'] = True
+            encoded = json.dumps(report, ensure_ascii=False, allow_nan=False)
+            self.quality = report
+            with h5py.File(self.path, 'r+') as f:
+                f.attrs['quality_json'] = encoded
+                f.attrs['quality_checked'] = True
+                f.flush()
+                os.fsync(f.id.get_vfd_handle())
+        except Exception as exc:
+            problem = '质量检查失败: ' + (str(exc) or type(exc).__name__)
+            self.quality.setdefault('issues', []).append(problem)
+            if self.dropped_samples and not self.quality.get('dropped_control_samples'):
+                self.quality['dropped_control_samples'] = self.dropped_samples
+                self.quality['issues'].append('本地录制样本队列已满，丢失 %d 条，禁止训练导出' % self.dropped_samples)
+            mark_arm_drops(self.quality, self.arm_dropped_samples)
+            if self.error:
+                self.quality['issues'].append('录制中止：' + self.error)
+            # Failing to persist a report on disk must not be hidden by a
+            # preceding quality-only abort.
+            if isinstance(exc, OSError):
+                self.quality_only = False
+                self.error = (self.error + '；' + problem) if self.error else problem
+                if self.controller:
+                    self.controller.request_stop(problem)
+            self.quality.update(quality_checked=False, quality_only=self.quality_only,
+                                fatal_error=None if self.quality_only else self.error)
 
     def drain_raw(self, f, limit=240):
         # Resize each dataset once for the batch. Bound the batch so sustained
@@ -688,16 +836,27 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             if np.any(skew > cfg.get('max_camera_skew_ms', 25) / 1000):
                 report['issues'].append('相机组对齐时间差超过设定阈值')
             ts = f[keys[0]][:]
-            if n > 1 and ts[-1] > ts[0]:
-                report['measured_fps'] = (n - 1) / (ts[-1] - ts[0])
-                if abs(report['measured_fps'] - cfg['fps']) > .5:
-                    report['issues'].append('平均采样率偏离设定超过 0.5 FPS')
+            if n > 1:
+                try:
+                    report['measured_fps'] = measured_fps(ts)
+                except QualityAbort as error_fps:
+                    report['issues'].append(str(error_fps))
+                else:
+                    if abs(report['measured_fps'] - cfg['fps']) > .5:
+                        report['issues'].append('平均采样率偏离设定超过 0.5 FPS')
         if n and 'timing/anchor_monotonic' in f and 'timing/action_sent_monotonic' in f:
             anchors = f['timing/anchor_monotonic'][:]
             delta = (anchors - f['timing/action_sent_monotonic'][:]) * 1000
             report['image_passive_sample_skew_ms' if f.attrs.get('diagnostic', False) else 'image_action_skew_ms'] = metrics(delta)
-            if np.any(delta < 0) or np.any(delta > cfg.get('max_image_action_skew_ms', 20)):
-                report['issues'].append('图像-动作时间差超过设定阈值')
+            limit = cfg.get('max_image_action_skew_ms', 20)
+            report['image_action_export_limit_ms'] = limit
+            invalid = ~np.isfinite(delta) | (delta < 0) | (delta > limit)
+            if np.any(invalid):
+                report['issues'].append('图像-动作时间差有 %d 帧不在 0–%g ms 范围，禁止训练导出' %
+                                        (int(invalid.sum()), limit))
+            if 'timing/control_monotonic' in f:
+                cycle_age = (f['timing/anchor_monotonic'][:] - f['timing/control_monotonic'][:]) * 1000
+                report['control_cycle_age_ms'] = metrics(cycle_age)
             if 'timing/state_source_monotonic' in f:
                 source = np.asarray(f['timing/state_source_monotonic'])
                 age = (anchors - source.min(axis=1)) * 1000
@@ -714,6 +873,7 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             report['frame_to_write_ms'] = metrics(delta)
         if 'control/t' in f:
             deltas = np.diff(f['control/t'][:])
+            # Control samples are paced by the link round trip; only that limit follows the profile.
             interval_limit = 1.8 / cfg['control_hz']
             gaps = int((deltas > interval_limit).sum())
             report['control_timing_gaps'] = gaps
@@ -723,6 +883,27 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
                                         (gaps, deltas.max() * 1000, interval_limit * 1000))
             if np.any(deltas <= 0):
                 report['issues'].append('控制样本时间戳未严格递增')
+        if 'timing/control_sample_age' in f:
+            ages = np.asarray(f['timing/control_sample_age'][:], dtype=float) * 1000
+            limit = float(f.attrs.get('control_sample_age_limit_s', CONTROL_SAMPLE_MAX_AGE)) * 1000
+            report['control_sample_age_ms'] = metrics(ages)
+            stale = int((ages > limit).sum())
+            report['control_sample_stale_frames'] = stale
+            if len(ages) and stale:
+                ratio = stale / len(ages)
+                report['control_sample_stale_ratio'] = ratio
+                text = ('图像配到的控制样本偏旧 %d 帧（共 %d 帧，占 %.2f%%，最大 %.1f ms，阈值 %.0f ms）'
+                        % (stale, len(ages), ratio * 100, ages.max(), limit))
+                # 偶尔几帧只是标记；占比过高说明这条的时间对齐整体不可信，挑出来人工审。
+                report['issues' if ratio > .02 else 'warnings'].append(text)
+        if 'timing/control_command_ack_lag' in f:
+            # Retain the legacy column name. It excludes the ACK return trip.
+            lag = np.asarray(f['timing/control_command_ack_lag'][:], dtype=float) * 1000
+            report['control_command_ack_lag_ms'] = metrics(lag)
+            if len(lag) and lag.max() > 50:
+                report['warnings'].append('控制周期至 CAN 发送偏慢（p50 %.1f ms，最大 %.1f ms）：'
+                                          '控制循环会被它拖慢，样本也会出现空洞'
+                                          % (float(np.median(lag)), lag.max()))
         if 'control/leader_hold' in f:
             report['leader_silent_hold_samples'] = int(f['control/leader_hold'][:].sum())
             ages = (f['control/t'][:] - f['control/leader_link_response'][:]) * 1000
@@ -733,7 +914,8 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             report['network_command_ack_rtt_ms'] = metrics(f['control/network_rtt_ms'][:])
             uncertainty = f['control/network_clock_uncertainty_ms'][:]
             report['network_clock_uncertainty_ms'] = metrics(uncertainty)
-            if np.any(uncertainty > cfg.get('clock_uncertainty_limit_ms', 2.5)):
+            clock_limit = cfg.get('clock_uncertainty_limit_ms', 2.5)
+            if np.any(uncertainty > clock_limit):
                 report['issues'].append('网络时钟映射误差界超过阈值')
         if 'control/gripper_target_saturated' in f:
             report['gripper_target_saturated_samples'] = int(f['control/gripper_target_saturated'][:].sum())

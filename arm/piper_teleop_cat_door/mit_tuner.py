@@ -1,8 +1,6 @@
-"""MIT 在线调参：拖动滑块即写入 mit_assist.json，正在跟随的开门版 0.2 s 内生效（kp/kd 0.3 s 平滑过渡）。
-
-与采集程序同时打开即可；不发任何 CAN 指令，只改文件。保护（15°、振荡自动停）照常生效。
-"""
+"""Edit the MIT preset. Display a matching receipt only after the ramp and send."""
 import json
+import math
 import time
 import tkinter as tk
 from pathlib import Path
@@ -34,8 +32,8 @@ class Tuner:
         self.win.title('MIT 在线调参 · 开门版')
         self.win.geometry('1060x470')
         font = ('Noto Sans CJK SC', 12)
-        tk.Label(self.win, text='拖动即生效（正在跟随时 0.2 s 内，kp/kd 0.3 s 平滑过渡）。嗡嗡响 → 降 kp 或 kd；'
-                                '跟不上/没劲 → 加 kp 或拉回增益。',
+        tk.Label(self.win, text='仅调整开门 MIT 档。原版位置跟随不使用这些参数。'
+                                '滑块自动保存，kp/kd 在跟随中平滑过渡 0.3 秒。',
                  font=font, fg='#444').grid(row=0, column=0, columnspan=6, sticky='w', padx=10, pady=6)
         for c, (key, label, _, _) in enumerate(FIELDS):
             tk.Label(self.win, text=label, font=font + ('bold',)).grid(row=1, column=c + 1, pady=4)
@@ -67,14 +65,26 @@ class Tuner:
 
     def write(self):
         self.pending = None
+        self.awaiting = None
+        try:
+            if CFG.stat().st_mtime_ns != self.seen:
+                self.reload_if_changed()
+                self.status.set('参数文件已变动，已取消本次写入。请核对后再调整。')
+                return
+            self._write()
+        except OSError as error:
+            self.status.set('MIT 参数保存失败：' + str(error))
+
+    def _write(self):
         for key, *_ in FIELDS:
             self.cfg[key] = [round(self.vars[key, j].get(), 3) for j in range(6)]
         tmp = CFG.with_suffix('.json.tmp')
         tmp.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2) + '\n')
         tmp.replace(CFG)
         self.seen = CFG.stat().st_mtime_ns
+        self.awaiting = self.seen
         self.written = time.strftime('%H:%M:%S')
-        self.status.set('%s 已写入。kp=%s  kd=%s' % (self.written, self.cfg['kp'], self.cfg['kd']))
+        self.status.set('%s 已保存，等待 MIT 跟随回执。kp=%s  kd=%s' % (self.written, self.cfg['kp'], self.cfg['kd']))
 
     def scale(self, factor):
         for key in ('kp', 'kd'):
@@ -98,24 +108,33 @@ class Tuner:
             if m == self.seen or self.pending is not None:
                 return
             cfg = json.loads(CFG.read_text())
-        except (OSError, ValueError):
+            values = {key: [float(v) for v in six(cfg[key])] for key, *_ in FIELDS}
+            if any(len(v) != 6 or not all(map(math.isfinite, v)) for v in values.values()):
+                raise ValueError('每项需要六个有效关节值')
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            self.status.set('无法读取 MIT 参数文件：' + str(error))
             return
         self.seen, self.cfg = m, cfg
         for key, label, small, big in FIELDS:
             for j in range(6):
                 lo, hi, _ = small if j < 3 else big
-                self.vars[key, j].set(min(max(float(six(cfg[key])[j]), lo), hi))
+                self.vars[key, j].set(min(max(values[key][j], lo), hi))
         self.status.set('%s 文件被外部更新，滑块已同步：kp=%s kd=%s' % (time.strftime('%H:%M:%S'), cfg['kp'], cfg['kd']))
 
     def poll_ack(self):
         self.reload_if_changed()
+        text = '当前版本暂无已发送回执'
         try:
             a = json.loads(ACK.read_text())
-            text = ('跟随中已生效 %s：kp=%s kd=%s' % (a['time'], a['kp'], a['kd']) if a.get('ok')
-                    else '%s 未生效（参数不合法，仍用原值）：%s' % (a['time'], a.get('error')))
-            self.win.title('MIT 在线调参 · 开门版 · ' + text[:60])
-        except (OSError, ValueError, KeyError):
+            if a.get('mtime_ns') == self.seen == CFG.stat().st_mtime_ns:
+                text = ('最近一次过渡完成并发送于 %s' % a['time'] if a.get('ok')
+                        else '%s 未应用：%s' % (a['time'], a.get('error')))
+                if getattr(self, 'awaiting', None) == self.seen:
+                    self.status.set(text)
+                    self.awaiting = None
+        except (OSError, ValueError, KeyError, AttributeError):
             pass
+        self.win.title('MIT 在线调参 · 开门版 · ' + text[:60])
         self.win.after(300, self.poll_ack)
 
 

@@ -15,14 +15,17 @@ def require_nvidia_path(path, mountinfo='/proc/self/mountinfo'):
     path=Path(path).absolute()
     if not path.is_relative_to(MOUNT):
         return
+    mounts = []
     for line in Path(mountinfo).read_text().splitlines():
         fields=line.split()
         split=fields.index('-')
         if unescape(fields[4])==MOUNT:
-            if fields[split+1]=='fuse.sshfs' and unescape(fields[split+2])==storage_source():
-                return
-            break
-    raise RuntimeError('LubanCat 保存目录未通过所选连接挂载，已禁止写入。请检查连接和 piper-nvidia-storage 服务。')
+            mounts.append((fields[split+1], unescape(fields[split+2])))
+    if len(mounts)>1:
+        raise RuntimeError('LubanCat 保存目录存在叠加挂载，禁止写入，请检查 piper-cat-storage 服务。')
+    if mounts == [('fuse.sshfs', storage_source())]:
+        return
+    raise RuntimeError('LubanCat 保存目录未通过所选连接挂载，已禁止写入。请检查连接和 piper-cat-storage 服务。')
 
 
 def require_storage(cfg):
