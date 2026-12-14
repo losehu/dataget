@@ -30,7 +30,6 @@ from camera_usb import require_usb3
 from storage import require_storage
 import live_archive_ui
 import base_feed_ui
-from camera_modes import MODES, selected_mode
 from transport_profiles import PROFILES, current_profile, label as transport_label
 from transport_switch import switch_idle, ensure_startup_connection
 
@@ -49,6 +48,8 @@ class App:
         self.setup_tx_lock = threading.Lock()
         self.closing = False
         self.switching_transport = False
+        self.switching_views = False
+        self.close_after_views = False
         self.transport_failed = False
         self.close_after_transport = False
         self.cfg['connection_profile'] = current_profile()
@@ -162,8 +163,13 @@ class App:
     def configure_views(self):
         if self.diagnostic_seconds or not self.idle_for_setup() or self.switching_transport:
             return
-        if self.control and self.control.guard.is_alive():
+        guard = getattr(self.control, 'guard', None)
+        if guard and guard.is_alive():
             self.status.set('等待控制进程完全退出后再设置视角。')
+            return
+        if all(c.get('identity_method') == 'uvc_port' for c in self.cfg['cameras']):
+            from camera_views import ViewDialog
+            ViewDialog(self, Cameras)
             return
         installer = Path.home()/'.local/share/piper-installer/install.sh'
         if not installer.is_file():
@@ -180,15 +186,15 @@ class App:
         self.close()
 
     def change_camera_mode(self, unused=None):
-        requested=next(name for name,mode in MODES.items() if mode['label']==self.mode_label.get())
+        requested=next(name for name,mode in self.camera_modes.items() if mode['label']==self.mode_label.get())
         if requested==self.mode_name:
             return
         if self.diagnostic_seconds or not self.idle_for_setup():
-            self.mode_label.set(MODES[self.mode_name]['label'])
+            self.mode_label.set(self.camera_modes[self.mode_name]['label'])
             return
         self.busy=True
         self.mode_selector.configure(state='disabled')
-        self.status.set('正在切换三台相机的原生分辨率；未发送机械臂控制指令…')
+        self.status.set('正在切换相机原生分辨率，未发送机械臂控制指令…')
         threading.Thread(target=self.switch_camera_worker,args=(requested,),daemon=True).start()
 
     def change_transport(self, unused=None):
@@ -209,7 +215,7 @@ class App:
         self.transport_selector.configure(state='disabled')
         self.mode_selector.configure(state='disabled')
         self.start_button.configure(state='disabled')
-        self.status.set('正在切换到%s：控制、三路相机和 LubanCat 保存目录…' % PROFILES[requested]['label'])
+        self.status.set('正在切换到%s：控制、相机和 LubanCat 保存目录…' % PROFILES[requested]['label'])
         threading.Thread(target=self.switch_transport_worker,args=(requested,),daemon=True).start()
 
     def switch_transport_worker(self, requested):
@@ -248,7 +254,7 @@ class App:
     def switch_camera_worker(self, requested):
         old_cfg=self.cfg
         new_cfg=dict(old_cfg)
-        new_cfg.update({k:v for k,v in MODES[requested].items() if k!='label'})
+        new_cfg.update({k:v for k,v in self.camera_modes[requested].items() if k!='label'})
         self.cameras.close()
         result=None
         error=None
@@ -291,12 +297,12 @@ class App:
                 try:
                     write_config(self.config_path, self.cfg)
                     self.log('camera_mode_changed',mode=chosen,width=new_cfg['width'],height=new_cfg['height'],fps=new_cfg['fps'])
-                    self.status.set(('相机已切换：' if chosen==requested else '切换失败，已恢复原模式：')+MODES[chosen]['label'])
+                    self.status.set(('相机已切换：' if chosen==requested else '切换失败，已恢复原模式：')+self.camera_modes[chosen]['label'])
                 except OSError as caught:
                     self.status.set('预览已切换，配置保存失败：'+str(caught))
             else:
                 self.status.set('相机切换失败，请检查连接：'+str(error))
-            self.mode_label.set(MODES[self.mode_name]['label'])
+            self.mode_label.set(self.camera_modes[self.mode_name]['label'])
         if not self.closing:
             self.window.after(0,complete)
 
@@ -633,13 +639,16 @@ class App:
         self.window.after(100, self.tick)
         live_archive_ui.tick(self)
         base_feed_ui.tick(self)
-        if self.switching_transport:
+        if self.switching_transport or getattr(self, 'switching_views', False):
             return
         self.collect_while_idle()
         can_switch = not (self.diagnostic_seconds or self.busy or self.config_pending or self.transport_failed
                           or (self.control and self.control.thread.is_alive())
                           or (self.episode and self.last_ep is not self.episode))
         self.preset_selector.configure(state='readonly' if can_switch else 'disabled')
+        if hasattr(self, 'views_button'):
+            guard = getattr(self.control, 'guard', None)
+            self.views_button.configure(state='normal' if can_switch and not (guard and guard.is_alive()) else 'disabled')
         if hasattr(self, 'network_status'):
             try:
                 link = get_link()
@@ -715,7 +724,9 @@ class App:
             frames = self.cameras.latest()
             if not self.cameras_ready:
                 self.cameras_ready = True
-                self.status.set('%d 路相机在线，%d×%d RGB / %d FPS。采集要求三台均为 USB 3；红色名称表示连接未达标。' % (len(self.cfg['cameras']), self.cfg['width'], self.cfg['height'], self.cfg['fps']))
+                fmt = 'MJPEG' if self.cfg['cameras'][0].get('pixel_format') == 'MJPG' else 'RGB'
+                self.status.set('%d 路相机在线，%d×%d %s / %d FPS。采集要求每台均为 USB 3，红色名称表示连接未达标。' %
+                                (len(self.cfg['cameras']), self.cfg['width'], self.cfg['height'], fmt, self.cfg['fps']))
             for name, pane in self.camera_panes.items():
                 pane.update_preview(frames[name])
             if self.diagnostic_seconds and self.episode is None:
@@ -851,6 +862,10 @@ class App:
             self.status.set('没有待审查的数据')
 
     def close(self):
+        if getattr(self, 'switching_views', False):
+            self.close_after_views = True
+            self.status.set('正在完成相机视角切换后关闭…')
+            return
         if getattr(self,'switching_transport',False):
             self.close_after_transport=True;self.setup_cancelled.set()
             self.status.set('正在结束连接切换并关闭…')

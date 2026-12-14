@@ -134,7 +134,7 @@ class Views(unittest.TestCase):
                 patch.object(session,'previous',return_value=saved):
             w=gui.Wizard(root,argparse.Namespace(offline_dir='',vendor='',rebind=True))
         self.assertEqual(w.step,0)
-        w.job=Mock()
+        w.job=Mock(previous={})
         w.show_devices(dict(cameras=list(reversed(plan['cameras'])),arm=[plan['arm_can']],cat=[plan['cat_can']]))
         self.assertEqual(w.step,1)
         stream=io.BytesIO()
@@ -161,6 +161,53 @@ class Views(unittest.TestCase):
         self.assertEqual(args[2]['cam0']['rotation'],270)
         self.assertEqual(args[2]['cam0']['factory_serial'],plan['cameras'][1]['factory_serial'])
         w.job.install.assert_called_once()
+
+
+    def test_dcxin_selects_two_roles_and_mode_before_planning(self):
+        from deploy import cameras, gui
+        import tkinter as tk
+        root=tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        plan=pair()
+        saved={'assignments':plan['assignments'],'base':False,'rndis_serial':None,
+               'arm_serial':plan['arm_can']['id_serial'],'cat_serial':plan['cat_can']['serial'],
+               'mode':[1280,720,30]}
+        with patch.object(gui.devices,'scan',return_value={'rndis':[plan['rndis']]}), \
+                patch.object(session,'previous',return_value=saved):
+            w=gui.Wizard(root,argparse.Namespace(offline_dir='',vendor='',rebind=False))
+        w.job=Mock(previous={},options={})
+        ports=['2-1.1','2-1.2']
+        rows=[dict(cameras.DCXIN,usb_speed_mbps=5000,usb_path=port,
+                   factory_serial='dcxin-'+port,serial='dcxin-'+port) for port in ports]
+        detected=dict(cameras=rows,arm=[plan['arm_can']],cat=[plan['cat_can']])
+        w.show_devices(detected)
+        self.assertEqual(w.capture_modes[w.resolution.get()],(1920,1200,30))
+        first, second, third = w.view_cards
+        self.assertEqual(third['dev'].get(),gui.UNUSED_VIEW)
+        third['dev'].set(first['dev'].get())
+        for row in rows:
+            w.frame(dict(factory_serial=row['factory_serial'],jpeg=''))
+        w.work=lambda title,fn,callback:fn()
+        with patch.object(gui.messagebox,'showwarning') as warn:
+            w.install()
+            warn.assert_called_once()
+            w.job.install.assert_not_called()
+        first['dev'].set(gui.UNUSED_VIEW)
+        requested=(1920,1080,30)
+        w.resolution.set(next(k for k,v in w.capture_modes.items() if v==requested))
+        def plan_mode(arm,cat,views,base):
+            self.assertEqual(w.job.previous['mode'],list(requested))
+            self.assertEqual(set(views),{'cam1','cam2'})
+            self.assertEqual(views['cam2']['factory_serial'],'dcxin-2-1.1')
+            return views
+        w.job.make_plan.side_effect=plan_mode
+        w.install()
+        w.job.install.assert_called_once()
+        saved.update(assignments=w.job.install.call_args.args[0],mode=list(requested))
+        w.show_devices(detected)
+        self.assertEqual(w.capture_modes[w.resolution.get()],requested)
+        self.assertEqual(w.view_cards[0]['dev'].get(),gui.UNUSED_VIEW)
 
 
 if __name__=='__main__':

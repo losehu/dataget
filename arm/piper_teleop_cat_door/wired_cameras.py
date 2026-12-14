@@ -82,14 +82,19 @@ class Cameras:
                         if (not header.get('preview_only') or header.get('capture_width')!=width
                                 or header.get('capture_height')!=height or header.get('capture_fps')!=self.cfg['fps']):
                             raise ValueError('预览对应的原始采集模式不符')
-                    dimension_ok=(header['width'],header['height'],header.get('jpeg_quality'))==(width,height,95)
-                    if self.cfg.get('record_on_nvidia') and link.cfg.get('connection_profile')=='usb_rndis':
-                        dimension_ok=(header['width'],header['height'],header.get('jpeg_quality'))==(480,height*480//width,75)
+                    native = camera.get('pixel_format') == 'MJPG'
+                    if native and (header.get('capture_pixel_format') != 'MJPG' or
+                                   header.get('usb_path') != camera['usb_path']):
+                        raise ValueError('远程 MJPEG 相机采集格式或 USB 端口不符')
+                    expected = (width, height, None if native else 95)
+                    if self.cfg.get('record_on_nvidia') and link.cfg.get('connection_profile') == 'usb_rndis':
+                        expected = (480, height * 480 // width, 75)
+                    dimension_ok = (header['width'], header['height'], header.get('jpeg_quality')) == expected
                     if (header['serial'] != camera['serial'] or not dimension_ok or header['format'] != 'JPEG'
                             or not 1 <= header['size'] <= width*height*4):
                         raise ValueError('远程相机身份或图像格式不符')
                     if camera.get('factory_serial') and header.get('factory_serial') != camera['factory_serial']:
-                        raise ValueError('远程相机出厂序列号不符')
+                        raise ValueError('远程相机身份标识不符')
                     raw = self.exact(header['size'])
                 signature = self.exact(32)
                 if not hmac.compare_digest(hmac.digest(link.key, body+raw, 'sha256'), signature):
@@ -108,7 +113,7 @@ class Cameras:
                         'jpeg':raw,
                         'clock_uncertainty_ms': link.clock.uncertainty*1000})
                 item.update({key: header.get(key) for key in
-                             ('usb_speed_mbps', 'usb_path', 'usb_serial', 'factory_serial')})
+                             ('usb_speed_mbps', 'usb_path', 'usb_serial', 'factory_serial', 'capture_pixel_format')})
                 name = header['name']
                 with self.lock:
                     self.buffers[name].append(item)

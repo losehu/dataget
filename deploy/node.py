@@ -305,6 +305,7 @@ def write_install(journal, role, plan, stage, home, owner):
         actual = layout.build_cameras(camera_info(home if plan.get('rebind') else stage),plan['assignments'])
         if actual != layout.build_cameras(plan['cameras'],plan['assignments']):
             raise RuntimeError('相机身份、端口或标定已变更，请重新预览')
+    mjpeg = layout.uses_mjpeg(plan['cameras'])
     units = list(layout.SERVICES[role])
     files = [*layout.system(role, plan)]
     if not plan.get('rebind'):
@@ -314,6 +315,18 @@ def write_install(journal, role, plan, stage, home, owner):
         # Only change camera identities on a bound pair.
         files = []
         units = ['piper-cat-rgb-uvc','piper-cat-video'] if role == 'cat' else []
+    if role == 'cat' and mjpeg:
+        # A previous RealSense install may have enabled this watcher on video.service.
+        # Leave the old module on disk, and never bind it to a standard USB camera.
+        watcher = 'piper-cat-rgb-uvc'
+        units.remove(watcher)
+        if not plan.get('rebind'):
+            if not (stage/'.piper-build/standard-uvc').is_file():
+                raise RuntimeError('相机型号在依赖编译后发生变化，请重新安装')
+            if Path('/etc/systemd/system/piper-cat-rgb-uvc.service').exists():
+                backup_units(journal,[watcher])
+                stop([watcher])
+                run('systemctl','disable',watcher)
     backup_units(journal, units)
     stop(units)
     for path, value, mode in files:
@@ -335,7 +348,8 @@ def write_install(journal, role, plan, stage, home, owner):
             for folder in ('','raw','discarded','diagnostics'):
                 owner_dir(home/layout.DATA/folder, owner)
             # Allow the unprivileged service to resolve SDK serials and read video nodes.
-            rule = ('SUBSYSTEM=="usb", ATTR{idVendor}=="8086", ATTR{idProduct}=="0b3a", '
+            vid,pid = ('1bcf','2d50') if mjpeg else ('8086','0b3a')
+            rule = (f'SUBSYSTEM=="usb", ATTR{{idVendor}}=="{vid}", ATTR{{idProduct}}=="{pid}", '
                     'GROUP="video", MODE="0660"\n')
             journal.write('/etc/udev/rules.d/72-piper-rgb.rules', rule)
             unit = '/etc/systemd/system/piper-cat-video.service.d/92-video-access.conf'
@@ -352,10 +366,10 @@ def write_install(journal, role, plan, stage, home, owner):
         run('udevadm','control','--reload-rules')
         if role == 'cat':
             run('udevadm','trigger','--action=change','--subsystem-match=usb',
-                '--attr-match=idVendor=8086','--attr-match=idProduct=0b3a')
+                f'--attr-match=idVendor={vid}',f'--attr-match=idProduct={pid}')
             run('udevadm','settle','--timeout=10')
             run('sysctl', '-p', '/etc/sysctl.d/90-piper-capture.conf')
-    if role == 'cat':
+    if role == 'cat' and not mjpeg:
         state = RGB/'cameras.json'
         journal.record(state)['generated'] = True
         journal.save()
@@ -374,6 +388,8 @@ def write_install(journal, role, plan, stage, home, owner):
 
 def verify(role, home, *, features=False):
     required = [u for u in layout.SERVICES[role] if u != 'piper-leader-can-up']
+    if role == 'cat' and layout.uses_mjpeg(layout.json_at(home/layout.NODE/'config.json').get('cameras')):
+        required.remove('piper-cat-rgb-uvc')
     if role == 'arm' and run('systemctl','show','-p','Result','--value','piper-leader-can-up') != 'success':
         raise RuntimeError('主臂 CAN 接口初始化失败')
     for _ in range(24):
@@ -493,10 +509,10 @@ def execute(req):
             raise RuntimeError('请先安装 Cat 的 netcat-openbsd，或使用完整安装')
         return joystick.configure_network(state,req['connection'],req.get('management'),run)
     if action=='joystick-keys' and role=='arm':
-        keys=joystick.arm_install(state,home,owner,req['connection'],run,owner_dir)
+        joystick_keys=joystick.arm_install(state,home,owner,req['connection'],run,owner_dir)
         state.meta['ipc']=dict(joystick.target(req['connection']),ipc_key=req['connection']['ipc_key'])
         state.save()
-        return keys
+        return joystick_keys
     if action=='joystick-relay' and role=='cat':
         joystick.relay_authorization(state,home,owner,req['connection'],owner_dir)
         return {}

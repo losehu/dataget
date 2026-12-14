@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT
- * Minimal Linux V4L2 YUYV capture with optional JPEG output. No robot control path.
+ * Minimal Linux V4L2 YUYV capture with optional JPEG output, or native MJPEG.
+ * No robot control path.
  *
  * JPEG: built with -DPIPER_MPP, frames are encoded by the RK3588 hardware JPEG
  * encoder through Rockchip MPP; libjpeg is used when the hardware is unavailable,
@@ -138,6 +139,34 @@ static int valid_jpeg(const unsigned char *data, unsigned long length) {
            data[length - 2] == 0xFF && data[length - 1] == 0xD9;
 }
 
+/* A device may pad the UVC payload after EOI. Keep the encoded JPEG intact.
+ * Check dimensions in the actual frame too: some firmware accepts S_FMT and
+ * then sends the previous resolution for one or more frames. */
+static size_t native_jpeg_size(const unsigned char *data, size_t bytes,
+                               unsigned width, unsigned height) {
+    while (bytes && (data[bytes-1] == 0 || data[bytes-1] == 0xff)) --bytes;
+    if (!valid_jpeg(data, bytes)) return 0;
+    size_t pos = 2;
+    int dimensions_ok = 0;
+    while (pos + 4 < bytes) {
+        if (data[pos++] != 0xff) return 0;
+        while (pos < bytes && data[pos] == 0xff) ++pos;
+        if (pos + 3 >= bytes) return 0;
+        unsigned marker = data[pos++];
+        unsigned length = ((unsigned)data[pos] << 8) | data[pos+1];
+        if (length < 2 || length > bytes - pos - 2) return 0;
+        if (marker == 0xc0 || marker == 0xc1 || marker == 0xc2) {
+            if (length < 8 || dimensions_ok ||
+                (((unsigned)data[pos+3] << 8) | data[pos+4]) != height ||
+                (((unsigned)data[pos+5] << 8) | data[pos+6]) != width) return 0;
+            dimensions_ok = 1;
+        }
+        if (marker == 0xda) return dimensions_ok && pos + length < bytes - 2 ? bytes : 0;
+        pos += length;
+    }
+    return 0;
+}
+
 typedef struct {
     int active;
     unsigned char *input;          /* full-range YUYV the next encode reads */
@@ -255,7 +284,10 @@ static void write_jpeg(HwJpeg *hw, const unsigned char *yuv, unsigned width, uns
         if (status != 0) {
             fprintf(stderr, "Hardware JPEG failed: device=%s sequence=%u status=%d; libjpeg from now on\n",
                     device, sequence, status);
-            hw->active = 0; hw->packet = NULL;
+            hw->active = 0;
+#ifdef PIPER_MPP
+            hw->packet = NULL;
+#endif
         }
     }
     if (!hw->active) {
@@ -341,8 +373,9 @@ int main(int argc, char **argv) {
     if (argc == 7 && strcmp(argv[1], "--encode-test") == 0) return encode_test(argv);
     int probe = argc == 3 && strcmp(argv[1], "--probe") == 0;
     int jpeg = argc == 6 && strcmp(argv[5], "--jpeg") == 0;
-    if (!probe && argc != 5 && !jpeg) {
-        fprintf(stderr, "usage: capture DEVICE WIDTH HEIGHT FPS [--jpeg] | --probe DEVICE\n"); return 2;
+    int mjpeg = argc == 6 && strcmp(argv[5], "--mjpeg") == 0;
+    if (!probe && argc != 5 && !jpeg && !mjpeg) {
+        fprintf(stderr, "usage: capture DEVICE WIDTH HEIGHT FPS [--jpeg|--mjpeg] | --probe DEVICE\n"); return 2;
     }
     int fd = open(probe ? argv[2] : argv[1], O_RDWR | O_NONBLOCK);
     if (fd < 0) fail("open camera");
@@ -362,20 +395,29 @@ int main(int argc, char **argv) {
     }
     unsigned width = (unsigned)atoi(argv[2]), height = (unsigned)atoi(argv[3]);
     unsigned fps = (unsigned)atoi(argv[4]);
-    if (!width || width % 2 || !height || !fps || width > 1920 || height > 1080 || fps > 60) return 2;
+    if (mjpeg) {
+        if (fps != 30 || !((width == 1280 && height == 720) ||
+                        (width == 1920 && (height == 1080 || height == 1200)))) return 2;
+        if (!(caps & V4L2_CAP_VIDEO_CAPTURE) || !(caps & V4L2_CAP_STREAMING)) return 1;
+    } else if (!width || width % 2 || !height || !fps || width > 1920 || height > 1080 || fps > 60) {
+        return 2;
+    }
     struct v4l2_format fmt = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
     fmt.fmt.pix.width = width; fmt.fmt.pix.height = height;
-    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV; fmt.fmt.pix.field = V4L2_FIELD_NONE;
+    unsigned pixel_format = mjpeg ? V4L2_PIX_FMT_MJPEG : V4L2_PIX_FMT_YUYV;
+    fmt.fmt.pix.pixelformat = pixel_format; fmt.fmt.pix.field = V4L2_FIELD_NONE;
     xioctl(fd, VIDIOC_S_FMT, &fmt);
     if (fmt.fmt.pix.width != width || fmt.fmt.pix.height != height ||
-        fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV || fmt.fmt.pix.bytesperline != width * 2) {
-        fprintf(stderr, "Camera did not accept the exact YUYV size/stride\n"); return 1;
+        fmt.fmt.pix.pixelformat != pixel_format || (!mjpeg && fmt.fmt.pix.bytesperline != width * 2)) {
+        fprintf(stderr, "Camera did not accept the exact %s size/stride\n", mjpeg ? "MJPG" : "YUYV"); return 1;
     }
     struct v4l2_streamparm parm = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE};
     parm.parm.capture.timeperframe.numerator = 1;
     parm.parm.capture.timeperframe.denominator = fps;
     xioctl(fd, VIDIOC_S_PARM, &parm);
-    if (parm.parm.capture.timeperframe.denominator != fps * parm.parm.capture.timeperframe.numerator) {
+    struct v4l2_fract interval = parm.parm.capture.timeperframe;
+    if (!interval.numerator || !interval.denominator ||
+        interval.denominator != (unsigned long long)fps * interval.numerator) {
         fprintf(stderr, "Camera did not accept the requested frame rate\n"); return 1;
     }
     struct v4l2_requestbuffers req = {.count = 8, .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
@@ -390,7 +432,8 @@ int main(int argc, char **argv) {
         if (buffers[i] == MAP_FAILED) fail("mmap");
         xioctl(fd, VIDIOC_QBUF, &b);
     }
-    unsigned char *frame = malloc(width * height * 2);
+    unsigned capacity = width * height * (mjpeg ? 4 : 2);
+    unsigned char *frame = malloc(capacity);
     if (!frame) fail("allocate capture copy");
     HwJpeg hw = {0};
     if (jpeg && want_hardware()) hw_open(&hw, width, height);
@@ -398,32 +441,45 @@ int main(int argc, char **argv) {
     xioctl(fd, VIDIOC_STREAMON, &type);
     fprintf(stderr, "V4L2 capture started: device=%s format=%ux%u@%u buffers=%u output=%s\n",
             argv[1], width, height, fps, req.count,
-            !jpeg ? "yuyv" : hw.active ? "jpeg95-rk3588-hardware" : "jpeg95-libjpeg");
+            mjpeg ? "mjpeg-native" : !jpeg ? "yuyv" : hw.active ? "jpeg95-rk3588-hardware" : "jpeg95-libjpeg");
     setvbuf(stdout, NULL, _IONBF, 0);
     unsigned invalid = 0;
     unsigned previous_sequence = 0, gap_reports_suppressed = 0;
     int have_previous = 0;
     double previous_stamp = 0, previous_output_ms = 0, last_gap_report = 0;
+    const double startup_limit = monotonic() + 4.5;
     for (;;) {
         struct pollfd p = {.fd = fd, .events = POLLIN};
         int status;
-        do { status = poll(&p, 1, 1500); } while (status < 0 && errno == EINTR);
+        /* DCXIN can take ~2 seconds from STREAMON to its first frame.
+           Keep the normal in-stream timeout unchanged after startup. */
+        int wait_ms = mjpeg && !have_previous ? (int)((startup_limit - monotonic()) * 1000) : 1500;
+        if (wait_ms < 1) { fprintf(stderr, "No fresh initial frame\n"); return 1; }
+        do { status = poll(&p, 1, wait_ms); } while (status < 0 && errno == EINTR);
         if (status <= 0) { fprintf(stderr, "Camera frame timeout\n"); return 1; }
         struct v4l2_buffer b = {.type = req.type, .memory = req.memory};
         xioctl(fd, VIDIOC_DQBUF, &b);
         if (b.index >= req.count) return 1;
-        if (b.bytesused != width * height * 2 ||
-            b.bytesused > lengths[b.index] || (b.flags & V4L2_BUF_FLAG_ERROR) ||
-            (b.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) != V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC) {
-            fprintf(stderr, "Rejected frame: device=%s bytes=%u expected=%u flags=0x%x sequence=%u\n",
-                    argv[1], b.bytesused, width * height * 2, b.flags, b.sequence);
+        double stamp = b.timestamp.tv_sec + b.timestamp.tv_usec / 1000000.0;
+        unsigned sequence = b.sequence, flags = b.flags, bytes = b.bytesused;
+        /* Some DCXIN firmware stamps buffer zero at STREAMON long before
+           the sensor delivers it. Do not publish it or rewrite the clock. */
+        if (mjpeg && !have_previous && monotonic() - stamp > .2) {
+            xioctl(fd, VIDIOC_QBUF, &b);
+            continue;
+        }
+        if (bytes > capacity || bytes > lengths[b.index] || (flags & V4L2_BUF_FLAG_ERROR) ||
+            (flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) != V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC ||
+            (!mjpeg && bytes != capacity) ||
+            (mjpeg && (stamp <= previous_stamp || stamp > monotonic() + .005 ||
+                       !(bytes = native_jpeg_size(buffers[b.index], bytes, width, height))))) {
+            fprintf(stderr, "Rejected %s frame: device=%s bytes=%u flags=0x%x sequence=%u stamp=%.9f\n",
+                    mjpeg ? "MJPG" : "YUYV", argv[1], b.bytesused, flags, sequence, stamp);
             xioctl(fd, VIDIOC_QBUF, &b);
             if (++invalid >= 30) return 1;
             continue;
         }
         invalid = 0;
-        double stamp = b.timestamp.tv_sec + b.timestamp.tv_usec / 1000000.0;
-        unsigned sequence = b.sequence, flags = b.flags, bytes = b.bytesused;
         // Return the driver buffer before encoding or waiting on the output pipe.
         // For JPEG the copy also does the range expansion, straight into the encoder input.
         unsigned char *copy = jpeg && hw.active ? hw.input : frame;

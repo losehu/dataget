@@ -1,5 +1,6 @@
 """Local disk writer receives only small control samples and record commands."""
 from collections import deque
+import copy
 import json
 from pathlib import Path
 import threading
@@ -75,6 +76,10 @@ class LocalRecorder:
                 if not isinstance(request,str) or len(request)!=32:raise ValueError('Invalid record request')
                 if camera_manifest(cfg)!=camera_manifest(self.cameras.cfg):raise ValueError('Camera identities differ')
                 if any(cfg[k]!=self.cameras.cfg[k] for k in ['width','height','fps']):raise ValueError('Capture mode differs')
+                # START cannot change the negotiated hardware, order, or metadata.
+                # HDF5 config_json and individual image datasets must describe the
+                # exact same binding as the running capture and preview.
+                cfg['cameras'] = copy.deepcopy(self.cameras.cfg['cameras'])
                 relative=Path(cfg['data_root']).relative_to('/mnt/piper_cat')
                 destination=(DATA/relative).resolve()
                 if not destination.is_relative_to(DATA.resolve()):raise ValueError('Invalid data path')

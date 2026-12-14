@@ -32,16 +32,26 @@ class CameraPane(tk.Frame):
         self.shown_usb = None
         self.rowconfigure(1, weight=1)
         self.columnconfigure(0, weight=1)
-        label = camera.get('label', camera['name'])
-        self.title_text = label+'  ·  '+camera['name']
         self.title = tk.Label(self, bg='#172338', font=('Sans', 12, 'bold'))
         self.title.grid(row=0, column=0, pady=(4, 1))
-        self.update_usb(None)
         self.canvas = tk.Canvas(self, bg='black', width=320, height=220,
                                 highlightthickness=0)
         self.canvas.grid(row=1, column=0, sticky='nsew')
         self.image_id = self.canvas.create_image(0, 0, anchor='center')
         self.canvas.bind('<Configure>', self.on_resize)
+        self.bind_camera(camera)
+
+    def bind_camera(self, camera):
+        if self.resize_job is not None:
+            self.after_cancel(self.resize_job)
+            self.resize_job = None
+        self.canvas.itemconfigure(self.image_id, image='')
+        self.image = self.photo = self.shown_frame = self.shown_usb = None
+        self.camera = camera
+        self.title_text = camera.get('label', camera['name']) + '  ·  ' + camera['name']
+        if camera.get('identity_method') == 'uvc_port':
+            self.title_text += '  ·  ' + camera['usb_path']
+        self.update_usb(None)
 
     def update_usb(self, speed):
         text, colour = usb_title(speed)
@@ -85,7 +95,8 @@ class CameraPane(tk.Frame):
 
 def build_media_layout(parent, cfg, arm_view_class):
     media = tk.Frame(parent, bg='#101827')
-    media.columnconfigure((0, 1, 2), weight=1, uniform='views')
+    count = len(cfg['cameras'])
+    media.columnconfigure(tuple(range(count)), weight=1, uniform='views')
     media.rowconfigure(0, weight=4, minsize=300)
     media.rowconfigure(1, weight=1, minsize=170)
     panes = {}
@@ -94,7 +105,8 @@ def build_media_layout(parent, cfg, arm_view_class):
         pane.grid(row=0, column=column, sticky='nsew', padx=6, pady=(0, 8))
         panes[camera['name']] = pane
     arm_box = tk.Frame(media, bg='#172338')
-    arm_box.grid(row=1, column=1, sticky='nsew', padx=6)
+    arm_box.grid(row=1, column=1 if count == 3 else 0, columnspan=1 if count == 3 else count,
+                 sticky='nsew', padx=6)
     arm_box.columnconfigure(0, weight=1)
     arm_box.rowconfigure(1, weight=1)
     tk.Label(arm_box, text='机械臂姿态 · ARM 橙 / LubanCat 蓝',

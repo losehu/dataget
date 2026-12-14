@@ -443,6 +443,9 @@ class Episode:
         first_anchor_delay = None
         created = False
         public_config = self.cfg.copy()
+        native_mjpeg = all(cam.get('pixel_format') == 'MJPG' for cam in self.cfg['cameras'])
+        if native_mjpeg:
+            public_config['camera_backend'] = 'remote_v4l2_mjpeg_passthrough'
         if self.cfg.get('recording_host')=='cat':
             relative = Path(self.cfg['data_root']).relative_to('/home/cat/Piper网线遥操数据')
             public_config.update(storage_host='nvidia',data_root=str(Path('/mnt/piper_cat')/relative))
@@ -472,7 +475,8 @@ class Episode:
                                 'action_semantics': 'DIAGNOSTIC: zeros, no commands sent' if self.diagnostic else 'quantized absolute target actually sent to can1',
                                 'state_semantics': 'can1 measured feedback before command',
                                 'leader_semantics': 'DIAGNOSTIC ONLY: missing silent leader data is NaN; no commands sent' if self.diagnostic else 'event-driven input; original source timestamps retained; leader_hold means last leader input held during silence, not a fresh measurement; command completes rate-limited catch-up while link remains alive',
-                                'image_encoding': 'JPEG of RGB8, quality 95; cv2 decode is BGR',
+                                'image_encoding': ('MJPEG, camera-encoded JPEG frames, device-defined quality'
+                                                   if native_mjpeg else 'JPEG of RGB8, quality 95; cv2 decode is BGR'),
                                 'time_alignment': 'global camera frame time mapped to host monotonic; both buffers consumed in order; timestamp-bounded one-to-one pairing; skipped unmatched frames counted; latest preceding command; no hardware exposure sync',
                                 'camera_pairing_version': 'buffered_timestamp_v2'})
                 f.attrs['storage_write_batch_frames'] = 3
@@ -480,7 +484,7 @@ class Episode:
                 f.attrs['recording_host'] = self.cfg.get('recording_host','arm')
                 if self.cfg.get('transport'):
                     f.attrs.update({'transport': self.cfg['transport'],
-                        'camera_backend': self.cfg['camera_backend'],
+                        'camera_backend': public_config['camera_backend'],
                         'action_semantics': ('DIAGNOSTIC: zeros, no commands sent' if self.diagnostic else
                             'quantized absolute targets enqueued on LubanCat SocketCAN; remote enqueue timestamp mapped to ARM; not a motor response timestamp'),
                         'state_semantics': 'LubanCat measured feedback; kernel RX timestamp mapped into ARM monotonic time',
@@ -569,6 +573,8 @@ class Episode:
                         batch.append('timing/gripper_target_saturated', sample['gripper_saturated'], 'bool')
                     append_base_command(batch, sample, f, self.frames == 0)
                     for name_, frame in zip(cam_names, pair):
+                        if native_mjpeg and ('jpeg' not in frame or frame.get('capture_pixel_format') != 'MJPG'):
+                            raise QualityAbort('缺少相机原生 MJPEG 帧')
                         if 'jpeg' in frame:
                             jpeg=np.frombuffer(frame['jpeg'],dtype=np.uint8)
                         else:
@@ -587,7 +593,11 @@ class Episode:
                         if self.frames == 0:
                             ds = f['observations/images/' + name_]
                             f.attrs[name_ + '_timestamp_domain'] = frame['domain']
+                            if native_mjpeg:
+                                ds.attrs['capture_pixel_format'] = 'MJPG'
                             for key in ('usb_speed_mbps', 'usb_path', 'usb_serial', 'factory_serial'):
+                                if key == 'factory_serial' and native_mjpeg:
+                                    continue
                                 if frame.get(key) is not None:
                                     # Actual connection details must never overwrite the
                                     # immutable configured identity/role manifest.
@@ -622,7 +632,7 @@ class Episode:
                     f.attrs['measured_fps'] = measured_fps(actual)
                 f.attrs['control_sample_stale_frames'] = stale_samples
                 f.attrs['control_sample_max_age_s'] = max_sample_age
-                f.attrs['cam1_reused_frames'] = duplicates
+                f.attrs[cam_names[1] + '_reused_frames'] = duplicates
                 f.attrs['max_camera_frame_skew_s'] = largest_skew
                 f.attrs['complete'] = not self.discard_requested
                 _sync_episode_file(f, self.cfg)

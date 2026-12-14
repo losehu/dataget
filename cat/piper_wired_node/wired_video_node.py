@@ -16,7 +16,7 @@ import sys
 import re
 
 from wired_common import ROOT, assert_wired, config, key_bytes
-from camera_usb import usb_status
+from camera_usb import dcxin_port, usb_status
 from camera_modes import verify_mode
 from transport_profiles import endpoint_profiles
 
@@ -63,7 +63,36 @@ def read_exact(stream, count):
     return b''.join(chunks)
 
 
+def _dcxin_device(camera, sys_root=Path('/sys')):
+    """Use only MJPG capture nodes below the configured USB device, never its serial."""
+    port = dcxin_port(camera)
+    parent = (sys_root/'bus/usb/devices'/port).resolve(strict=True)
+    if (parent.name != port or (parent/'idVendor').read_text().strip().lower() != '1bcf'
+            or (parent/'idProduct').read_text().strip().lower() != '2d50'):
+        raise RuntimeError('指定 USB 端口没有 DCXIN 相机 ' + port)
+    matches = []
+    for node in sorted((sys_root/'class/video4linux').glob('video[0-9]*')):
+        interface = (node/'device').resolve()
+        if interface.parent != parent or not interface.name.startswith(port + ':'):
+            continue
+        if (interface/'driver').resolve().name != 'uvcvideo':
+            continue
+        device = '/dev/' + node.name
+        result = subprocess.run([str(ROOT/'v4l2_capture'), '--probe', device],
+                                capture_output=True, text=True, timeout=3)
+        if result.returncode:
+            raise RuntimeError('无法查询 DCXIN 设备 ' + device + ' ' + result.stderr.strip()[:200])
+        info = json.loads(result.stdout)
+        if info['capture'] and 'MJPG' in info['formats']:
+            matches.append(device)
+    if len(matches) != 1:
+        raise RuntimeError('DCXIN 端口 %s 应有一个 MJPG 采集节点，实际 %d 个' % (port, len(matches)))
+    return matches[0]
+
+
 def camera_device(camera, identities=None, *, check_driver=True):
+    if camera.get('identity_method') == 'uvc_port':
+        return _dcxin_device(camera)
     serial = camera['serial']
     usb_path = camera.get('usb_path')
     if camera.get('factory_serial'):

@@ -13,6 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 
 from .layout import ROOT, USER
 
@@ -198,7 +199,16 @@ class Board:
     @staticmethod
     def read_key(host, *, via=None):
         args=['ssh-keyscan','-4','-T','5','-t','ed25519',host_ip(host)]
-        values=invoke(args,timeout=9) if via is None else via.remote(shlex.join(args),timeout=12)
+        # NetworkManager may be reapplying the direct link immediately after
+        # interface setup. Retry a failed scan only, never a mismatched key.
+        for attempt in range(3):
+            try:
+                values=invoke(args,timeout=9) if via is None else via.remote(shlex.join(args),timeout=12)
+                break
+            except RuntimeError:
+                if host != REMOTE or via is not None or attempt == 2:
+                    raise
+                time.sleep(.6 * (attempt + 1))
         keys = {' '.join(row.split()[1:3]) for row in values.splitlines()
                 if len(row.split())==3 and row.split()[1]=='ssh-ed25519'}
         if len(keys)!=1:

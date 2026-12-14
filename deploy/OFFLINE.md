@@ -32,7 +32,7 @@
        --offline-dir /media/usb/piper-deps
    ```
 
-   ARM 按 Cat 指定的版本和架构下载，不会在 ARM 上安装这些 deb。工具同时下载固定版本的 RealSense SDK wheel 和 12 个 UVC 上游源文件。供应商 deb 通过文件名及 SHA256 与计划核对。全部下载完成后生成 `/media/usb/piper-deps/cat/manifest.json`，请把输出的 **manifest.json SHA256** 单独保存。已有 `cat/` 不会被覆盖，重新打包时请换新目录。
+   ARM 按 Cat 指定的版本和架构下载，不会在 ARM 上安装这些 deb。请在制作清单前接好所有相机。DCXIN 走原生 MJPEG，不需要专用内核模块和 RealSense SDK。D435i 会下载固定版本的 SDK wheel 和 12 个 UVC 上游源文件。更换相机系列后要重新生成 Cat 的离线包。供应商 deb 通过文件名及 SHA256 与计划核对。全部下载完成后生成 `/media/usb/piper-deps/cat/manifest.json`，请把输出的 **manifest.json SHA256** 单独保存。已有 `cat/` 不会被覆盖，重新打包时请换新目录。
 
 3. 将整个 `piper-deps/cat/` 连同完整源码带回 Cat。给安装向导的离线包路径填写父目录 `/media/usb/piper-deps`。Cat 端 CLI 执行时也要使用该目录在 **Cat 本机**的实际路径。仅需安装系统依赖时，在 Cat 上执行以下命令，并把摘要变量换成制包机保存的值。
 

@@ -91,14 +91,19 @@ def machine(role):
     if (release['ID'].strip('"') != 'ubuntu' or
             version not in (('22.04', '24.04') if role == 'arm' else ('22.04',))):
         raise RuntimeError('Expected Ubuntu 22.04 Cat or Ubuntu 22.04/24.04 ARM')
-    return dict(role=role, arch=arch, release=version, kernel=platform.release())
+    target = dict(role=role, arch=arch, release=version, kernel=platform.release())
+    if role == 'cat':
+        from .cameras import dcxin_ports
+        if dcxin_ports():
+            target['camera'] = 'dcxin'
+    return target
 
 
 def packages(target):
     deps = COMMON.split()
     if target['role'] == 'cat':
         deps += CAT.split()
-        if not (Path('/lib/modules') / target['kernel'] / 'build/Makefile').is_file():
+        if target.get('camera') != 'dcxin' and not (Path('/lib/modules') / target['kernel'] / 'build/Makefile').is_file():
             deps.append('linux-headers-' + target['kernel'])
     else:
         deps += ARM.split()
@@ -186,6 +191,8 @@ def upstream():
 
 def assets(target, folder):
     if target['role'] == 'cat':
+        if target.get('camera') == 'dcxin':
+            return  # Standard UVC device, no vendor SDK or patched kernel module.
         sdk = json.loads(SDK.read_text())
         fetch(sdk['url'], folder / sdk['filename'], sdk['sha256'])
         for url, name, expected in upstream():
@@ -282,54 +289,60 @@ def system_files(role, destination):
         root + 'camera_bindings.py': (DRIVER / 'camera_bindings.py', 0o600),
         '/etc/systemd/system/piper-cat-rgb-uvc.service': (DRIVER / 'piper-cat-rgb-uvc.service', 0o644),
     }
+    if (build / 'standard-uvc').exists():
+        files = {}
     for name in ('usb_status', 'uvc-work', 'bulk_queue_probe'):
         files['/opt/piper-camera-monitor/' + name] = (build / 'monitor' / name, 0o755)
     return files
 
 
-def build_cat(dest, folder, kernel):
+def build_cat(dest, folder, kernel, *, standard_uvc=False):
     node = dest / 'piper_wired_node'
     tools = node / 'tools'
     build = dest / '.piper-build'
-    sdk = json.loads(SDK.read_text())
-    wheel = folder / sdk['filename']
-    if digest(wheel) != sdk['sha256']:
-        raise ValueError('RealSense wheel SHA256 mismatch')
-    headers = Path('/lib/modules') / kernel / 'build'
-    if not (headers / 'Makefile').is_file():
-        raise RuntimeError('Missing matching LubanCat kernel headers: ' + str(headers))
     if not Path('/usr/include/rockchip/rk_mpi.h').is_file():
         raise RuntimeError('Install matching RK3588 librockchip-mpp-dev headers and library')
     if not Path('/usr/include/jpeglib.h').is_file():
         raise RuntimeError('Missing libjpeg-turbo8-dev headers')
-    uvc = build / 'uvc'
-    uvc.mkdir(parents=True)
-    for name in ('upstream.sha256', 'piper_uvc.patch', 'build_piper_uvc.sh'):
-        shutil.copyfile(DRIVER / name, uvc / name)
-    (uvc / 'upstream').mkdir()
-    for _, name, expected in upstream():
-        file = folder / 'upstream' / name
-        if digest(file) != expected:
-            raise ValueError('UVC source SHA256 mismatch: ' + name)
-        shutil.copyfile(file, uvc / 'upstream' / name)
-    # The SDK is imported directly by wired_video_node, not installed with pip.
-    # Refuse a dirty staging tree rather than merging two ABI versions.
-    if (tools / 'realsense_sdk').exists() or (tools / wheel.name).exists():
-        raise FileExistsError('Use a clean source staging directory: ' + str(tools))
-    shutil.copyfile(wheel, tools / wheel.name)
-    try:
-        run('/usr/bin/python3', '-I', tools / 'unpack_realsense_sdk.py')
-    finally:
-        (tools / wheel.name).unlink(missing_ok=True)
-    run('/usr/bin/python3', '-I', '-c',
-        "import sys; sys.path[:0] = sys.argv[1:]; import native_hdf5, numpy, msgpack, PIL, pyrealsense2;"
-        " assert pyrealsense2.__file__.startswith(sys.argv[1] + '/')",
-        tools / 'realsense_sdk', node)
-    run('sh', uvc / 'build_piper_uvc.sh', env={'KDIR': str(headers), 'PIPER_OFFLINE': '1'})
-    kmod = uvc / 'build/piper_uvc.ko'
-    vermagic = run('modinfo', '-F', 'vermagic', kmod, capture=True).split()
-    if not vermagic or vermagic[0] != kernel:
-        raise RuntimeError('piper_uvc.ko does not match running kernel ' + kernel)
+    if standard_uvc:
+        build.mkdir(parents=True, exist_ok=True)
+        (build / 'standard-uvc').touch()
+    else:
+        sdk = json.loads(SDK.read_text())
+        wheel = folder / sdk['filename']
+        if digest(wheel) != sdk['sha256']:
+            raise ValueError('RealSense wheel SHA256 mismatch')
+        headers = Path('/lib/modules') / kernel / 'build'
+        if not (headers / 'Makefile').is_file():
+            raise RuntimeError('Missing matching LubanCat kernel headers: ' + str(headers))
+        uvc = build / 'uvc'
+        uvc.mkdir(parents=True)
+        for name in ('upstream.sha256', 'piper_uvc.patch', 'build_piper_uvc.sh'):
+            shutil.copyfile(DRIVER / name, uvc / name)
+        (uvc / 'upstream').mkdir()
+        for _, name, expected in upstream():
+            file = folder / 'upstream' / name
+            if digest(file) != expected:
+                raise ValueError('UVC source SHA256 mismatch: ' + name)
+            shutil.copyfile(file, uvc / 'upstream' / name)
+        # The SDK is imported directly by wired_video_node, not installed with pip.
+        # Refuse a dirty staging tree rather than merging two ABI versions.
+        if (tools / 'realsense_sdk').exists() or (tools / wheel.name).exists():
+            raise FileExistsError('Use a clean source staging directory: ' + str(tools))
+        shutil.copyfile(wheel, tools / wheel.name)
+        try:
+            run('/usr/bin/python3', '-I', tools / 'unpack_realsense_sdk.py')
+        finally:
+            (tools / wheel.name).unlink(missing_ok=True)
+        run('/usr/bin/python3', '-I', '-c',
+            "import sys; sys.path[:0] = sys.argv[1:]; import native_hdf5, numpy, msgpack, PIL, pyrealsense2;"
+            " assert pyrealsense2.__file__.startswith(sys.argv[1] + '/')",
+            tools / 'realsense_sdk', node)
+        run('sh', uvc / 'build_piper_uvc.sh', env={'KDIR': str(headers), 'PIPER_OFFLINE': '1'})
+        kmod = uvc / 'build/piper_uvc.ko'
+        vermagic = run('modinfo', '-F', 'vermagic', kmod, capture=True).split()
+        if not vermagic or vermagic[0] != kernel:
+            raise RuntimeError('piper_uvc.ko does not match running kernel ' + kernel)
     run('sh', node / 'build_v4l2_capture.sh')
     monitor = build / 'monitor/src'
     shutil.copytree(ROOT / 'cat/system-config/opt/piper-camera-monitor/src', monitor)
@@ -462,12 +475,19 @@ def prepare(args):
 
     def build(cache):
         if args.role == 'cat':
-            build_cat(dest, cache, target['kernel'])
+            if target.get('camera') == 'dcxin':
+                build_cat(dest, cache, target['kernel'], standard_uvc=True)
+            else:
+                build_cat(dest, cache, target['kernel'])
         else:
             prepare_arm(dest, cache, args.user, args.home)
 
     if args.offline:
         build(folder)
+    elif args.role == 'arm' and (args.home / 'piper_teleop_cat/.venv-py310').is_dir():
+        # Validate the actual installed interpreter and every pinned dependency first.
+        # prepare_arm never consumes a wheel when the existing venv is present.
+        build(args.offline_dir)
     else:
         args.offline_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=args.offline_dir, prefix='online-' + args.role + '-') as td:

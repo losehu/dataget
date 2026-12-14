@@ -41,6 +41,11 @@ def json_at(path):
     return json.loads(path.read_bytes()) if path.exists() else {}
 
 
+def uses_mjpeg(cameras):
+    return bool(cameras) and all(c.get('identity_method') == 'uvc_port' and
+                                 c.get('pixel_format') == 'MJPG' for c in cameras)
+
+
 def configs(role, plan, existing):
     default = ROOT / role / APP[role]
     cfg = json_at(default/'config.json')
@@ -49,7 +54,10 @@ def configs(role, plan, existing):
     if role == 'arm' and not existing:
         cfg['leader_gripper_closed_raw'] = 0  # re-measured on manual follow startup
     mode = plan.get('mode', [1280, 720, 30])
-    if list(mode) not in ([1280, 720, 30], [640, 480, 30]):
+    mjpeg = uses_mjpeg(cfg['cameras'])
+    cfg['camera_backend'] = 'remote_v4l2_mjpeg_passthrough' if mjpeg else 'remote_v4l2_jpeg95_single_encode'
+    allowed = ((1280, 720, 30), (1920, 1080, 30), (1920, 1200, 30)) if mjpeg else ((1280, 720, 30), (640, 480, 30))
+    if tuple(mode) not in allowed:
         raise ValueError('不支持的相机分辨率')
     cfg.update(zip(('width','height','fps'), mode))
     cfg.pop('home_plan', None)
@@ -127,7 +135,9 @@ def application(role, plan, home, stage):
         old = json_at(home/APP[role]/'config.json')
         if not old:
             raise ValueError('请先完成双端安装')
-        cfg = dict(old, **{k: cfg[k] for k in ('cameras','width','height','fps')})
+        if uses_mjpeg(old.get('cameras')) != uses_mjpeg(cfg['cameras']):
+            raise ValueError('更换相机型号请先使用完整安装')
+        cfg = dict(old, **{k: cfg[k] for k in ('cameras','width','height','fps','camera_backend')})
     yield home/APP[role]/'config.json', cfg, 0o600
     yield home/(SHARED if role == 'arm' else NODE)/'network.json', network, 0o600
 
@@ -154,7 +164,13 @@ def system(role, plan):
         if path.startswith('/opt/') and p.suffix != '.py':
             continue
         mode = 0o755 if path.startswith(('/usr/', '/opt/')) else 0o644
-        yield path, render(p.read_text(), plan), mode
+        value = render(p.read_text(), plan)
+        if role == 'cat' and uses_mjpeg(plan.get('cameras')):
+            if p.name == '80-require-patched-uvc.conf':
+                value = '[Service]\nEnvironment=PIPER_RGB_DRIVER=uvcvideo\n'
+            if p.name == 'piper-cat-video.service':
+                value = value.replace('single-encode JPEG95', 'native USB MJPEG')
+        yield path, value, mode
     for path, (text, mode) in generated.items():
         yield path, text, mode
     if role == 'arm':

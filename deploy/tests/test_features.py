@@ -24,6 +24,44 @@ class SupplementTests(OfflineRoot):
         self.plan.pop('link')
         return home
 
+    def test_pair_key_dispatch_is_independent_of_joystick_keys(self):
+        user = self.plan['arm_user']
+        account = Mock(pw_dir=self.plan['arm_home'], pw_uid=1000, pw_gid=1000)
+        request = dict(user=user, role='arm', action='keys', tag=TAG, plan=self.plan)
+        request['plan'] = dict(self.plan, arm_home=str(self.home('arm')))
+        with patch.object(node.pwd, 'getpwnam', return_value=account), \
+             patch.object(node, 'Journal', return_value=self.journal), \
+             patch.object(node, 'idle'), patch.object(node,'keys',return_value={'ok': True}) as keys:
+            self.assertEqual(node.execute(request), {'ok':True})
+            keys.assert_called_once()
+
+    def test_native_camera_install_never_requires_realsense_watcher(self):
+        from deploy import cameras
+        home = self.home('cat')
+        ports = ('2-1.2', '2-1.1', '2-1.4')
+        self.plan.update(cameras=[dict(cameras.DCXIN, usb_path=x, serial='dcxin-'+x,
+                                       factory_serial='dcxin-'+x, usb_speed_mbps=5000) for x in ports],
+                         assignments={'cam%d'%i:dict(factory_serial='dcxin-'+x)
+                                      for i,x in enumerate(ports)}, mode=[1920,1200,30])
+        marker=self.stage/'.piper-build/standard-uvc'
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        watcher='piper-cat-rgb-uvc'
+        f=self.path('/etc/systemd/system/'+watcher+'.service')
+        f.parent.mkdir(parents=True)
+        f.touch()
+        self.units.add(watcher)
+        self.enabled.add(watcher)
+        self.install('cat')
+        cfg=layout.json_at(home/layout.NODE/'config.json')
+        self.assertEqual(cfg['camera_backend'],'remote_v4l2_mjpeg_passthrough')
+        self.assertEqual(cfg['height'],1200)
+        self.assertNotIn(watcher,self.units | self.enabled)
+        self.assertNotIn(watcher,node.verify('cat',home)['services'])
+        self.assertFalse(any('register' in cmd for cmd in self.commands))
+        node.undo(self.journal)
+        self.assertIn(watcher,self.units & self.enabled)
+
     def test_arm_only_adds_requested_features_and_reverts(self):
         home = self.existing('arm')
         app = home / layout.DOOR

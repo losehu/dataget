@@ -12,13 +12,14 @@ from tkinter import ttk, messagebox, filedialog
 
 from PIL import Image, ImageTk
 
-from . import devices, session, joystick, layout, preempt
+from . import cameras, devices, session, joystick, layout, preempt
 
 BG, PANEL, FIELD = '#0d1726', '#182739', '#24384d'
 TEXT, SUB, GOOD, BLUE = '#f1f6fa', '#abc0d4', '#60e6be', '#3065dc'
 FONT = 'Noto Sans CJK SC'
 MODES = ('完整安装', '仅补齐手柄、实时内核和对时', '仅重新分配相机')
 VIEWS = ('腕部相机','左上视角','右上视角')
+UNUSED_VIEW = '不使用此视角'
 RESAMPLE = getattr(Image,'Resampling', Image).LANCZOS
 
 
@@ -78,7 +79,7 @@ class Wizard:
                            ('ipc_cidr',joystick.DEFAULT_CIDR),('ipc_interface',''),('ipc_password','')]:
             self.vars[name]=tk.StringVar(value=stored.get(name,value) if name!='ipc_password' else '')
         self.status=tk.StringVar(value='等待连接')
-        self.log_text=tk.StringVar(value='准备好 USB 3 数据线、两端的 USB-CAN 和三台 D435i。')
+        self.log_text=tk.StringVar(value='准备好 USB 3 数据线、两端的 USB-CAN 和两至三台 DCXIN 或三台 D435i。')
         self.top=tk.Frame(root,bg=BG)
         self.top.pack(fill='x',padx=24,pady=(13,8))
         label(self.top,'PiPER',19,GOOD,True).pack(side='left')
@@ -337,7 +338,7 @@ class Wizard:
 
     def show_devices(self,result):
         self.page(1,'02    核对适配器，按画面选择视角','保存并一键部署','取消并恢复')
-        self.status.set('等待三路预览')
+        self.status.set('等待相机预览')
         row=self.row()
         self.can={}
         for side,title in (('arm','主臂 CAN'),('cat','从臂 CAN')):
@@ -352,11 +353,28 @@ class Wizard:
         self.rescan=button(row,'重新搜索',self.scan)
         self.rescan.pack(side='right')
         self.frames={}
+        self.port_bound=any(d.get('identity_method')=='uvc_port' for d in result['cameras'])
+        self.camera_count=len(result['cameras']) if self.port_bound else 3
+        self.capture_modes={}
+        saved=self.previous['assignments']
+        if self.port_bound:
+            row=self.row()
+            label(row,'DCXIN 录制分辨率',10,SUB).pack(side='left')
+            self.capture_modes={'%d × %d   %d fps'%m:m for m in cameras.DCXIN_MODES}
+            initial=next(iter(self.capture_modes))
+            if any(str(d.get('factory_serial')).startswith('dcxin-') for d in saved.values()):
+                prior=tuple(self.previous.get('mode',()))
+                initial=next((k for k,v in self.capture_modes.items() if v==prior),initial)
+            self.resolution=tk.StringVar(value=initial)
+            choice(row,self.resolution,list(self.capture_modes),23).pack(side='left',padx=10)
+            label(row,'预览 1280 × 720    ·    录制使用原始 MJPG 画面',9,SUB).pack(side='left')
         container=tk.Frame(self.body,bg=PANEL)
         container.pack(fill='both',expand=True,padx=13,pady=10)
         usable=[d for d in result['cameras'] if not d.get('error') and d['usb_speed_mbps']>=5000]
-        mapping={f"{d['factory_serial']}   ·   USB {d['usb_path']}":d['factory_serial'] for d in usable}
-        saved=self.previous['assignments']
+        mapping={f"{'DCXIN' if self.port_bound else d['factory_serial']}   ·   USB {d['usb_path']}":
+                 d['factory_serial'] for d in usable}
+        optional=self.port_bound and self.camera_count==2
+        choices=[*mapping,UNUSED_VIEW] if optional else list(mapping)
         remaining=[k for k,v in mapping.items() if v not in {d['factory_serial'] for d in saved.values()}]
         for i,title in enumerate(VIEWS):
             box=tk.Frame(container,bg=BG)
@@ -368,9 +386,9 @@ class Wizard:
             initial=saved_choice(mapping,old.get('factory_serial')) if old else ''
             if not initial and remaining:
                 initial=remaining.pop(0)
-            dev=tk.StringVar(value=initial)
+            dev=tk.StringVar(value=initial or (UNUSED_VIEW if optional else ''))
             rot=tk.StringVar(value=str(old.get('rotation',90 if i==2 else 0))+'°')
-            choice(box,dev,list(mapping),18).pack(side='bottom',fill='x',pady=(0,12),padx=10)
+            choice(box,dev,choices,18).pack(side='bottom',fill='x',pady=(0,12),padx=10)
             line=tk.Frame(box,bg=BG)
             line.pack(side='bottom',fill='x',padx=10,pady=7)
             label(line,'预览旋转',9,SUB).pack(side='left')
@@ -380,11 +398,16 @@ class Wizard:
             self.view_cards.append(dict(dev=dev,rot=rot,mapping=mapping,picture=picture))
         row=self.row()
         button(row,'查看日志',self.display_log).pack(side='right')
-        label(row,'按出厂序列号记住视角。若画面不对，在视角下方切换相机；旋转只影响预览。',9,SUB).pack(side='left')
+        tip='DCXIN 按 USB 端口绑定。换口或互换相机后请重新核对视角。' if self.port_bound else 'D435i 按出厂序列号绑定。旋转只影响预览。'
+        if optional:
+            tip+='  任选两个视角，另一个选「不使用此视角」。'
+        label(row,tip,9,SUB).pack(side='left')
         problems=[d['factory_serial']+' '+d.get('error','USB 带宽不足') for d in result['cameras']
                   if d not in usable]
-        self.status.set('请确认三个视角')
-        self.log('；'.join(problems) or '可用相机 %d 台，必须给三个视角分别选择不同相机。'%len(usable))
+        if self.port_bound and self.camera_count not in (2,3):
+            problems.append('请连接两台或三台 DCXIN 相机并重新搜索')
+        self.status.set('请确认相机视角')
+        self.log('；'.join(problems) or '可用相机 %d 台，每个启用的视角请选择不同相机。'%len(usable))
         if usable:
             self.job.preview(self.frame,lambda msg:self.events.put(('preview-fail',msg)))
 
@@ -400,7 +423,8 @@ class Wizard:
         card['state']=state
         canvas.delete('all')
         if not serial or stale:
-            canvas.create_text(w//2,h//2,text='请指定相机' if not serial else '等待画面…',fill=SUB)
+            empty=UNUSED_VIEW if card['dev'].get()==UNUSED_VIEW else '请指定相机'
+            canvas.create_text(w//2,h//2,text=empty if not serial else '等待画面…',fill=SUB)
             return
         try:
             image=Image.open(io.BytesIO(base64.b64decode(encoded)))
@@ -505,13 +529,27 @@ class Wizard:
     def install(self):
         try:
             roles={}
+            if self.port_bound and self.camera_count not in (2,3):
+                raise ValueError('请连接两台或三台 DCXIN 相机并重新搜索')
             for i,c in enumerate(self.view_cards):
+                if self.port_bound and self.camera_count==2 and c['dev'].get()==UNUSED_VIEW:
+                    continue
                 serial=c['mapping'].get(c['dev'].get())
                 if not serial or time.monotonic()-self.frames.get(serial,(0,None))[0]>3:
                     raise ValueError(VIEWS[i]+' 没有可用实时画面')
                 roles['cam%d'%i]=dict(factory_serial=serial,rotation=int(c['rot'].get()[:-1]))
-            if len({c['factory_serial'] for c in roles.values()})!=3:
-                raise ValueError('三个视角不能重复使用同一台相机')
+            if len(roles)!=self.camera_count:
+                raise ValueError('请选择两个视角，另一个选「不使用此视角」')
+            if len({c['factory_serial'] for c in roles.values()})!=len(roles):
+                raise ValueError('不同视角不能重复使用同一台相机')
+            if self.port_bound:
+                capture_mode=self.capture_modes.get(self.resolution.get())
+                if not capture_mode:
+                    raise ValueError('请选择录制分辨率')
+            else:
+                capture_mode=tuple(self.previous.get('mode',()))
+                if capture_mode not in cameras.MODES.values():
+                    capture_mode=(1280,720,30)
             adapters=[m.get(v.get()) for v,m in self.can.values()]
             if not all(adapters):
                 raise ValueError('请选择主、从臂的 USB-CAN 适配器')
@@ -520,6 +558,7 @@ class Wizard:
             messagebox.showwarning('请核对设备',str(exc))
             return
         def apply():
+            self.job.previous['mode']=list(capture_mode)
             plan=self.job.make_plan(*adapters,roles,base)
             try:
                 return self.guarded(lambda:self.job.install(plan))
@@ -540,7 +579,7 @@ class Wizard:
                     pass
         self.page(2,('增补配置' if extra else '03    双端部署')+('已完成，有待确认项' if warnings else '已完成'),'完成','查看日志')
         self.status.set('未启动机械臂')
-        items=[] if extra else ['USB RNDIS 与 CAN 身份','三路相机预览、视角和 SSHFS 数据目录']
+        items=[] if extra else ['USB RNDIS 与 CAN 身份','相机预览、视角和 SSHFS 数据目录']
         for text in items+self.job.results:
             label(self.body,'✓   '+text,10,GOOD,True).pack(fill='x',padx=24,pady=3)
         label(self.body,'备份编号  '+self.job.tag,10,SUB).pack(fill='x',padx=24,pady=6)

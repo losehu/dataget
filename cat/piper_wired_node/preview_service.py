@@ -50,7 +50,8 @@ def preview_image(frame, profile):
     raw = frame['jpeg']
     width, height = frame['width'], frame['height']
     if profile != 'usb_rndis':
-        return raw, width, height, 95
+        quality = None if frame.get('capture_pixel_format') == 'MJPG' else 95
+        return raw, width, height, quality
     # Only the disposable preview is downsized. LocalCameras retains the
     # original JPEG byte-for-byte for the writer.
     from PIL import Image
@@ -101,8 +102,11 @@ def session(conn,address,profiles,key,shutdown):
     length=struct.unpack('!I',exact(conn,4))[0]
     if not 1<=length<=1024:raise ValueError('Invalid mode negotiation')
     body=exact(conn,length)
-    cameras_cfg=json.loads((ROOT/'config.json').read_text())
-    cameras_cfg.update(verify_mode(body,exact(conn,32),key,nonce))
+    # Bind this session's preview and writer to the same authenticated mapping.
+    # A reconnect starts again from the hardware inventory registered on Cat.
+    registered = json.loads((ROOT/'config.json').read_text())
+    negotiated = verify_mode(body, exact(conn,32), key, nonce, registered)
+    cameras_cfg = dict(registered, **negotiated)
     cameras=LocalCameras(cameras_cfg);recorder=LocalRecorder(cameras,selected.get('connection_profile','ethernet'))
     stopped=threading.Event();threads=[]
     last_command=time.monotonic()
@@ -170,6 +174,8 @@ def session(conn,address,profiles,key,shutdown):
                     width=width,height=height,format='JPEG',jpeg_quality=quality,preview_only=True,
                     capture_width=frame['width'],capture_height=frame['height'],capture_fps=cameras_cfg['fps'])
                 header.update({k:frame.get(k) for k in ['usb_speed_mbps','usb_path','usb_serial']})
+                if camera.get('pixel_format') == 'MJPG':
+                    header['capture_pixel_format'] = frame['capture_pixel_format']
                 body=json.dumps(header,separators=(',',':'),allow_nan=False).encode()
                 send_preview(conn,struct.pack('!I',len(body))+body+raw+hmac.digest(key,body+raw,'sha256'),
                              stopped,shutdown,preview_rate)

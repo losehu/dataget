@@ -6,7 +6,7 @@ from tkinter import ttk
 
 from collector_support import PRESETS, selected_preset
 from arm_view import ArmView
-from camera_modes import MODES, selected_mode
+from camera_modes import modes_for, selected_mode
 from camera_preview import build_media_layout
 from transport_profiles import PROFILES, current_profile
 
@@ -94,9 +94,12 @@ class CompactReadouts:
             tk.Label(detail, textvariable=variable, bg=BG, fg='#dbe5ef', anchor='w',
                      justify='left', wraplength=1000, font=('Sans', 11)).pack(fill='x', padx=16, pady=5)
         folder = app.cfg.get('remote_data_root', str(Path(app.cfg['data_root']).absolute()))
-        cameras = ['%s / %s · 序列号 %s · 预览顺时针 %d°' %
-                   (c['name'], c.get('label', c['name']), c.get('factory_serial', c['serial']),
-                    c.get('preview_rotation_cw', 0)) for c in app.cfg['cameras']]
+        cameras = []
+        for c in app.cfg['cameras']:
+            identity = ('USB 端口 ' + c['usb_path'] if c.get('identity_method') == 'uvc_port'
+                        else '序列号 ' + c.get('factory_serial', c['serial']))
+            cameras.append('%s / %s · %s · 预览顺时针 %d°' %
+                           (c['name'], c.get('label', c['name']), identity, c.get('preview_rotation_cw', 0)))
         tk.Label(detail, text='LubanCat 本地采集与保存；网络传预览、控制和记录指令，预览跳帧不影响原始录制。\n保存目录：'+folder+'\n'+'\n'.join(cameras), bg=BG, fg='#aab8ca',
                  anchor='w', justify='left', wraplength=1000, font=('Sans', 10)).pack(fill='x', padx=16, pady=8)
 
@@ -129,10 +132,11 @@ def build_collector_layout(app, cfg):
     app.preset_selector.pack(side='left', padx=(0, 12))
     app.preset_selector.bind('<<ComboboxSelected>>', app.change_preset)
     tk.Label(inputs, text='模式', bg=BG, fg='white').pack(side='left', padx=(0, 6))
+    app.camera_modes = modes_for(cfg)
     app.mode_name = selected_mode(cfg)
-    app.mode_label = tk.StringVar(value=MODES[app.mode_name]['label'])
+    app.mode_label = tk.StringVar(value=app.camera_modes[app.mode_name]['label'])
     app.mode_selector = ttk.Combobox(inputs, textvariable=app.mode_label, state='readonly',
-                                    values=[mode['label'] for mode in MODES.values()], width=30)
+                                    values=[mode['label'] for mode in app.camera_modes.values()], width=30)
     app.mode_selector.pack(side='left')
     app.mode_selector.bind('<<ComboboxSelected>>', app.change_camera_mode)
     tk.Label(inputs, text='任务', bg=BG, fg='white').pack(side='left', padx=(16, 6))
@@ -160,8 +164,10 @@ def build_collector_layout(app, cfg):
                   font=('Sans', 11, 'bold'), padx=12, pady=6).pack(side='left', padx=(0, 6))
     tk.Button(actions, text='待审', command=app.review_pending, padx=8, pady=6).pack(side='right', padx=(6, 0))
     if not app.diagnostic_seconds:
-        tk.Button(actions, text='配置视角', command=app.configure_views, padx=8, pady=6).pack(
-            side='right', padx=(6, 0))
+        port_views = all(c.get('identity_method') == 'uvc_port' for c in cfg['cameras'])
+        app.views_button = tk.Button(actions, text='相机视角' if port_views else '配置视角',
+                                     command=app.configure_views, padx=8, pady=6)
+        app.views_button.pack(side='right', padx=(6, 0))
     details_button = tk.Button(actions, text='详情', font=('Sans', 11), padx=10, pady=6)
     details_button.pack(side='right')
     tk.Label(actions, text='清场、支撑双臂、闭合主夹爪；回位 J1=-90°，其余0°', bg=BG, fg='#aab8ca',

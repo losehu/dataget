@@ -231,5 +231,124 @@ class CameraTests(unittest.TestCase):
             self.assertTrue(child.stdout.closed)
 
 
+class DcxinTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.usb = self.root / 'bus/usb/devices'
+        self.targets = {}
+        for i in range(2):
+            self.add_device(i)
+
+    def add_device(self, index):
+        port = '2-1.%d' % (index+1)
+        parent = self.usb / port
+        parent.mkdir(parents=True)
+        for key, value in dict(idVendor='1bcf', idProduct='2D50', serial='01.00.000',
+                               speed='5000').items():
+            (parent/key).write_text(value + '\n')
+        interface = parent / (port + ':1.0')
+        interface.mkdir()
+        (interface / 'driver').symlink_to(self.root / 'uvcvideo')
+        for number in (index*2, index*2+1):
+            node = self.root / 'class/video4linux' / ('video%d' % number)
+            node.mkdir(parents=True)
+            (node / 'device').symlink_to(interface)
+        self.targets[port] = '/dev/video%d' % (index*2)
+
+    def scan(self):
+        # Exercise the real recording-side probe, using synthetic metadata
+        # and capture nodes. Both cameras deliberately have the same serial.
+        def probe(cmd, **kwargs):
+            self.assertEqual(cmd[1], '--probe')
+            rgb = cmd[2] in self.targets.values()
+            return SimpleNamespace(returncode=0, stdout=json.dumps(
+                dict(capture=rgb, formats=['MJPG'] if rgb else [])))
+        dcxin_device, status = video._dcxin_device, video.usb_status
+        stat = os.stat
+        def device_stat(path, *args, **kwargs):
+            if str(path) in self.targets.values():
+                return SimpleNamespace(st_rdev=0)
+            return stat(path, *args, **kwargs)
+        mocks = dict(wired_video_node=video, pyrealsense2=None)
+        with patch.object(cameras, 'USB_ROOT', self.usb), \
+             patch.dict(sys.modules, mocks), patch.object(sys, 'path', list(sys.path)), \
+             patch.object(video, '_dcxin_device', side_effect=lambda c: dcxin_device(c, self.root)), \
+             patch.object(video, 'usb_status', side_effect=lambda path: status(path, self.root)), \
+             patch.object(video, 'factory_identities', side_effect=AssertionError('SDK called')), \
+             patch.object(video.subprocess, 'run', side_effect=probe), \
+             patch.object(os, 'access', return_value=True), \
+             patch.object(cameras.os, 'stat', side_effect=device_stat):
+            return cameras.scan()
+
+    def test_two_cameras_can_take_any_two_roles_without_intrinsics(self):
+        self.assertEqual(cameras.dcxin_ports(self.usb), list(self.targets))
+        rows = self.scan()
+        self.assertEqual([d['video_device'] for d in rows], list(self.targets.values()))
+        for omitted in cameras.ROLES:
+            names = [k for k in cameras.ROLES if k != omitted]
+            views = {name:dict(factory_serial=row['factory_serial'])
+                     for name,row in zip(names, reversed(rows))}
+            cfg = cameras.build_cameras(rows,views)
+            self.assertEqual([d['name'] for d in cfg], names)
+            self.assertEqual([d['usb_path'] for d in cfg], list(self.targets)[::-1])
+            for d in cfg:
+                self.assertEqual(d['serial'], 'dcxin-'+d['usb_path'])
+                self.assertEqual(d['factory_serial'], d['serial'])
+                self.assertNotIn('rgb_profiles', d)
+                self.assertNotIn('video_device', d)
+                self.assertEqual(d['pixel_format'], 'MJPG')
+                self.assertEqual(d['stored_rotation_cw'], 0)
+
+    def test_three_or_two_only_never_silently_omit_a_camera(self):
+        self.add_device(2)
+        rows = self.scan()
+        views = {key:dict(factory_serial=row['factory_serial']) for key,row in zip(cameras.ROLES,rows)}
+        self.assertEqual(len(cameras.build_cameras(rows, views)), 3)
+        del views['cam2']
+        with self.assertRaises(ValueError):
+            cameras.build_cameras(rows,views)
+        with self.assertRaises(ValueError):
+            cameras.build_cameras(rows[:1], {'cam0':views['cam0']})
+        with self.assertRaises(ValueError):
+            cameras.build_cameras(rows[:2], dict(cam0=views['cam0'],cam2=views['cam0']))
+        for key,value in [('usb_path','2-1.3'),('usb_vid','8086'),('pixel_format','YUYV'),
+                          ('serial','01.00.000'),('identity_method','realsense_factory_serial')]:
+            with self.subTest(field=key),self.assertRaises(ValueError):
+                cameras.build_cameras([dict(rows[0], **{key:value}),rows[1]], views)
+
+    def test_usb2_and_mixed_families(self):
+        (self.usb/'2-1.1'/'speed').write_text('480')
+        self.assertIn('USB 3',self.scan()[0]['error'])
+        (self.usb/'2-1.1'/'idVendor').write_text('8086')
+        (self.usb/'2-1.1'/'idProduct').write_text('0b3a')
+        with self.assertRaisesRegex(RuntimeError, '混合'):
+            self.scan()
+
+    def test_preview_uses_native_mjpeg_on_each_capture_node(self):
+        devices = self.scan()
+        frame = b'\xff\xd8test\xff\xd9'
+        packet = ('%d 2.00 8 8192\n' % len(frame)).encode() + frame
+        seen, commands = {}, []
+        def start(cmd, **kwargs):
+            commands.append(cmd[1:])
+            reader, writer = os.pipe()
+            child = Mock(stdout=os.fdopen(reader, 'rb', buffering=0))
+            child.poll.return_value = None
+            os.write(writer, packet)
+            child.terminate.side_effect = lambda: os.close(writer)
+            return child
+        def emit(row):
+            seen[row['factory_serial']] = base64.b64decode(row['jpeg'])
+            if len(seen) == 2:
+                raise BrokenPipeError
+        with patch.object(cameras.subprocess, 'Popen', side_effect=start):
+            with self.assertRaises(BrokenPipeError):
+                cameras.preview(devices, emit)
+        self.assertEqual(commands, [[node,'1280','720','30','--mjpeg'] for node in self.targets.values()])
+        self.assertEqual(seen, {'dcxin-'+p:frame for p in self.targets})
+
+
 if __name__ == '__main__':
     unittest.main()

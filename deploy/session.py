@@ -242,7 +242,7 @@ class Session:
 
     def prepare(self):
         if self.rebind:
-            self.log('复用当前环境，仅更新相机与底盘采集选项')
+            self.log('复用当前环境，仅更新相机配置')
             for role in ('arm','cat'):
                 self.step(role, 'reuse')
         else:
@@ -257,7 +257,7 @@ class Session:
                 packages=folder/'cat'
                 if not (packages/'manifest.json').exists():
                     raise RuntimeError('缺少 Cat 离线安装包 cat/manifest.json')
-                self.log('传输离线包并在 Cat 编译匹配当前内核的相机驱动')
+                self.log('传输依赖包并在 Cat 构建对应相机的采集程序')
                 self.board.transfer(packages,[p.relative_to(packages) for p in packages.rglob('*') if p.is_file()],
                                     'offline/cat')
                 self.step('cat','prepare',offline=True,offline_dir=self.board.stage+'/offline')
@@ -265,7 +265,7 @@ class Session:
 
     def scan(self):
         self.stop_preview()
-        self.log('检查 D435i 身份、两档内参及 USB 速度')
+        self.log('核对相机身份、图像格式及 USB 速度')
         self.cameras = self.step('cat','scan-cameras')
         return dict(self.inventory(),cameras=self.cameras)
 
@@ -352,7 +352,7 @@ class Session:
                 state=result['preempt']
                 self.log(state['message'])
                 (self.results if state['active'] else warnings).append(state['message'])
-        self.log('检查两端新增服务' if supplement else '检查 USB 路由、服务、CAN 身份、挂载和三路预览')
+        self.log('检查两端新增服务' if supplement else '检查 USB 路由、服务、CAN 身份、挂载和相机预览')
         for result in self.verify(supplement):
             if 'time_message' in result:
                 self.log(result['time_message'])

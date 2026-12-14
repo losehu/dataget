@@ -25,6 +25,7 @@ def assign_requested_roles(cfg):
 def camera_manifest(cfg):
     identities = {}
     roles = set()
+    bound_ports = set()
     for index, camera in enumerate(cfg['cameras']):
         name = camera['name']
         if name in identities:
@@ -47,7 +48,18 @@ def camera_manifest(cfg):
             'stored_orientation': 'sensor_native',
             'hdf5_key': 'observations/images/'+name,
             'lerobot_key': 'observation.images.'+name}
-        if camera.get('factory_serial'):
+        if camera.get('identity_method') == 'uvc_port':
+            port = camera.get('usb_path')
+            if not port or port in bound_ports:
+                raise ValueError('Missing or duplicate camera port: ' + str(port))
+            bound_ports.add(port)
+            # The firmware reports the same descriptor serial on every module.
+            # The synthetic ID is a port binding, never an optical calibration.
+            if camera.get('pixel_format') != 'MJPG' or camera.get('rgb_profiles'):
+                raise ValueError('Invalid MJPEG camera format or stale RGB calibration')
+            identities[name].update(usb_vid=camera['usb_vid'], usb_pid=camera['usb_pid'],
+                                    pixel_format='MJPG')
+        elif camera.get('factory_serial'):
             identities[name]['factory_serial']=camera['factory_serial']
         if camera.get('rgb_profiles'):
             identities[name]['rgb_profiles_json']=json.dumps(camera['rgb_profiles'],sort_keys=True)
