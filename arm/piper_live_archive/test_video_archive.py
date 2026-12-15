@@ -56,6 +56,23 @@ def cat_payload(*, video_frames=3, corrupt=False, offset=0):
     return payload.getvalue()
 
 
+def interrupted_payload(i, *, status='discarded', legacy=False, finalized=False, corrupt=False):
+    buf = io.BytesIO(cat_payload(corrupt=corrupt))
+    with h5py.File(buf, 'r+') as f:
+        f.attrs.update(episode_id=i, complete=False, error='控制停止',
+                       review_status='accepted' if status == 'retained_issues' else status,
+                       retained_with_issues=status == 'retained_issues')
+        if status == 'pending':
+            del f.attrs['episode_id']
+        if not legacy:
+            f.attrs.update(recording_aborted=True, video_finalized=finalized)
+        if not finalized:
+            for ds in f['observations/images'].values():
+                for k in list(ds.attrs):
+                    del ds.attrs[k]
+    return buf.getvalue()
+
+
 class ArchivePackingTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -85,7 +102,7 @@ class ArchivePackingTests(unittest.TestCase):
             output.write(b'encoded-' + original.encode())
         return dict(frames=3, cameras=['cam0'], fps=30, width=1280, height=720)
 
-    def move(self, i, status='accepted', reply=None, *, payload=None):
+    def move(self, i, status='accepted', reply=None, *, payload=None, report=None, diagnostic=False):
         stem = 'episode_%06d' % i
         folder = 'discarded' if status == 'discarded' else 'raw'
         name = stem + ('.aborted.hdf5' if status == 'pending' else '.hdf5')
@@ -99,6 +116,8 @@ class ArchivePackingTests(unittest.TestCase):
             f.create_dataset('action', shape=(3, 7))
         data = buf.getvalue() if payload is None else payload
         payloads = {rel: data, folder + '/' + stem + '.quality.json': b'{}'}
+        if report is not None:
+            payloads['raw/' + stem + '.aborted.status.json'] = json.dumps(report).encode()
         files = {k: [1, 2, len(v), 1000000000] for k, v in payloads.items()}
         sums = {k: sha(v) for k, v in payloads.items()}
         job = self.jobs/(stem + '.job')
@@ -122,10 +141,11 @@ class ArchivePackingTests(unittest.TestCase):
         peer.read.side_effect = [head for block in ordered for head in (
             dict(t='d', n=len(block)), dict(t='end', sha=sha(block), size=len(block)))]
         snap = dict(groups={str(i): files}, entries={str(i): entry})
+        self.snapshot = snap
         work, _ = self.client.eligible(snap)
         self.assertEqual(len(work), 1)
         self.client.move_episode(peer, *work[0])
-        self.assertEqual(peer.rpc.call_count, int(status != 'pending'))
+        self.assertEqual(peer.rpc.call_count, int(status != 'pending' and not diagnostic))
         return self.batch/rel, job
 
     def check_packed(self, source, job):
@@ -184,6 +204,79 @@ class ArchivePackingTests(unittest.TestCase):
         packer.import_batch(self.batch, live.STATE)
         self.assertFalse(job.exists())
         self.convert.assert_not_called()
+
+    def test_legacy_abort_survives_review_isolated_and_deduplicated(self):
+        data = interrupted_payload(1768, legacy=True)
+        report = dict(recording_host='cat', path='/data/raw/episode_001768.aborted.hdf5',
+                      frames=3, error='控制停止')
+        self.client.publish(force=True, peer='192.168.56.1')
+        src, job = self.move(1768, 'discarded', payload=data, report=report, diagnostic=True)
+        self.assertFalse(src.exists() or job.exists())
+        self.assertFalse(list(self.batch.rglob('episode_*')))
+        self.assertFalse(self.client.rows)
+        self.assertFalse(self.client.status.get('video_verify_errors'))
+        self.assertEqual(self.client.status['moved'], 0)
+        self.assertEqual(self.client.status['diagnostic_ids'], [1768])
+        folder, = (self.client.root/'diagnostics').iterdir()
+        receipt = packer.read(folder/'receipt.json')
+        self.assertTrue(receipt['diagnostic_only'])
+        for rel, digest in receipt['sha256'].items():
+            self.assertEqual(packer.digest(folder/rel), digest)
+        local = folder/receipt['entry']['file']
+        self.assertEqual(local.read_bytes(), data)
+        self.assertEqual(packer.read(folder/'raw/episode_001768.aborted.status.json'), report)
+
+        snap = self.snapshot
+        self.assertEqual(self.client.eligible(snap), ([], 0))
+        restart = live.Archiver(self.client.o)
+        self.addCleanup(restart.log.close)
+        restart.publish(force=True, peer='192.168.56.1')
+        self.assertEqual(restart.eligible(snap), ([], 0))
+        self.assertEqual(restart.status['diagnostic_ids'], [1768])
+        restart.publish(force=True, peer='192.168.1.3')
+        self.assertTrue(restart.eligible(snap)[0])
+        restart.publish(force=True, peer='192.168.56.1')
+        signature = snap['groups']['1768'][receipt['entry']['file']]
+        signature[3] += 1
+        self.assertTrue(restart.eligible(snap)[0])
+        signature[3] -= 1
+        local.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        self.assertTrue(restart.eligible(snap)[0])
+        self.move(1770)
+        self.assertEqual([row['id'] for row in self.client.rows], [1770])
+
+    def test_new_abort_including_sealed_video_never_moves_or_compresses(self):
+        for i, status, finalized in ((8, 'pending', False), (9, 'retained_issues', True),
+                                      (10, 'discarded', False)):
+            data = interrupted_payload(i, status=status, finalized=finalized)
+            self.move(i, status, payload=data, diagnostic=True)
+            self.assertEqual(self.client.eligible(self.snapshot), ([], 0))
+        self.assertFalse(self.client.rows)
+        self.assertFalse(self.jobs.exists())
+        self.assertEqual(self.client.status['copied_only'], 3)
+        self.assertEqual(self.client.status['cat_hevc_verified'], 0)
+        self.convert.assert_not_called()
+
+    def test_ambiguous_abort_and_corrupt_finalized_stream_stay_errors(self):
+        data = interrupted_payload(1, legacy=True)
+        wrong = dict(recording_host='cat', path='/raw/episode_000001.aborted.hdf5',
+                     frames=3, error='另一条')
+        for payload, report in ((data, None), (data, wrong),
+                                (interrupted_payload(1, finalized=True, corrupt=True), None)):
+            with self.assertRaises(live.RemoteError):
+                self.move(1, 'discarded', payload=payload, report=report)
+            self.peer.rpc.assert_not_called()
+            self.assertIn('1', self.client.status['video_verify_errors'])
+        self.assertFalse((self.client.root/'diagnostics').exists())
+
+    def test_normal_discard_still_checks_video_and_moves(self):
+        buf = io.BytesIO(cat_payload())
+        with h5py.File(buf, 'r+') as f:
+            f.attrs.update(review_status='discarded', complete=False, operator_discarded=True,
+                           recording_aborted=False, video_finalized=True)
+        self.move(1, 'discarded', payload=buf.getvalue())
+        self.assertEqual(self.client.status['cat_hevc_verified'], 1)
+        self.assertFalse(self.client.status['diagnostic_ids'])
 
     def test_verification_backoff_is_not_a_drained_queue(self):
         opts = self.client.o

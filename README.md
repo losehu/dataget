@@ -548,15 +548,23 @@ K
 手工跑一趟（采集程序没开时）：`~/piper_live_archive/live_archive.py --settings ~/piper_teleop_cat_door/live_archive.json --once`。
 停采后一次性全量迁移仍可以用 skill `piper-cat-data-transfer` 里的 `migrate.py`，两者不要同时跑。
 
+### 控制时钟与升级
+
+开门版和 Cat 在握手时协商 `raw_v1`。跨机校时、控制指令和心跳时效使用 `CLOCK_MONOTONIC_RAW`，避免联网校时引起的系统调频影响指令年龄。看门狗、租期和恢复冷却继续用各自的本地单调时钟，原有保护门限保持不变。相机、反馈和录制仍用单调时间，ARM 为每条历史样本保留当时的时间偏移。
+
+首次升级要同时更新两端。退出采集，等待旧归档进程结束，确认两臂断电或可靠支撑且无人操作后，再重启 Cat 的 `piper-cat-node` 和 `piper-cat-video`。新开门版遇到未升级的 Cat 会拒绝进入跟随。旧普通版仍可按原协议单独连接新版 Cat。
+
 ### LubanCat 直接硬编 H.265
 
 USB RNDIS 开门版使用三路 DCXIN、1280×720、30 fps 时，Cat 默认按已配对的三路帧顺序编码。相机仍输出原生 MJPEG，预览和相机角色不变。GStreamer 的 `mppjpegdec` 硬解 JPEG，`mpph265enc` 硬编 HEVC，固定 QP 26、GOP 15。FFmpeg 用 `-c:v copy` 写入 MP4 并标注全范围色彩。硬件固定 QP 与软件 x265 的 CRF 是两种不同的质量控制方式。体积会随场景及运动变化。
 
 HDF5 的 `archive_encoder=rk3588_mpp` 标识硬编，每路 `video_rate_control=fixqp`、`video_qp=26`。Cat 逐块写入视频，收尾时确认视频头、帧数、尺寸和时长。此模式的 `timing/write_monotonic` 及 `frame_to_write_ms` 对应动作和时间戳批写，视频异步封装完成后才发布文件。硬编器出错会中止该条并报告错误，不能混写 JPEG。
 
-ARM 归档会在本机逐路解码并核对 SHA-256、帧数、顺序、时间戳及动作长度，全部成功后才请求 Cat 删除这一条。校验失败时保留 Cat 源文件。窗口底栏显示“Cat 硬编 H.265 已验”，搬运日志带 `cat_hevc=true`。ARM 原样保存硬编文件，LeRobot 原样提取 H.265 视频。录制期间暂停大文件传输的策略保持不变。
+ARM 归档会在本机逐路解码并核对 SHA-256、帧数、顺序、时间戳及动作长度，正常录像全部通过后才请求 Cat 删除这一条。校验失败时保留 Cat 源文件。窗口底栏显示“Cat 硬编 H.265 已验”，搬运日志带 `cat_hevc=true`。ARM 原样保存硬编文件，LeRobot 原样提取 H.265 视频。录制期间暂停大文件传输的策略保持不变。
 
-部署助手会检查 GStreamer、Rockchip MPP、FFmpeg 和 ffprobe，详见 [离线部署说明](deploy/OFFLINE.md)。为防止旧归档程序误处理硬编文件，应先更新 ARM 并等旧搬运进程退出，再更新 Cat 的视频服务。仅需在关闭采集并确认无人使用视频后重启 `piper-cat-video`。如需回到相机 MJPEG 落盘，在该服务的 systemd 覆盖配置中将 `[Service]` 下的 `Environment=PIPER_CAT_CODEC=mjpeg` 生效。移除该设置可恢复硬编。
+单独的硬编、封装或归档异常不请求停止跟随。控制链路、相机采集和真实存储故障仍执行原有保护。异常中止时记录 `recording_aborted` 和 `video_finalized`，后者表示视频是否已封装。确认中止的文件会按组核对大小和 SHA-256，单独保存在归档根目录的 `diagnostics/`，保留 Cat 原件，不参与训练和二次压缩。重新启动时检查收据与副本，未变动的同一组文件不会反复传输。完整封装后主动按 Backspace 作废的录制继续走正常校验。
+
+部署助手会检查 GStreamer、Rockchip MPP、FFmpeg 和 ffprobe，详见 [离线部署说明](deploy/OFFLINE.md)。如需单独切换为相机 MJPEG 落盘，可在 `piper-cat-video` 的 systemd 覆盖配置中设置 `[Service]` 下的 `Environment=PIPER_CAT_CODEC=mjpeg`。移除该设置可恢复硬编。仅切换编码时，退出采集并确认无人使用视频后重启视频服务即可。
 
 其他分辨率、非三路或非 DCXIN 设备保留原录制方式。已确认搬到 ARM 的逐帧 JPEG 文件可由 `compress_hevc` 控制，在 ARM 用 libx265 CRF 21 后台压缩。已完成的 H.265 归档不会再次压缩。
 

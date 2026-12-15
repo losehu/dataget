@@ -32,6 +32,7 @@ MIN_FREE_RECORDING_BYTES = 128 * 1024 * 1024
 # The acquisition cutoff is independent of the stricter training/export check.
 CONTROL_SAMPLE_MAX_AGE = .05
 CONTROL_SAMPLE_STARTUP = 2.0
+ABORT_VIDEO_FINISH_S = 3.0  # Best effort only, on the writer thread after any control stop.
 
 
 class QualityAbort(RuntimeError):
@@ -469,6 +470,7 @@ class Episode:
         skipped = 0
         first_anchor_delay = None
         created = False
+        stop_relayed = False
         camera_end = None
         public_config = self.cfg.copy()
         native_mjpeg = all(cam.get('pixel_format') == 'MJPG' for cam in self.cfg['cameras'])
@@ -525,6 +527,9 @@ class Episode:
                                    image_transport='local capture to local disk; network preview may skip frames')
                 writer = None
                 if hardware:
+                    # Identify the format even if importing/starting the encoder fails.
+                    f.attrs.update(archive_format='piper_hevc_mp4_v1', archive_encoder='rk3588_mpp',
+                                   recording_aborted=False, video_finalized=False)
                     writer = outputs.enter_context(_hardware_output(self.cfg, f))
                     f.attrs.update(camera_backend=public_config['camera_backend'],
                                    write_monotonic_semantics='HDF5 action and timing batch written. '
@@ -657,6 +662,11 @@ class Episode:
                             last_sync = time.monotonic()
                 # Exclude preview-only frames arriving during MP4 finalization.
                 if writer is not None:
+                    # ARM has already stopped for an external control fault.
+                    # Signal Cat before doing any optional video recovery.
+                    if self.abort_reason and not self.abort_quality_only and self.controller:
+                        self.controller.request_stop('记录失败: ' + str(self.abort_reason))
+                        stop_relayed = True
                     camera_end = self.cameras.counter_snapshot()
                 # Keep the final one/two rows on Space, stop, or short diagnostics.
                 require_storage(self.cfg)
@@ -665,16 +675,22 @@ class Episode:
                     pass
                 f.attrs['camera_pairing_dropped_json'] = json.dumps(pairer.dropped)
                 f.attrs['operator_discarded'] = self.discard_requested
+                if not self.abort_reason and self.frames < 2 and not self.discard_requested:
+                    raise QualityAbort('不足两帧，未保存为训练数据')
+                if writer is not None and self.frames:
+                    require_recording_space(root)
+                    if self.abort_reason:
+                        # An external abort can leave a perfectly aligned prefix.
+                        # Seal it for diagnostics only. Never publish it as complete.
+                        writer.finish(f, self.frames, deadline=time.monotonic() + ABORT_VIDEO_FINISH_S)
+                    else:
+                        writer.drain(f)
+                        writer.finish(f, self.frames)
+                    f.attrs['video_finalized'] = True
                 if self.abort_reason:
                     raise (QualityAbort if self.abort_quality_only else RuntimeError)(self.abort_reason)
-                if self.frames < 2 and not self.discard_requested:
-                    raise QualityAbort('不足两帧，未保存为训练数据')
-                if writer is not None:
-                    if not self.frames:
-                        raise QualityAbort('没有可封装的 H.265 视频帧')
-                    require_recording_space(root)
-                    writer.drain(f)
-                    writer.finish(f, self.frames)
+                if writer is not None and not self.frames:
+                    raise QualityAbort('没有可封装的 H.265 视频帧')
                 if (self.cfg.get('recording_host') == 'cat' and not self.diagnostic
                         and not self.discard_requested and 'control/state_times' in f):
                     # Later control samples may contain feedback captured before
@@ -697,11 +713,17 @@ class Episode:
         except Exception as e:
             self.error = str(e) or type(e).__name__
             self.quality_only = isinstance(e, QualityAbort)
+            if self.abort_reason:
+                if self.error != str(self.abort_reason):
+                    self.error = str(self.abort_reason) + '；' + self.error
+                self.quality_only = self.quality_only and self.abort_quality_only
             self.stop.set()
             if created:
                 try:
                     with h5py.File(partial, 'r+') as f:
                         f.attrs['complete'] = False
+                        if hardware:
+                            f.attrs['recording_aborted'] = True
                         f.attrs['error'] = self.error
                         f.attrs['quality_only_abort'] = self.quality_only
                         f.attrs['operator_discarded'] = self.discard_requested
@@ -714,7 +736,7 @@ class Episode:
                 except Exception as cleanup:
                     self.error += '；保存中止记录失败：' + (str(cleanup) or type(cleanup).__name__)
                     self.quality_only = False
-            if self.controller and not self.quality_only:
+            if self.controller and not self.quality_only and not stop_relayed:
                 self.controller.request_stop('记录失败: ' + self.error)
         finally:
             if created:
@@ -801,6 +823,9 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
     report = {'issues': [], 'warnings': [], 'cameras': {}, 'fatal_error': error}
     frame_interval_limit = 1.8 / cfg['fps']
     with h5py.File(path) as f:
+        if 'video_finalized' in f.attrs:
+            report['recording_aborted'] = bool(f.attrs['recording_aborted'])
+            report['video_finalized'] = bool(f.attrs['video_finalized'])
         if f.attrs.get('operator_discarded', False):
             report['operator_discarded'] = True
             report['issues'].append('操作员按 Backspace 作废本条')

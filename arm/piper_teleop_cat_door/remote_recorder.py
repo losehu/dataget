@@ -46,11 +46,13 @@ class RemoteEpisode:
         self.thread=threading.Thread(target=self.run,args=(history,),name='LubanCat-record-status',daemon=True)
         self.thread.start()
     def mapped(self,sample,offset):
+        offset=sample.get('_cat_mono_offset',offset)
         output={}
         # base_cmd_t must be in here: everything in this set is shifted into the LubanCat
         # clock, and a timestamp left out would put two clocks in one file.
         times={'t','t_send','state_times','leader_times','leader_link_response','base_cmd_t'}
         for name,value in sample.items():
+            if name=='_cat_mono_offset':continue
             if name in times:value=np.asarray(value)+offset
             if isinstance(value,np.ndarray):value=value.tolist()
             elif isinstance(value,np.generic):value=value.item()
@@ -60,7 +62,8 @@ class RemoteEpisode:
         """A full recording queue must never block the control loop."""
         if self.stop.is_set():return
         try:
-            self.raw.put_nowait((sample,self.link.clock.offset))
+            offset=sample['_cat_mono_offset'] if '_cat_mono_offset' in sample else self.link.clock.offset
+            self.raw.put_nowait((sample,offset))
         except queue.Full:
             self.dropped_samples+=1
     def finish(self,reason=None):
@@ -159,7 +162,8 @@ class RemoteEpisode:
         started_deadline=time.monotonic()+5;remote_seen=False
         final_deadline=None
         try:
-            self.start_command['history']=[self.mapped(s,self.link.clock.offset) for s in history]
+            initial_offset=self.link.clock.offset
+            self.start_command['history']=[self.mapped(s,initial_offset) for s in history]
             self._send_record(self.start_command)
             while True:
                 if not self.link.healthy():

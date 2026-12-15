@@ -219,6 +219,8 @@ def main():
     mode.add_argument('--root', type=Path)
     mode.add_argument('--verify-cat', nargs=4, metavar=('PATH', 'ID', 'FRAMES', 'STATUS'),
                       help='read-only verification before Cat deletion')
+    parser.add_argument('--abort-report', action='store_true',
+                        help='the transfer includes the original Cat abort report')
     parser.add_argument('--state-dir', default=STATE, type=Path)
     parser.add_argument('--parent-pid', type=int)
     parser.add_argument('--enqueue', type=Path, action='append', default=[],
@@ -234,11 +236,19 @@ def main():
     if len(cpus) >= 8 and not args.allow_h264:
         os.sched_setaffinity(0, cpus[-min(12, len(cpus) // 2):])
     if args.verify_cat:
-        from video_episode import verify_cat
+        from video_episode import AbortedRecording, verify_cat
         path, episode_id, frames, status = args.verify_cat
         source = Path(path).resolve(strict=True)
         check(not source.is_relative_to('/mnt/piper_cat'), 'local archive required')
-        result = verify_cat(source, int(episode_id), int(frames), status)
+        report = None
+        if args.abort_report:
+            report = source.parent.parent / 'raw' / f'episode_{int(episode_id):06d}.aborted.status.json'
+            check(report.resolve(strict=True) == report and report.is_file(), 'unsafe Cat abort report')
+        try:
+            result = verify_cat(source, int(episode_id), int(frames), status, abort_report=report)
+        except AbortedRecording:
+            print('cat_aborted')
+            return 0
         print('cat_hevc' if result else 'legacy')
         return 0
     state = args.state_dir

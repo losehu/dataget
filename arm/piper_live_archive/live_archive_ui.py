@@ -123,6 +123,11 @@ def _tick(app):
         if status.get('state') == 'verifying' and status.get('verifying_id'):
             name += ' #%s' % status['verifying_id']
         parts = ['边录边传 ' + name]
+        diagnostics = status.get('diagnostic_ids')
+        if diagnostics:
+            ids = '、'.join(str(i) for i in diagnostics[:3])
+            parts.append('中止录像 #%s%s 已存诊断副本，Cat 原件保留' %
+                         (ids, ' 等 %d 条' % len(diagnostics) if len(diagnostics) > 3 else ''))
         current = status.get('current')
         if isinstance(current, dict) and current.get('rel'):
             parts.append('%s %d%% · %.0f MB/s' % (Path(current['rel']).name,

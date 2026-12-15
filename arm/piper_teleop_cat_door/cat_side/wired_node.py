@@ -14,6 +14,7 @@ import time
 import uuid
 
 from wired_common import (CAN_FRAME, age_rejection, assert_wired, can_socket, config, damping_stop,
+                          RAW_CLOCK, raw_time, clock_pair,
                           decode, encode, key_bytes, send_can, udp_receive,
                           udp_send, udp_socket, valid_age, validate_frames,
                           endpoint_socket, receive_endpoint, mild_future_error,
@@ -63,10 +64,31 @@ class FollowClockRecovery:
 
 
 class RejectedCommandTime(ValueError):
-    def __init__(self, checked_at, reason, lock_started):
+    def __init__(self, checked_at, reason, lock_started, age_at=None):
         super().__init__(reason)
         self.checked_at = checked_at
         self.lock_started = lock_started
+        self.age_at = age_at
+
+
+def age_inputs(message, mono):
+    """Called only after checking the per-owner HELLO negotiation."""
+    domain = message.get('clock_domain')
+    if domain is None:  # Existing standard desktop client.
+        return mono, message.get('sent'), message.get('offset'), message.get('uncertainty')
+    if domain != RAW_CLOCK:
+        raise ValueError('不支持的控制时钟')
+    return raw_time(), message.get('raw_sent'), message.get('raw_offset'), message.get('uncertainty')
+
+
+def pong_fields(message):
+    received = time.monotonic()
+    if message.get('clock_domain') is None:
+        return dict(t0=message['sent'], t1=received, t2=time.monotonic())
+    received_raw = raw_time()
+    sent, sent_raw = clock_pair()
+    return dict(clock_domain=RAW_CLOCK, t0=message['sent'], t1=received, t2=sent,
+                raw_t0=message['raw_sent'], raw_t1=received_raw, raw_t2=sent_raw)
 
 
 def apply_command(bus, state, recovery, operation, message):
@@ -93,19 +115,21 @@ def apply_command(bus, state, recovery, operation, message):
         if not readonly and (operation is None or message.get('operation') != operation
                              or state.latched.value or at > lease_until):
             raise ValueError('Control lease is absent, expired or latched')
-        fields = (message.get('sent'), message.get('offset'), message.get('uncertainty'))
-        reason = age_rejection(at, *fields)
+        # Sample the wire clock after the lock wait. Leases, cooldown and
+        # watchdog progress remain in the endpoint's local monotonic time.
+        age = age_inputs(message, at)
+        reason = age_rejection(*age)
         if reason is not None:
             token = None
             if ((follow_target or follow_mode) and message.get('request') and state.armed.value
-                    and mild_future_error(at, *fields)):
+                    and mild_future_error(*age)):
                 token = recovery.begin(at, lease_until)
             if token is None:
-                raise RejectedCommandTime(at, reason, lock_started)
+                raise RejectedCommandTime(at, reason, lock_started, age[0])
             # The independent watchdog sees the shortened lease even if this
             # process stops. Heartbeats cannot extend it during the pause.
             state.peer_until.value = recovery.deadline
-            return {'ok': False, 'error': reason, 'retry': 'clock_resync', 'resume_token': token}, (at, reason), False
+            return {'ok': False, 'error': reason, 'retry': 'clock_resync', 'resume_token': token}, (at, reason, None, None, age[0]), False
         resumed = False
         if not readonly:
             if recovery.token is not None:
@@ -221,7 +245,7 @@ def interface_metadata(cfg):
             'interface': cfg['interface'], 'ip': cfg['local_ip']}
 
 
-def timing_log_fields(message, checked_at, received_at=None, lock_started=None):
+def timing_log_fields(message, checked_at, received_at=None, lock_started=None, age_at=None):
     """Invalid wire fields are reported as null rather than non-JSON numbers."""
     def number(key):
         value = message.get(key)
@@ -239,9 +263,13 @@ def timing_log_fields(message, checked_at, received_at=None, lock_started=None):
         value *= 1000
         return round(value, 3) if math.isfinite(value) else None
 
-    sent, offset = number('sent'), number('offset')
-    age = checked_at - (sent + offset) if sent is not None and offset is not None else None
+    raw = message.get('clock_domain') == RAW_CLOCK
+    sent, offset = (number('raw_sent'), number('raw_offset')) if raw else (number('sent'), number('offset'))
+    when = age_at if raw else checked_at
+    age = when - (sent + offset) if None not in (when, sent, offset) else None
     fields = {'age_ms': millis(age), 'uncertainty_ms': millis(number('uncertainty'))}
+    if raw:
+        fields['clock_domain'] = RAW_CLOCK
     if received_at is not None and lock_started is not None:
         fields.update(receive_to_lock_ms=millis(lock_started - received_at),
                       lock_wait_ms=millis(checked_at - lock_started))
@@ -272,6 +300,7 @@ def main():
     running = True
     subscriber = None
     subscriber_cfg = None
+    subscriber_clock = None
     client_id = None
     operation = None
     used_operations = set()
@@ -324,7 +353,7 @@ def main():
                 last_damping_failure = now
         return failure
 
-    def report_time_rejection(message, route, checked_at, reason, received_at=None, lock_started=None):
+    def report_time_rejection(message, route, checked_at, reason, received_at=None, lock_started=None, age_at=None):
         profile = route.get('connection_profile', 'ethernet')
         kind = message['type']
         key = (profile, kind)
@@ -335,7 +364,7 @@ def main():
         print(json.dumps({'event': 'control_time_rejected', 'kind': kind, 'profile': profile,
                           'sequence': message['seq'], 'reason': reason,
                           'armed': bool(state.armed.value), 'latched': bool(state.latched.value),
-                          **timing_log_fields(message, checked_at, received_at, lock_started)}, allow_nan=False), flush=True)
+                          **timing_log_fields(message, checked_at, received_at, lock_started, age_at)}, allow_nan=False), flush=True)
 
     print(json.dumps({'ready': metadata, 'boot': boot, 'motion': 'passive'}), flush=True)
     try:
@@ -403,6 +432,9 @@ def main():
                             continue
                         if kind == 'HELLO':
                             same_owner = (message['client'] == client_id and arrived_cfg is subscriber_cfg and address == subscriber)
+                            domain = message.get('clock_domain')
+                            if domain not in (None, RAW_CLOCK) or (same_owner and domain != subscriber_clock):
+                                continue
                             if state.armed.value and not state.latched.value and not same_owner:
                                 continue
                             if not same_owner:
@@ -410,25 +442,28 @@ def main():
                                 operation = None
                             client_id, subscriber = message['client'], address
                             subscriber_cfg = arrived_cfg
+                            subscriber_clock = domain
                             emit('HELLO', metadata=dict(metadata, interface=arrived_cfg['interface'],
                                  ip=arrived_cfg['local_ip'], connection_profile=arrived_cfg.get('connection_profile','ethernet'),
-                                 follow_mode_with_target=True, mit_follow=True,
+                                 clock_domain=subscriber_clock, follow_mode_with_target=True, mit_follow=True,
                                  high_speed_feedback=True))
                             continue
                         if (arrived_cfg is not subscriber_cfg or address != subscriber or message['client'] != client_id
                                 or message['boot'] != boot or message['seq'] <= client_seq):
                             continue
                         client_seq = message['seq']
+                        if message.get('clock_domain') != subscriber_clock:
+                            raise ValueError('控制时钟与握手不一致')
                         if kind == 'PING':
-                            received = time.monotonic()
-                            emit('PONG', t0=message['sent'], t1=received, t2=time.monotonic())
+                            emit('PONG', **pong_fields(message))
                         elif kind == 'CLAIM':
                             if message['operation'] in used_operations:
                                 raise ValueError('Operation nonce already used; press Start again')
                             at = time.monotonic()
-                            reason = age_rejection(at, message.get('sent'), message.get('offset'), message.get('uncertainty'))
+                            age = age_inputs(message, at)
+                            reason = age_rejection(*age)
                             if reason is not None:
-                                time_failure = (at, reason)
+                                time_failure = (at, reason, None, None, age[0])
                                 raise ValueError(reason)
                             with state.lock:
                                 if state.armed.value and not state.latched.value:
@@ -447,7 +482,7 @@ def main():
                             if operation != message.get('operation'):
                                 continue
                             at = time.monotonic()
-                            if not valid_age(at, message['sent'], message['offset'], message['uncertainty']):
+                            if not valid_age(*age_inputs(message, at)):
                                 continue
                             if message.get('stop'):
                                 trip()
@@ -457,7 +492,7 @@ def main():
                             try:
                                 reply, rejection, resumed = apply_command(bus, state, clock_recovery, operation, message)
                             except RejectedCommandTime as error:
-                                time_failure = (error.checked_at, str(error), received_at, error.lock_started)
+                                time_failure = (error.checked_at, str(error), received_at, error.lock_started, error.age_at)
                                 raise
                             emit('ACK', request=message.get('request'), **reply)
                             if rejection:

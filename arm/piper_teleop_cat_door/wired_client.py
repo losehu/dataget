@@ -1,4 +1,4 @@
-"""ARM-side remote CAN adapter; camera/control data share a mapped monotonic clock."""
+"""Raw time for control age, local monotonic time for data and watchdogs."""
 import collections
 import errno
 import json
@@ -12,6 +12,7 @@ import uuid
 
 from control_timing import current_cycle, request_realtime
 from wired_common import (ClockMap, MAX_CLOCK_UNCERTAINTY, CLOCK_RECOVERY_WINDOW,
+                          RAW_CLOCK, raw_time, clock_pair, finite_number,
                           CLOCK_RECOVERY_PING_INTERVAL, CLOCK_STABLE_SAMPLES,
                           assert_wired, config, decode, encode, key_bytes,
                           udp_receive, udp_send, udp_socket)
@@ -32,12 +33,45 @@ def send_stop():
         sock.close()
 
 
+class LinkClock(ClockMap):
+    """Fit raw-to-raw only. Keep camera, CAN and HDF5 timestamps monotonic.
+
+    Cat_mono - ARM_mono = raw_offset + Cat(mono-raw) - ARM(mono-raw).
+    Refresh the Cat conversion on each valid PONG and sample the ARM side
+    locally at use time, including during an NTP frequency adjustment.
+    """
+    def __init__(self):
+        super().__init__(CLOCK_STABLE_SAMPLES)
+        self._cat_delta = 0.0
+
+    def observe_pong(self, message, arrived_raw):
+        t0, t1, t2 = message['raw_t0'], message['raw_t1'], message['raw_t2']
+        if not all(map(finite_number, (t0, t1, t2, message['t2']))):
+            return
+        if self.observe(t0, t1, t2, arrived_raw):
+            self._cat_delta = message['t2'] - t2
+
+    def estimate(self, now=None):
+        return super().estimate(raw_time() if now is None else now)
+
+    def data_offset(self, mono, raw, raw_offset):
+        return raw_offset + self._cat_delta - (mono - raw)
+
+    @property
+    def offset(self):
+        mono, raw = clock_pair()
+        return self.data_offset(mono, raw, self._sample[2])
+
+    def local(self, remote_stamp):
+        return remote_stamp - self.offset
+
+
 class FollowClockRecovery:
     def __init__(self, token, sent_at):
         self.token = token
-        self.started = time.monotonic()
+        self.started_raw = raw_time()
         self.deadline = sent_at + CLOCK_RECOVERY_WINDOW
-        self.clock = ClockMap(CLOCK_STABLE_SAMPLES)
+        self.clock = LinkClock()
 
 
 class Link:
@@ -52,7 +86,7 @@ class Link:
         self.boot = None
         self.sequence = 0
         self.remote_sequence = -1
-        self.clock = ClockMap(CLOCK_STABLE_SAMPLES)
+        self.clock = LinkClock()
         self.clock_recovery = None
         self.peer_seen = mp.get_context('spawn').Value('d', 0.0, lock=False)
         self.metadata = None
@@ -86,16 +120,20 @@ class Link:
             message = {'type': kind, 'client': self.client, 'boot': self.boot,
                        'seq': self.sequence, 'operation': self.operation,
                        **fields}
-            sent = time.monotonic()
-            message['sent'] = sent
+            sent, raw = clock_pair()
+            message.update(clock_domain=RAW_CLOCK, sent=sent, raw_sent=raw)
             estimate = None
             # HELLO/PING can obtain the initial estimate. Timed control cannot.
             if kind not in ('HELLO', 'PING'):
-                offset, uncertainty, estimate = (clock_map or self.clock).packet_estimate(sent)
+                clock = clock_map or self.clock
+                offset, uncertainty, estimate = clock.packet_estimate(raw)
+                estimate['clock_domain'] = RAW_CLOCK
                 if uncertainty > MAX_CLOCK_UNCERTAINTY:
                     self.stop_actor('ARM 校时超限：%.2f ms' % (uncertainty * 1000))
                     raise RuntimeError('ARM 校时样本不足或误差超过 2.50 ms，停止保护')
-                message.update(offset=offset, uncertainty=uncertainty)
+                # Existing passive monitors read the original MONOTONIC fields.
+                message.update(offset=clock.data_offset(sent, raw, offset),
+                               raw_offset=offset, uncertainty=uncertainty)
             packet = encode(message, self.key)
             if timing is not None:
                 timing.mark('udp_encoded')
@@ -117,7 +155,7 @@ class Link:
             if self.clock_recovery is not None and (not self.actor or self.actor[3].is_set()):
                 # A resume token is bound to the old claim. Require a completely
                 # fresh clock fit before granting the next operation.
-                self.clock = ClockMap(CLOCK_STABLE_SAMPLES)
+                self.clock = LinkClock()
                 self.clock_recovery = None
         deadline = time.monotonic()+timeout
         while time.monotonic() < deadline:
@@ -251,10 +289,11 @@ class Link:
 
     def observe_clock_reply(self, message, arrived):
         recovery = self.clock_recovery
+        received = raw_time()
         if recovery is None:
-            self.clock.observe(message['t0'], message['t1'], message['t2'], arrived)
-        elif message['t0'] >= recovery.started:
-            recovery.clock.observe(message['t0'], message['t1'], message['t2'], arrived)
+            self.clock.observe_pong(message, received)
+        elif message['raw_t0'] >= recovery.started_raw:
+            recovery.clock.observe_pong(message, received)
 
     def run(self):
         request_realtime('ack')
@@ -297,12 +336,15 @@ class Link:
                         continue
                     arrived = time.monotonic()
                     if message['type'] == 'HELLO':
+                        if message['metadata'].get('clock_domain') != RAW_CLOCK:
+                            self.metadata = None
+                            raise RuntimeError('LubanCat 未启用 RAW 控制时钟，请同步更新两端程序')
                         if self.boot is not None and self.boot != message['boot'] and self.actor:
                             self.stop_actor('LubanCat 已重启，停止保护')
                         if self.boot != message['boot']:
                             self.remote_sequence = -1
                             with self.lock:
-                                self.clock = ClockMap(CLOCK_STABLE_SAMPLES)
+                                self.clock = LinkClock()
                                 self.clock_recovery = None
                         self.boot = message['boot']
                         self.metadata = message['metadata']
@@ -311,12 +353,14 @@ class Link:
                     if self.peer_seen.value and arrived-self.peer_seen.value > .12:
                         self.stop_actor('%.1f ms 未收到 LubanCat 报文' % ((arrived-self.peer_seen.value)*1000))
                         with self.lock:
-                            self.clock = ClockMap(CLOCK_STABLE_SAMPLES)
+                            self.clock = LinkClock()
                             self.clock_recovery = None
                     self.remote_sequence = message['seq']
                     self.peer_seen.value = arrived
                     kind = message['type']
                     if kind == 'PONG':
+                        if message.get('clock_domain') != RAW_CLOCK:
+                            raise RuntimeError('LubanCat 校时时钟与当前连接不一致')
                         self.observe_clock_reply(message, arrived)
                         self.rtts.append((arrived-message['t0'])*1000)
                     elif kind == 'STATUS':

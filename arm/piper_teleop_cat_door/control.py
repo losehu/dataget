@@ -835,7 +835,10 @@ class Controller:
                             sample['base_cmd'], sample['base_cmd_t'] = base_sample(self.base, now)
                         if remote:
                             link = get_link()
-                            sample.update(network_rtt_ms=link.last_rpc_rtt_ms,
+                            # Freeze this sample's conversion before it enters
+                            # pre-roll history. A later NTP slew must not retime it.
+                            sample.update(_cat_mono_offset=link.clock.offset,
+                                          network_rtt_ms=link.last_rpc_rtt_ms,
                                           network_clock_uncertainty_ms=link.clock.uncertainty*1000)
                         with self.lock:
                             self.history.append(sample)

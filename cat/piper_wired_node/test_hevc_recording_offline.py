@@ -58,7 +58,8 @@ class EncoderFailure(RuntimeError):
 
 
 class Recording(unittest.TestCase):
-    def record(self, count=5, error=None, phase='finish', discard=False, close_error=None):
+    def record(self, count=5, error=None, phase='finish', discard=False, close_error=None,
+               abort=None, quality_only=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         cfg = dict(configuration(), data_root=tmp.name, recording_codec='rk3588_mpp')
@@ -66,18 +67,27 @@ class Recording(unittest.TestCase):
                                buffers={cam['name']: [] for cam in cfg['cameras']})
 
         def start(f):
-            f.attrs.update(image_encoding='HEVC', archive_format='piper_hevc_mp4_v1')
+            f.attrs['image_encoding'] = 'HEVC'
             for name in cams.buffers:
                 f.create_dataset('observations/images/'+name, (0,), maxshape=(None,), dtype='uint8')
 
         writer = self.writer = Mock()
         writer.start.side_effect = start
         writer.close.side_effect = close_error
-        if error is not None:
+        if error is not None and phase != 'finish':
             getattr(writer, phase).side_effect = error
         module = SimpleNamespace(HardwareVideoError=EncoderFailure, hardware_enabled=lambda _: True,
                                  HardwareHEVC=lambda _: writer)
-        controller = self.control = SimpleNamespace(request_stop=Mock())
+        self.events = []
+        controller = self.control = SimpleNamespace(request_stop=Mock(
+            side_effect=lambda reason: self.events.append('stop')))
+
+        def finish(_f, frames, **kwargs):
+            self.events.append('finish')
+            if error is not None and phase == 'finish':
+                raise error
+
+        writer.finish.side_effect = finish
         controller.sample_before = lambda t: dict(
             t=t-.002, t_send=t-.001, state=np.zeros(7), action=np.ones(7), leader=np.ones(7),
             state_times=np.full(4, t-.003), leader_times=np.full(4, t-.004),
@@ -98,7 +108,7 @@ class Recording(unittest.TestCase):
 
         def latest():
             if ep.frames >= count:
-                ep.discard() if discard else ep.finish()
+                ep.discard() if discard else ep.finish(abort, quality_only=quality_only)
             return {}
 
         cams.latest = latest
@@ -117,6 +127,8 @@ class Recording(unittest.TestCase):
         self.assertTrue(ep.path.endswith('.pending.hdf5'))
         with recorder.h5py.File(ep.path, 'r') as f:
             self.assertTrue(f.attrs['complete'])
+            self.assertTrue(f.attrs['video_finalized'])
+            self.assertFalse(f.attrs['recording_aborted'])
             self.assertEqual(f.attrs['image_encoding'], 'HEVC')
             self.assertIn('asynchronous', f.attrs['write_monotonic_semantics'])
             self.assertEqual(f.attrs['write_monotonic_semantics'], ep.quality['write_monotonic_semantics'])
@@ -143,8 +155,59 @@ class Recording(unittest.TestCase):
                 self.assertTrue(ep.path.endswith('.aborted.hdf5'))
                 self.assertFalse(list(Path(ep.path).parent.glob('*.pending.hdf5')))
                 with recorder.h5py.File(ep.path, 'r') as f:
+                    self.assertEqual(f.attrs['archive_encoder'], 'rk3588_mpp')
                     self.assertFalse(f.attrs['complete'])
                     self.assertTrue(f.attrs['quality_only_abort'])
+                    self.assertTrue(f.attrs['recording_aborted'])
+                    self.assertFalse(f.attrs['video_finalized'])
+                self.assertFalse(ep.quality['video_finalized'])
+                self.assertTrue(ep.quality['recording_aborted'])
+                service = local_recorder.LocalRecorder(ep.cameras, 'usb_rndis')
+                service.samples, service.episode, service.request = self.control, ep, 'a'*32
+                status = service.status()
+                self.assertTrue(status['quality_only'])
+                report = json.loads(Path(status['report']).read_text())
+                self.assertTrue(report['quality_only'])
+                self.assertEqual(report['error'], ep.error)
+                self.assertEqual(report['frames'], ep.frames)
+                self.assertIsNone(report['quality']['fatal_error'])
+                self.control.request_stop.assert_not_called()
+
+    def test_external_abort_seals_prefix_after_control_stop_with_deadline(self):
+        for quality_only in (True, False):
+            for fails in (False, True):
+                with self.subTest(quality_only=quality_only, fails=fails):
+                    error = EncoderFailure('probe timeout') if fails else None
+                    ep = self.record(abort='external abort', quality_only=quality_only, error=error)
+                    self.assertEqual(self.events, ['finish'] if quality_only else ['stop', 'finish'])
+                    self.assertEqual(ep.quality_only, quality_only)
+                    self.assertTrue(ep.error.startswith('external abort'))
+                    self.assertEqual('probe timeout' in ep.error, fails)
+                    self.assertTrue(ep.path.endswith('.aborted.hdf5'))
+                    self.assertIn('deadline', self.writer.finish.call_args.kwargs)
+                    self.assertEqual(self.writer.finish.call_args.args[1], 5)
+                    self.assertTrue(ep.quality['recording_aborted'])
+                    self.assertEqual(ep.quality['video_finalized'], not fails)
+                    self.assertEqual(ep.quality['fatal_error'], None if quality_only else ep.error)
+                    with recorder.h5py.File(ep.path, 'r') as f:
+                        self.assertFalse(f.attrs['complete'])
+                        self.assertEqual(f.attrs['video_finalized'], not fails)
+                        self.assertEqual(f.attrs['error'], ep.error)
+                        self.assertEqual(len(f['action']), 5)
+
+    def test_cleanup_does_not_mask_failure(self):
+        ep = self.record(abort='stream ended', quality_only=True, error=OSError('disk full'))
+        self.assertFalse(ep.quality_only)
+        self.assertIn('disk full', ep.error)
+        self.assertIn('stream ended', ep.error)
+        self.control.request_stop.assert_called_once()
+        ep = self.record(abort='control error', count=0)
+        self.assertEqual(ep.error, 'control error')
+        self.control.request_stop.assert_called_once()
+        self.writer.finish.assert_not_called()
+        ep = self.record(close_error=EncoderFailure('pipe'))
+        self.assertTrue(ep.quality_only)
+        self.control.request_stop.assert_not_called()
 
     def test_storage_error_remains_fatal(self):
         ep = self.record(error=OSError('disk full'), close_error=EncoderFailure('teardown'))
@@ -162,6 +225,8 @@ class Recording(unittest.TestCase):
         ep = self.record(discard=True)
         self.assertIsNone(ep.error)
         self.assertTrue(ep.quality['operator_discarded'])
+        self.assertTrue(ep.quality['video_finalized'])
+        self.assertFalse(ep.quality['recording_aborted'])
         self.assertEqual(self.writer.finish.call_args.args[1], 5)
 
 

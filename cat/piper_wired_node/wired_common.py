@@ -200,6 +200,23 @@ CLOCK_RECOVERY_MIN_WINDOW = .030
 CLOCK_RECOVERY_COOLDOWN = 1.0
 CLOCK_RECOVERY_PING_INTERVAL = .008
 CLOCK_STABLE_SAMPLES = 3
+RAW_CLOCK = 'raw_v1'
+
+
+def raw_time():
+    """Cross-host control age must be independent of kernel clock discipline."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+
+
+def clock_pair():
+    """Contemporaneous (local monotonic, raw) for conversion at the data boundary."""
+    for _ in range(3):
+        before = raw_time()
+        mono = time.monotonic()
+        after = raw_time()
+        if 0 <= after - before <= CLOCK_MEASUREMENT_MARGIN:
+            return mono, (before + after) / 2
+    raise ValueError('本机时钟配对采样被延迟')
 
 
 def finite_number(value):
@@ -248,6 +265,7 @@ class ClockMap:
         self._sample = (0.0, float('inf'), 0.0)  # arrival, RTT, remote minus local
 
     def observe(self, t0, t1, t2, t3):
+        """Return True only after publishing a consistent offset estimate."""
         if not all(map(finite_number, (t0, t1, t2, t3))) or t0 > t3 or t1 > t2:
             return
         rtt = (t3 - t0) - (t2 - t1)
@@ -274,6 +292,7 @@ class ClockMap:
                 return
         self._sample = min(candidates, key=lambda sample: (
             self.bound(sample, t3), -sample[0]))
+        return True
 
     @staticmethod
     def bound(sample, now):

@@ -9,6 +9,7 @@ Per episode (same rules as the skill's migrate.py):
   * manifest status accepted / retained_issues / discarded -> copy every episode_N.* file,
     verify, then ask LubanCat to delete the source;
   * pending + *.aborted.* -> copy only (once), never delete;
+  * confirmed Cat HEVC abort -> separate diagnostic copy, keep every Cat file;
   * anything pending, writing or with a *.partial.* file is left alone.
 A source file is deleted only after: ARM-received SHA-256 == SHA-256 LubanCat computed
 while reading it == SHA-256 re-read from the fsynced ARM copy, sizes match, all Cat
@@ -33,6 +34,7 @@ import select
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 HOME = Path.home()
@@ -213,10 +215,11 @@ class Archiver:
         self.copied = json.loads(self.copied_path.read_text()) if self.copied_path.exists() else {}
         self.retry_after = {}
         self.verify_errors = {}
+        self.diagnostic_stamps = {}
         self.status = dict(state='starting', since=now_iso(), pid=os.getpid(), moved=0, copied_only=0,
                            by_status={}, bytes=0, dest=None, current=None, cat_free=None, cat_total=None,
                            backlog_episodes=None, backlog_bytes=None, error=None, recording=False,
-                           unconfirmed=[], warning=None, cat_hevc_verified=0)
+                           unconfirmed=[], warning=None, cat_hevc_verified=0, diagnostic_ids=[])
         self.last_status = 0
         self.log = (STATE / 'log.jsonl').open('a')
 
@@ -255,8 +258,73 @@ class Archiver:
             self.note(event='archive_dir', dest=str(d))
         return self.dest
 
+    def diagnostic_token(self, entry, files):
+        # Include the peer, review and Cat file identities. A reused id or a
+        # later review is a different recording for copy-only purposes.
+        source = [self.status.get('peer'), entry, files]
+        return 'aborted:' + hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()
+
+    def diagnostic_saved(self, entry, files):
+        token = self.diagnostic_token(entry, files)
+        name = self.copied.get(token)
+        if not isinstance(name, str) or not re.fullmatch(r'episode_\d+-[a-z0-9_]+', name):
+            return False
+        folder = self.root / 'diagnostics' / name
+        try:
+            # Recheck persisted evidence on startup and after a local change.
+            # Never reread the video on every snapshot while collecting.
+            stamps = []
+            for rel in sorted([*files, 'receipt.json']):
+                path = folder / rel
+                if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+                    return False
+                s = path.stat()
+                if rel in files and s.st_size != files[rel][2]:
+                    return False
+                stamps.append((s.st_dev, s.st_ino, s.st_size, s.st_ctime_ns, s.st_mtime_ns))
+            if self.diagnostic_stamps.get(token) != stamps:
+                from video_archive import digest
+                receipt = json.loads((folder / 'receipt.json').read_text())
+                if (receipt['token'] != token or receipt['files'] != files
+                        or any(digest(folder / rel) != receipt['sha256'][rel] for rel in files)):
+                    return False
+                self.diagnostic_stamps[token] = stamps
+            return True
+        except (OSError, KeyError, ValueError, TypeError):
+            return False
+
+    def preserve_diagnostic(self, entry, files, sums):
+        # fetch() already fsynced and verified every size and SHA-256.
+        # Keep the same inodes outside all live batches, training manifests
+        # and compression queues. Never send a deletion request for an abort.
+        root = self.root / 'diagnostics'
+        root.mkdir(mode=0o700, exist_ok=True)
+        if root.is_symlink():
+            raise ValueError('诊断目录不能是符号链接')
+        token = self.diagnostic_token(entry, files)
+        folder = Path(tempfile.mkdtemp(dir=root, prefix='episode_%06d-' % entry['id']))
+        for rel in sums:
+            target = folder / rel
+            target.parent.mkdir(exist_ok=True)
+            (self.dest / rel).rename(target)
+        for parent in {(folder / rel).parent for rel in sums}:
+            fsync_dir(parent)
+        write_json(folder / 'receipt.json', dict(token=token, peer=self.status.get('peer'),
+                   entry=entry, files=files, sha256=sums, diagnostic_only=True, time=now_iso()))
+        fsync_dir(folder)
+        fsync_dir(root)
+        copied = dict(self.copied, **{token: folder.name})
+        write_json(self.copied_path, copied)
+        fsync_dir(self.root)
+        self.copied = copied
+        self.status['copied_only'] += 1
+        self.publish(force=True, diagnostic_ids=sorted(set(self.status['diagnostic_ids']) | {entry['id']}))
+        self.note(event='diagnostic_only', id=entry['id'], status=entry['status'],
+                  files=sorted(sums), dest=str(folder), source_retained=True)
+
     def eligible(self, snap):
         work, backlog = [], 0
+        diagnostics = []
         for key, files in sorted(snap['groups'].items(), key=lambda kv: int(kv[0])):
             # Never trust a path from the other side with a local open()/unlink().
             if any(not REL.fullmatch(rel) for rel in files):
@@ -278,8 +346,12 @@ class Archiver:
                     continue
             if not (move or copy_only):
                 continue
+            if status != 'accepted' and self.diagnostic_saved(entry, files):
+                diagnostics.append(entry['id'])
+                continue
             backlog += sum(s[2] for s in files.values())
             work.append((key, entry, files, move))
+        self.status['diagnostic_ids'] = diagnostics
         return work, backlog
 
     def fetch(self, remote, rel, s):
@@ -340,12 +412,14 @@ class Archiver:
         self.status['bytes'] += got
         return head['sha']
 
-    def verify_video(self, entry):
+    def verify_video(self, entry, files):
         """Inspect the local copy in the video venv, outside the UI and SSH processes."""
         path = self.dest / entry['file']
         frames = entry.get('frames', 0)
         cmd = [str(VIDEO_PYTHON), '-B', str(VIDEO_SCRIPT), '--verify-cat', str(path),
                str(entry['id']), str(frames), entry['status']]
+        if 'raw/episode_%06d.aborted.status.json' % entry['id'] in files:
+            cmd.append('--abort-report')
         self.publish(force=True, state='verifying', current=None, verifying_id=entry['id'])
         # Allow long episodes time to decode, but never block the rest of the queue forever.
         deadline = time.monotonic() + 120 + min(max(int(frames), 0) / 15, 7200)
@@ -369,14 +443,14 @@ class Archiver:
                 if proc.poll() is None:
                     proc.kill()
                     proc.communicate()
-        if proc.returncode or out.strip() not in (b'legacy', b'cat_hevc'):
+        if proc.returncode or out.strip() not in (b'legacy', b'cat_hevc', b'cat_aborted'):
             detail = err.decode(errors='replace').strip().splitlines()
             raise ValueError(detail[-1][:250] if detail else '视频校验进程异常退出')
         after = path.stat()
         if (not os.path.samestat(before, after) or before.st_size != after.st_size
                 or before.st_ctime_ns != after.st_ctime_ns or before.st_mtime_ns != after.st_mtime_ns):
             raise ValueError('校验期间文件变动')
-        return out.strip() == b'cat_hevc'
+        return out.strip().decode('ascii')
 
     def move_episode(self, remote, key, entry, files, move):
         sums = {}
@@ -384,18 +458,21 @@ class Archiver:
         try:
             for rel, s in sorted(files.items()):
                 sums[rel] = self.fetch(remote, rel, s)
-            if move:
+            if move or entry['status'] == 'pending':
                 # Never infer the codec from the current camera setting. Old JPEG
                 # backlog and new hardware video may be present in the same batch.
                 try:
-                    cat_hevc = self.verify_video(entry)
+                    kind = self.verify_video(entry, files)
+                    self.verify_errors.pop(key, None)
+                    if kind == 'cat_aborted':
+                        self.preserve_diagnostic(entry, files, sums)
+                        return
+                    cat_hevc = kind == 'cat_hevc'
                 except Exception as exc:
                     reason = '%s: %s' % (type(exc).__name__, exc)
                     self.verify_errors[key] = reason
                     self.note(event='video_verify_failed', id=entry['id'], error=reason)
                     raise RemoteError(dict(error='视频校验失败，Cat 原件保留：' + reason)) from exc
-                else:
-                    self.verify_errors.pop(key, None)
                 finally:
                     self.publish(force=True, verifying_id=None, state='transferring',
                                  video_verify_errors=self.verify_errors.copy())

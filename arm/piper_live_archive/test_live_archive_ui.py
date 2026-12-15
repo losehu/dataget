@@ -105,6 +105,12 @@ def main():
         text = app.live_archive['bar'].text
         ok &= check('verification failure visible after moving on', app.live_archive['bar'].fg == '#ff7777'
                     and 'Cat 原件保留' in text and '#13' in text, text)
+        status(state='waiting', diagnostic_ids=[1768], moved=0, cat_free=12e9)
+        ui.tick(app)
+        text = app.live_archive['bar'].text
+        ok &= check('confirmed abort isolated from errors and moved count',
+                    all(x in text for x in ('#1768', '诊断副本', 'Cat 原件保留', '本次已搬 0 条'))
+                    and '校验失败' not in text and app.live_archive['bar'].fg != '#ff7777', text)
         status(state='waiting', hevc=dict(done=8, queued=0, error='episode_000012 SHA-256'))
         ui.tick(app)
         text = app.live_archive['bar'].text

@@ -5,6 +5,7 @@ pipes. A seekable anonymous file lets the MP4 muxer patch mdat at EOS. Publish
 finished blocks to HDF5 throughout recording and release their backing pages.
 """
 import ctypes
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -27,6 +28,22 @@ _libc = ctypes.CDLL(None, use_errno=True)
 
 class HardwareVideoError(RuntimeError):
     pass
+
+
+@contextmanager
+def _video_io(name):
+    """Classify only pipe, child process and anonymous memfd operations here."""
+    try:
+        yield
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        raise HardwareVideoError(f'{name} 硬编管线异常 {error}') from error
+
+
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise HardwareVideoError('H.265 视频收尾超时')
+    return remaining
 
 
 def _release(fd, pos, size):
@@ -112,13 +129,14 @@ class _Lane:
             os.set_blocking(self.encoder.stdin.fileno(), False)
             for child in (self.encoder, self.mux):
                 os.set_blocking(child.stderr.fileno(), False)
-        except OSError as error:
+        except (AttributeError, OSError, subprocess.SubprocessError, ValueError) as error:
             raise HardwareVideoError(f'{self.name} 无法启动硬编进程 {error}') from error
 
     def check(self, ending=False):
         for child in (self.encoder, self.mux):
-            code = child.poll()
-            message = child.stderr.read(4096)
+            with _video_io(self.name):
+                code = child.poll()
+                message = child.stderr.read(4096)
             if message or (code is not None and (code != 0 or not ending)):
                 detail = (message or b'').decode(errors='replace').strip()[-480:]
                 raise HardwareVideoError(f'{self.name} 硬编管线异常 ({code}) {detail}')
@@ -127,35 +145,42 @@ class _Lane:
         if not (jpeg[:2] == b'\xff\xd8' and jpeg[-2:] == b'\xff\xd9'):
             raise HardwareVideoError(self.name + ' 不完整的 MJPEG 帧')
         view = memoryview(jpeg)
-        fd = self.encoder.stdin.fileno()
         deadline = time.monotonic() + 1
         try:
+            fd = self.encoder.stdin.fileno()
             while view:
                 try:
-                    view = view[os.write(fd, view):]
+                    written = os.write(fd, view)
+                    if not written:
+                        raise HardwareVideoError(self.name + ' 硬编输入中断')
+                    view = view[written:]
                 except BlockingIOError:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
                         self.check()
                         raise HardwareVideoError(self.name + ' 硬编输入超时')
-        except OSError as error:
+        except (OSError, ValueError) as error:
             self.check()
             raise HardwareVideoError(f'{self.name} 硬编进程中断 {error}') from error
         self.frames += 1
 
-    def drain(self, ds, final=False):
+    def drain(self, ds, final=False, deadline=None):
         # FFmpeg's normal MP4 layout appends sample bytes, then moov. It
         # rewrites the size of mdat near offset 0 only after the last packet.
-        size = os.fstat(self.fd).st_size
+        with _video_io(self.name):
+            size = os.fstat(self.fd).st_size
         end = size if final else size // BLOCK * BLOCK
         if end < self.offset:
             raise HardwareVideoError(self.name + ' MP4 被截断')
         if end > self.offset:
             ds.resize(end, axis=0)
         while self.offset < end:
+            if deadline is not None:
+                _remaining(deadline)
             pos = self.offset
             n = min(end - pos, BLOCK)
-            data = os.pread(self.fd, n, pos)
+            with _video_io(self.name):
+                data = os.pread(self.fd, n, pos)
             if len(data) != n:
                 raise HardwareVideoError(self.name + ' MP4 读取不完整')
             ds[pos:pos+n] = np.frombuffer(data, dtype='u1')
@@ -165,27 +190,28 @@ class _Lane:
         if final:
             if not size:
                 raise HardwareVideoError(self.name + ' MP4 为空')
-            header = os.pread(self.fd, min(size, BLOCK), 0)
+            with _video_io(self.name):
+                header = os.pread(self.fd, min(size, BLOCK), 0)
             if header[4:8] != b'ftyp' or b'mdat' not in header[:128]:
                 raise HardwareVideoError(self.name + ' MP4 文件头异常')
             ds[:len(header)] = np.frombuffer(header, dtype='u1')
 
     def close(self):
         children = [p for p in (self.encoder, self.mux) if p is not None]
-        for child in children:
-            if child.poll() is None:
-                child.kill()
-        for child in children:
-            for stream in (child.stdin, child.stdout, child.stderr):
-                if stream is not None:
-                    stream.close()
-            try:
-                child.wait(timeout=.3)
-            except subprocess.TimeoutExpired:
-                pass
-        if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+        # Try every cleanup even when a child pipe broke. Cleanup errors belong
+        # to the video, not to the disk holding the episode.
+        with _video_io(self.name), ExitStack() as cleanup:
+            if self.fd is not None:
+                cleanup.callback(os.close, self.fd)
+                self.fd = None
+            for child in children:
+                cleanup.callback(child.wait, timeout=.3)
+                for stream in (child.stdin, child.stdout, child.stderr):
+                    if stream is not None:
+                        cleanup.callback(stream.close)
+            for child in children:
+                if child.poll() is None:
+                    cleanup.callback(child.kill)
 
 
 class HardwareHEVC:
@@ -197,8 +223,7 @@ class HardwareHEVC:
             raise HardwareVideoError('相机编号重复')
 
     def start(self, f):
-        f.attrs.update(archive_format='piper_hevc_mp4_v1', archive_encoder='rk3588_mpp',
-                       image_encoding=f'H.265 HEVC RK3588 MPP fixed QP {QP}, MP4 per camera',
+        f.attrs.update(image_encoding=f'H.265 HEVC RK3588 MPP fixed QP {QP}, MP4 per camera',
                        image_transport='camera MJPEG to local MPP JPEG decoder and HEVC encoder')
         for name, lane in self.lanes.items():
             f.create_dataset(IMAGES + name, (0,), maxshape=(None,), chunks=(BLOCK,), dtype='uint8')
@@ -212,34 +237,46 @@ class HardwareHEVC:
             lane.check()
             lane.drain(f[IMAGES + name])
 
-    def finish(self, f, frames):
-        deadline = time.monotonic() + 6
+    def finish(self, f, frames, *, deadline=None):
+        # Bound muxing for all episodes. The additional deadline for an aborted
+        # episode also covers final HDF5 writes and the digest readback loop.
+        mux_deadline = time.monotonic() + 6
+        if deadline is not None:
+            mux_deadline = min(mux_deadline, deadline)
         for lane in self.lanes.values():
             if frames < 1 or lane.frames != frames:
                 raise HardwareVideoError(lane.name + ' 图像与动作帧数不匹配')
-            lane.encoder.stdin.close()
+            with _video_io(lane.name):
+                lane.encoder.stdin.close()
         formats = {}
         for name, lane in self.lanes.items():
             try:
                 for child in (lane.encoder, lane.mux):
-                    child.wait(timeout=max(.01, deadline-time.monotonic()))
+                    child.wait(timeout=_remaining(mux_deadline))
                 lane.check(ending=True)
-                formats[name] = _probe(lane.fd, frames, max(.01, deadline-time.monotonic()))
+                formats[name] = _probe(lane.fd, frames, _remaining(mux_deadline))
             except (OSError, subprocess.SubprocessError, KeyError, ValueError,
                     TypeError, ZeroDivisionError) as error:
                 raise HardwareVideoError(f'{name} MP4 收尾校验失败 {error}') from error
         # All muxes must finish before any eMMC readback consumes time.
         for name, lane in self.lanes.items():
+            if deadline is not None:
+                _remaining(deadline)
             ds = f[IMAGES + name]
-            lane.drain(ds, final=True)
+            lane.drain(ds, final=True, deadline=deadline)
             sha = hashlib.sha256()
             for offset in range(0, len(ds), 1 << 20):
+                if deadline is not None:
+                    _remaining(deadline)
                 sha.update(ds[offset:offset+(1 << 20)].tobytes())
+            if deadline is not None:
+                _remaining(deadline)
             ds.attrs.update(video_codec='hevc', video_container='mp4', video_frames=frames,
                             video_sha256=sha.hexdigest(), video_gop=GOP, video_pix_fmt=formats[name],
                             video_encoder='mpph265enc', video_rate_control='fixqp',
                             video_qp=QP, video_range='full')
 
     def close(self):
-        for lane in self.lanes.values():
-            lane.close()
+        with ExitStack() as cleanup:
+            for lane in self.lanes.values():
+                cleanup.callback(lane.close)

@@ -42,6 +42,57 @@ class HardwareTest(unittest.TestCase):
         lane.encoder.kill.assert_called_once()
         lane.encoder.wait.assert_called_once()
 
+    def test_memfd_error_is_video_only_but_hdf5_write_failure_propagates(self):
+        lane = hw._Lane('cam0')
+        lane.fd = 42
+        ds = Mock()
+        with patch.object(os, 'fstat', side_effect=OSError('memfd unreadable')):
+            with self.assertRaisesRegex(hw.HardwareVideoError, 'memfd unreadable'):
+                lane.drain(ds)
+        with patch.object(os, 'fstat', return_value=Mock(st_size=hw.BLOCK)):
+            ds.resize.side_effect = OSError('disk full')
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                lane.drain(ds)
+            ds.resize.side_effect = None
+            with patch.object(os, 'pread', side_effect=OSError('read failed')):
+                with self.assertRaisesRegex(hw.HardwareVideoError, 'read failed'):
+                    lane.drain(ds)
+
+    def test_cleanup_continues_after_pipe_error(self):
+        lane = hw._Lane('cam0')
+        lane.encoder, lane.mux = Mock(), Mock()
+        lane.encoder.poll.return_value = lane.mux.poll.return_value = None
+        lane.mux.stdin.close.side_effect = BrokenPipeError('lost pipe')
+        lane.fd = 42
+        with patch.object(os, 'close') as close:
+            with self.assertRaisesRegex(hw.HardwareVideoError, 'lost pipe'):
+                lane.close()
+            close.assert_called_once_with(42)
+        for child in (lane.encoder, lane.mux):
+            child.kill.assert_called_once()
+            child.wait.assert_called_once()
+
+    def test_abort_deadline_includes_digest_and_broken_stdin_is_video_failure(self):
+        video = hw.HardwareHEVC.__new__(hw.HardwareHEVC)
+        lane = Mock(name='lane')
+        video.lanes = {'cam0': lane}
+        lane.frames = 3
+        lane.encoder.stdin.close.side_effect = BrokenPipeError('lost encoder')
+        with self.assertRaisesRegex(hw.HardwareVideoError, 'lost encoder'):
+            video.finish({}, 3)
+        lane.encoder.stdin.close.side_effect = None
+        with patch.object(hw.time, 'monotonic', return_value=1.) as clock, \
+                patch.object(hw, '_probe', return_value='yuv420p') as probe:
+            with self.assertRaisesRegex(hw.HardwareVideoError, '超时'):
+                video.finish({}, 3, deadline=1.)
+            probe.assert_not_called()
+            def drain(*args, **kwargs):
+                clock.return_value = 5.
+            lane.drain.side_effect = drain
+            with self.assertRaisesRegex(hw.HardwareVideoError, '超时'):
+                video.finish({hw.IMAGES+'cam0': b'abc'}, 3, deadline=4.)
+            self.assertEqual(probe.call_args.args[-1], 3.)
+
     @unittest.skipUnless(hasattr(os, 'memfd_create'), 'Linux memfd')
     def test_mux_patches_header_but_never_overwrites_published_data(self):
         import recorder

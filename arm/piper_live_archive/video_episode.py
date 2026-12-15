@@ -225,7 +225,41 @@ def _video_frames(ds, folder, n, w, h, fps, codec, *, hardware=False):
             _check(count == n, 'decoded frame count mismatch: ' + ds.name)
 
 
-def verify_cat(path, episode_id, frames, status):
+class AbortedRecording(ValueError):
+    """Confirmed recorder abort. Keep for diagnostics and never approve deletion."""
+
+
+def _confirmed_abort(attrs, episode_id, frames, status, report):
+    # Backspace also produces complete=False. A review can move an aborted
+    # HDF5 into discarded/ and remove ".aborted" from the filename.
+    error = attrs.get('error', '')
+    marked = 'recording_aborted' in attrs or 'video_finalized' in attrs
+    if marked:
+        _check(all(isinstance(attrs.get(k), (bool, np.bool_))
+                   for k in ('recording_aborted', 'video_finalized')), 'invalid Cat video state')
+        if not attrs['recording_aborted']:
+            _check(attrs['video_finalized'] and not error and report is None,
+                   'inconsistent Cat video state')
+            return False
+    elif report is None and not error:
+        return False
+    _check(status in ('pending', 'discarded', 'retained_issues')
+           and attrs.get('complete', True) == False
+           and isinstance(error, str) and error.strip(), 'inconsistent Cat abort')
+    if report is not None:
+        # Read only the sidecar fetched and checksummed in the same transfer.
+        # The path in the report is historical data, never a path to open.
+        data = json.loads(report.read_text())
+        _check(data.get('recording_host') == 'cat' and data.get('error') == error
+               and data.get('frames') == frames
+               and Path(data.get('path', '')).name == f'episode_{episode_id:06d}.aborted.hdf5',
+               'Cat abort report does not match recording')
+    else:
+        _check(marked, 'missing Cat abort report')
+    return True
+
+
+def verify_cat(path, episode_id, frames, status, *, abort_report=None):
     """Verify Cat-native MP4s before the archive may delete their only source.
 
     Cat capture and ARM packing use the same container format, but the hardware
@@ -245,8 +279,16 @@ def verify_cat(path, episode_id, frames, status):
         review = attrs['review_status']
         if review == 'accepted' and attrs.get('retained_with_issues'):
             review = 'retained_issues'
-        _check(attrs['episode_id'] == episode_id and review == status
-               and frames > 0 and len(f['action']) == frames, 'Cat video does not match manifest')
+        # The collector adds episode_id at review. Before review the closed
+        # filename provides the id and the source cannot be deleted.
+        pending = status == 'pending' and Path(path).name == f'episode_{episode_id:06d}.aborted.hdf5'
+        _check(attrs.get('episode_id', episode_id if pending else None) == episode_id
+               and review == status and frames >= 0 and len(f.get('action', [])) == frames,
+               'Cat video does not match manifest')
+        aborted = _confirmed_abort(attrs, episode_id, frames, status, abort_report)
+        if aborted and not attrs.get('video_finalized', False):
+            raise AbortedRecording('Cat HEVC recording interrupted before finalization')
+        _check(frames > 0, 'missing Cat video frames')
         cfg = json.loads(attrs['config_json'])
         w, h, fps = int(cfg['width']), int(cfg['height']), int(attrs['fps'])
         _check(w > 0 and h > 0 and fps > 0 and fps == attrs['fps'] == cfg.get('fps', fps),
@@ -267,6 +309,8 @@ def verify_cat(path, episode_id, frames, status):
                    'Cat video metadata mismatch: ' + cam)
             for _ in _video_frames(ds, Path(path).parent, frames, w, h, fps, 'hevc', hardware=True):
                 pass
+        if aborted:
+            raise AbortedRecording('Cat HEVC recording aborted with finalized video')
         return True
 
 
