@@ -112,6 +112,54 @@ class OfflineRoot(unittest.TestCase):
 
 
 class InstallationTests(OfflineRoot):
+    def test_gadget_requires_real_carrier_and_usb3(self):
+        controller = self.path('/sys/kernel/config/usb_gadget/rockchip/UDC')
+        controller.parent.mkdir(parents=True)
+        controller.write_text('fc000000.usb\n')
+        base = self.path('/sys/class/udc/fc000000.usb')
+        base.mkdir(parents=True)
+        (base/'state').write_text('not attached\n')
+        (base/'current_speed').write_text('UNKNOWN\n')
+        with patch.object(node.time,'sleep'), self.assertRaisesRegex(RuntimeError,'OTG'):
+            node.check_gadget_link()
+        link = self.path('/sys/kernel/debug/usb/fc000000.usb/link_state')
+        link.parent.mkdir(parents=True)
+        link.write_text('Compliance\n')
+        (base/'current_speed').write_text('super-speed\n')
+        with patch.object(node.time,'sleep'), self.assertRaisesRegex(RuntimeError,'Compliance'):
+            node.check_gadget_link()
+        (base/'state').write_text('configured\n')
+        (base/'current_speed').write_text('UNKNOWN\n')
+        with patch.object(node.time,'sleep'), self.assertRaisesRegex(RuntimeError,'协商速率'):
+            node.check_gadget_link()
+        (base/'current_speed').write_text('high-speed\n')
+        with self.assertRaisesRegex(RuntimeError,'USB 2.0'):
+            node.check_gadget_link()
+        (base/'current_speed').write_text('super-speed\n')
+        node.check_gadget_link()
+
+    def test_preinstall_cannot_overwrite_an_existing_pair(self):
+        home=self.home('cat')
+        folder=home/layout.NODE
+        folder.mkdir(parents=True)
+        (folder/'link.key').write_bytes(b'X'*32)
+        with self.assertRaisesRegex(RuntimeError,'已有配置'):
+            node.check_new('cat',home)
+        self.assertEqual((folder/'link.key').read_bytes(), b'X'*32)
+
+    def test_bullseye_oneshot_does_not_immediately_stop_rndis(self):
+        version=self.path('/etc/debian_version')
+        version.parent.mkdir(parents=True,exist_ok=True)
+        version.write_text('11.11\n')
+        unit=self.path('/lib/systemd/system/usbdevice.service')
+        unit.parent.mkdir(parents=True)
+        unit.write_text('[Service]\nType=forking\nExecStart=/usr/bin/usbdevice start\n')
+        node.configure_gadget_service(self.journal)
+        drop=self.path('/etc/systemd/system/usbdevice.service.d/90-piper-rndis.conf')
+        self.assertIn('RemainAfterExit=yes',drop.read_text())
+        self.assertIn(('systemctl','daemon-reload'),self.commands)
+        self.assertNotIn(('systemctl','restart','usbdevice'),self.commands)
+
     def test_cat_gadget_bootstrap_requires_management_connection(self):
         with self.assertRaisesRegex(RuntimeError, '临时'):
             node.network(self.journal, 'cat', {})

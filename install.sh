@@ -5,6 +5,12 @@ cd -- "$(dirname -- "$(readlink -f -- "$0")")"
 unset PYTHONHOME PYTHONPATH
 export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+if [[ ${1:-} == --headless ]]; then
+    shift
+    # Validate all arguments before bootstrapping. The CLI uses the same
+    # ARM sudo prompt for the first dnsmasq-base, ethtool, iputils-ping install.
+    exec /usr/bin/python3 -B -m deploy.cli "$@"
+fi
 offline=()
 gui=()
 while (($#)); do
@@ -12,6 +18,8 @@ while (($#)); do
         --help|-h)
             printf '%s\n' 'PiPER 部署助手 · 在 ARM 主机的桌面终端运行' \
                './install.sh                         联网准备，由 ARM 向 Cat 传包' \
+               './install.sh --headless --help         SSH 终端安装三路 DCXIN，无需图形桌面' \
+               '  --direct 网口 --prepare-only         仅用于上述 SSH 初装，先装依赖、驱动和程序，暂不配对' \
                './install.sh --offline-dir /目录       使用已有的 arm/ 和 cat/ 离线包' \
                './install.sh --vendor /目录            额外提供与 Cat 系统匹配的厂商 deb' \
                './install.sh --supplement              仅补齐手柄、实时内核和对时' \
@@ -48,7 +56,8 @@ if ! "$python" -B -c 'import tkinter, PIL.ImageTk' 2>/dev/null &&
     python="$HOME/piper_teleop_cat/.venv-py310/bin/python"
 fi
 if ! "$python" -B -c 'import tkinter, PIL.ImageTk' 2>/dev/null ||
-   ! command -v ssh-keyscan >/dev/null || ! command -v nmcli >/dev/null; then
+   ! command -v ssh-keyscan >/dev/null || ! command -v nmcli >/dev/null ||
+   [[ ! -x /usr/sbin/dnsmasq ]] || ! command -v ethtool >/dev/null || ! command -v ping >/dev/null; then
     printf '%s\n' '首次运行需安装窗口和网络工具，输入本机 sudo 密码后自动继续。'
     if (( ! ${#offline[@]} )); then
         offline=(--offline-dir /var/cache/piper-bootstrap)

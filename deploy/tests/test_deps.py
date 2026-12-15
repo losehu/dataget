@@ -7,13 +7,14 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from deploy import deps
 
 
 CAT = dict(role='cat', arch='arm64', release='22.04', kernel='6.1.84-rk3588')
 DCXIN = dict(CAT, camera='dcxin')
+BULLSEYE = dict(DCXIN, distro='debian', release='11', kernel='5.10.160')
 ARM = dict(role='arm', arch='amd64', release='24.04', kernel='6.8-test')
 
 
@@ -50,6 +51,53 @@ class Dependencies(unittest.TestCase):
         self.assertFalse(hevc.intersection(cat))
         self.assertFalse(hevc.intersection(arm))
         self.assertNotIn('linux-headers-' + CAT['kernel'], deps.packages(DCXIN))
+
+    def test_bullseye_plan_and_bundle_use_cat_runtime_without_ubuntu_binaries(self):
+        self.run.side_effect = lambda *cmd, **kw: 'arm64' if cmd[0] == 'dpkg' else ''
+        with patch.object(Path, 'read_text', return_value='ID=debian\nVERSION_ID="11"\n'), \
+                patch.object(deps.platform, 'release', return_value='5.10.160'), \
+                patch('deploy.cameras.dcxin_ports', return_value=['8-1.1', '8-1.2', '8-1.4']), \
+                patch.object(deps, 'ffmpeg_tools_present', return_value=True):
+            spec = deps.plan('cat')
+        self.assertEqual(spec['target'], BULLSEYE)
+        apt = self.run.call_args.args
+        for pkg in ['libjpeg62-turbo-dev', 'libhdf5-103-1', 'python3-pil', 'python3-numpy',
+                    'python3-msgpack', 'gstreamer1.0-rockchip1']:
+            self.assertIn(pkg, apt)
+        for pkg in ['libjpeg-turbo8-dev', 'linux-headers-5.10.160', 'python3-h5py', 'ffmpeg']:
+            self.assertNotIn(pkg, apt)
+        self.assertIn('--no-upgrade', apt)
+        deps.bundle(spec, self.tmp)
+        self.web.assert_not_called()
+        with patch.object(deps, 'ffmpeg_tools_present', return_value=True):
+            self.assertEqual(deps.verify_bundle(self.tmp/'cat', BULLSEYE), spec['packages'])
+        with self.assertRaisesRegex(ValueError, 'release'):
+            deps.verify_bundle(self.tmp/'cat', dict(DCXIN, kernel=BULLSEYE['kernel']))
+
+    def test_bullseye_does_not_fall_back_to_realsense_or_allow_unrelated_hosts(self):
+        self.run.return_value = 'arm64'
+        with patch.object(Path, 'read_text', return_value='ID=debian\nVERSION_ID="11"\n'), \
+                patch('deploy.cameras.dcxin_ports', return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, 'DCXIN'):
+                deps.machine('cat')
+            self.run.return_value = 'amd64'
+            with self.assertRaisesRegex(RuntimeError, 'ARM'):
+                deps.machine('arm')
+        self.run.return_value = 'arm64'
+        with patch.object(Path, 'read_text', return_value='ID=debian\nVERSION_ID="12"\n'), \
+                patch('deploy.cameras.dcxin_ports', return_value=['8-1.1']):
+            with self.assertRaisesRegex(RuntimeError, 'Debian 11'):
+                deps.machine('cat')
+
+    def test_dcxin_verify_native_hdf5_before_build(self):
+        self.run.side_effect = subprocess.CalledProcessError(1, 'import native_hdf5')
+        with patch.object(Path, 'is_file', return_value=True), self.assertRaises(subprocess.CalledProcessError):
+            deps.build_cat(self.tmp, self.tmp, BULLSEYE['kernel'], standard_uvc=True)
+        cmd = self.run.call_args.args
+        self.assertEqual(cmd[:4], ('/usr/bin/python3', '-I', '-B', '-c'))
+        self.assertIn('import native_hdf5', cmd[4])
+        self.assertEqual(cmd[5], self.tmp/'piper_wired_node')
+        self.assertFalse((self.tmp/'.piper-build/standard-uvc').exists())
 
     def test_preserve_vendor_ffmpeg_while_supporting_clean_images(self):
         with patch.object(deps, 'ffmpeg_tools_present', return_value=False):
@@ -151,6 +199,94 @@ class Dependencies(unittest.TestCase):
             deps.apt_downloads(text, [Path('/tmp/vendor.deb').resolve()])
         with self.assertRaisesRegex(ValueError, 'local apt'):
             deps.apt_downloads(text)
+
+    def test_relay_index_mirror_retry_and_no_relay_when_not_needed(self):
+        board = Mock(stage='/var/tmp/stage')
+        board.py.return_value = '0'
+        self.assertEqual(deps.relay_index(board, Mock()), [])
+        board.transfer.assert_not_called()
+        board.py.return_value = '1'
+        release = 'Codename: bullseye\nSHA256:\n ' + 'a' * 64 + '  13 ' + deps.BULLSEYE_PACKAGES + '\n'
+
+        def fake_fetch(url, path, sha=None):
+            if url.startswith(deps.BULLSEYE_MIRRORS[0]):
+                raise OSError('offline')
+            self.assertTrue(url.startswith(deps.BULLSEYE_MIRRORS[1]))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.name == 'InRelease':
+                path.write_text(release)
+            else:
+                self.assertEqual(sha, 'a' * 64)
+                path.write_bytes(b'Packages data')
+
+        def transfer(root, paths):
+            self.assertEqual(set(paths), {Path('bullseye/mirror'), Path('bullseye/dists/bullseye/InRelease'),
+                                          Path('bullseye/dists/bullseye') / deps.BULLSEYE_PACKAGES})
+            self.assertEqual((root/'bullseye/mirror').read_text(), deps.BULLSEYE_MIRRORS[1])
+
+        board.transfer.side_effect = transfer
+        with patch.object(deps, 'fetch', side_effect=fake_fetch):
+            self.assertEqual(deps.relay_index(board, Mock()), ['--apt-index', board.stage+'/bullseye'])
+        board.transfer.assert_called_once()
+
+    def test_isolated_apt_verifies_before_planning_and_uses_same_lists_for_hashes(self):
+        index = self.tmp.resolve() / 'bullseye'
+        index.mkdir()
+        mirror = deps.BULLSEYE_MIRRORS[0]
+        (index/'mirror').write_text(mirror)
+        filename = 'pool/main/x/xxx/xxx_1.0_arm64.deb'
+        sha = 'b' * 64
+        roots = []
+
+        def apt(*cmd, **kwargs):
+            opts = dict(arg.split('=', 1) for arg in cmd if '=' in arg)
+            self.assertEqual(opts['Dir::Etc::sourceparts'], '-')
+            rules = Path(cmd[cmd.index('-c')+1]).read_text().splitlines()
+            for suffix in ['', '-icons-small', '-icons', '-icons-hidpi', '-icons-large', '-icons-large-hidpi']:
+                self.assertIn('#clear Acquire::IndexTargets::deb::DEP-11' + suffix + ';', rules)
+            self.assertIn('#clear APT::Update::Post-Invoke-Success;', rules)
+            sources = Path(opts['Dir::Etc::sourcelist']).read_text()
+            self.assertIn('signed-by=/usr/share/keyrings/debian-archive-keyring.gpg', sources)
+            self.assertNotIn('trusted=yes', sources)
+            self.assertIn(index.as_uri(), sources)
+            lists = Path(opts['Dir::State::lists'])
+            self.assertNotEqual(lists, Path('/var/lib/apt/lists'))
+            if 'update' in cmd:
+                roots.append(lists)
+                (lists/'repo_dists_bullseye_main_binary-arm64_Packages.lz4').touch()
+                return ''
+            self.assertEqual(roots, [lists])
+            if cmd[0] == 'apt-cache':
+                return 'Package: xxx\nVersion: 1.0\nArchitecture: arm64\nSHA256: ' + sha
+            return f"'file:{index}/{filename}' xxx_1.0_arm64.deb 200 MD5Sum:no\n"
+
+        self.run.side_effect = apt
+        with patch.object(deps, 'machine', return_value=BULLSEYE):
+            result = deps.plan('cat', apt_index=index)
+        self.assertFalse(roots[0].exists())
+        self.assertEqual(result['downloads'], [dict(url=mirror+'/'+filename, name='xxx_1.0_arm64.deb', sha256=sha)])
+        self.assertEqual(self.run.call_count, 3)
+        self.run.reset_mock()
+        self.run.side_effect = subprocess.CalledProcessError(100, 'apt-get update')
+        with patch.object(deps, 'machine', return_value=BULLSEYE), self.assertRaises(subprocess.CalledProcessError):
+            deps.plan('cat', apt_index=index)
+        self.run.assert_called_once()
+        with patch.object(deps, 'machine', return_value=DCXIN), self.assertRaisesRegex(ValueError, 'Debian'):
+            deps.plan('cat', apt_index=index)
+        with self.assertRaisesRegex(ValueError, 'local apt'):
+            deps.apt_downloads(f"'file:{index}/pool/main/../../../x.deb' x_1_arm64.deb 10",
+                               index=index, mirror=mirror)
+
+    def test_debian_package_fallback_keeps_hash_no_other_origin_redirected(self):
+        path = '/pool/main/x/xxx/xxx_1.0_arm64.deb'
+        row = dict(url=deps.BULLSEYE_MIRRORS[0] + path, sha256='c'*64)
+        with patch.object(deps, 'fetch', side_effect=[OSError(), ValueError(), None]) as fetch:
+            deps.fetch_deb(row, self.tmp/'xxx.deb')
+            self.assertEqual([call.args for call in fetch.call_args_list], [
+                (mirror + path, self.tmp/'xxx.deb', row['sha256']) for mirror in deps.BULLSEYE_MIRRORS])
+        with patch.object(deps, 'fetch', side_effect=OSError()) as fetch, self.assertRaises(OSError):
+            deps.fetch_deb(dict(row, url='https://example.invalid/' + path), self.tmp/'xxx.deb')
+        fetch.assert_called_once()
 
     def test_target_plan_is_local_only(self):
         self.run.return_value = '0 upgraded, 0 newly installed'
@@ -336,8 +472,29 @@ class Dependencies(unittest.TestCase):
                 patch.object(deps.sys, 'platform', 'linux'):
             deps.assets(dict(ARM, packages=[]), self.tmp)
         args = self.run.call_args.args
-        for key in ['download', '--only-binary=:all:', '3.10', 'cp310', 'manylinux2014_x86_64']:
+        for key in ['download', '--no-deps', '--only-binary=:all:', '3.10', 'cp310', 'manylinux2014_x86_64']:
             self.assertIn(key, args)
+        self.assertEqual(args[args.index('--timeout')+1], '100')
+
+    def test_wheel_download_retries_only_timeout_in_same_directory(self):
+        def fail(*args, **kwargs):
+            if '--index-url' not in args:
+                kwargs['stderr'].write(detail)
+                raise subprocess.CalledProcessError(1, 'pip')
+
+        self.run.side_effect = fail
+        with patch.object(deps.platform, 'machine', return_value='x86_64'), \
+                patch.object(deps.sys, 'platform', 'linux'), patch.object(deps.sys, 'stderr', io.StringIO()):
+            detail = 'ReadTimeoutError: Read timed out.'
+            deps.assets(dict(ARM, packages=[]), self.tmp)
+            first, second = self.run.call_args_list
+            self.assertIn(self.tmp/'wheels', first.args)
+            self.assertEqual(second.args, (*first.args, '--index-url', 'https://pypi.tuna.tsinghua.edu.cn/simple'))
+            self.run.reset_mock()
+            detail = 'No matching distribution found'
+            with self.assertRaises(subprocess.CalledProcessError):
+                deps.assets(dict(ARM, packages=[]), self.tmp)
+            self.run.assert_called_once()
 
     def test_existing_venv_never_modified(self):
         active = self.tmp / 'piper_teleop_cat/.venv-py310'

@@ -10,7 +10,9 @@
 
 已有离线包时运行 `./install.sh --offline-dir /media/usb/piper-deps`，把示例路径换成离线包父目录的绝对路径。
 
-Cat 使用 RK3588 LubanCat 厂商版 Ubuntu 22.04。可通过已有 USB RNDIS 登录，或先填写临时管理网线的 IPv4 地址。两端需要有 sudo 权限的普通账户，Cat 需要开启 SSH。助手按实际序列号配对，在实时预览中选择三路相机视角，采集使用 USB RNDIS。安装过程不启动跟随。手动启动跟随时仍有原来的基础回位。
+Cat 可用 RK3588 LubanCat 厂商版 Ubuntu 22.04，或 Debian 11 搭配 DCXIN。两端需要有 sudo 权限的普通账户，Cat 需要开启 SSH。已有 USB RNDIS 可直接登录。新板没有 IP 时，将网线从 ARM 空闲网口直连 Cat，在助手选择「临时管理网口」，由 ARM 自动分配管理地址。采集仍走 USB 3 RNDIS，需协商到至少 5000 Mbps。
+
+助手按实际序列号配对，在实时预览中选择相机视角。安装过程不启动跟随。手动启动跟随时仍有原来的基础回位。远程终端部署三路 DCXIN 可运行 `./install.sh --headless --help`，见[无图形桌面安装](deploy/README.md#ssh-install)。
 
 已有 USB 开门版可用 `./install.sh --supplement` 单独补齐 X1W 底盘手柄采集、ARM 的完全抢占配置、ARM 到 Cat 的 UTC 对时。首次或更换工控机时打开「工控机设置」。全新设备选「完整安装」。请先退出采集，等归档完成。
 

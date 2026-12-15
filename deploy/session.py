@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from . import devices, layout, transport, joystick
+from . import devices, direct, layout, transport, joystick
 
 PY = '/usr/bin/python3'
 USB = transport.REMOTE
@@ -66,7 +66,11 @@ class Session:
         self.user = getpass.getuser()
         self.home = Path.home()
         layout.account(self.user,str(self.home))
-        self.host = transport.host_ip(options['host'] or USB)
+        self.direct = options.get('direct','')
+        if self.direct and options.get('host'):
+            raise ValueError('临时管理网口和已有 Cat 地址只能选一项')
+        self.host = None if self.direct else transport.host_ip(options['host'] or USB)
+        self.direct_guard = None
         self.tag = datetime.now().strftime('%Y%m%d-%H%M%S-')+secrets.token_hex(4)
         self.board = self.ipc = self.preview_worker = None
         self.results = []
@@ -93,6 +97,14 @@ class Session:
         return transport.runner(cmd,req,self.log,stream=frames)
 
     def open(self):
+        if self.direct and self.direct_guard is None:
+            self.log('准备直连 Cat 的临时管理网口 '+self.direct)
+            # The helper may have already applied its changes when its reply
+            # is interrupted. Always request tag-scoped cleanup in close().
+            self.direct_guard=direct.reserve(self.tag)
+            endpoint=self.step('arm','direct-up',interface=self.direct)
+            self.host=transport.host_ip(endpoint['host'])
+            self.log('找到管理网线对端 '+endpoint['mac']+'，请核对 Cat 的 SSH 指纹')
         self.board = transport.Board(self.host,self.options['cat_user'],
                                      self.options['cat_password'],self.confirm)
         self.board.upload()
@@ -216,6 +228,8 @@ class Session:
         if vendor:
             self.board.transfer(Path(vendor), [p.relative_to(vendor) for p in Path(vendor).glob('*.deb')],'vendor')
             args.extend(['--deb-dir',self.board.stage+'/vendor'])
+        from .deps import relay_index
+        args.extend(relay_index(self.board,self.log))
         self.board.py(*args,timeout=180)
         text=self.board.remote('cat '+self.board.stage+'/cat.json')
         from .deps import bundle
@@ -414,11 +428,21 @@ class Session:
         return tag
 
     def close(self):
-        for key in ('arm_password','cat_password','cat_sudo','ipc_password'):
-            self.options.pop(key,None)
-        if self.ipc:
-            self.ipc.close()
-            self.ipc=None
-        if self.board:
-            self.board.close()
-            self.board=None
+        try:
+            if self.ipc:
+                self.ipc.close()
+                self.ipc=None
+            if self.board:
+                self.board.close()
+                self.board=None
+        finally:
+            try:
+                if getattr(self, 'direct_guard', None) is not None:
+                    try:
+                        self.step('arm','direct-down')
+                    finally:
+                        self.direct_guard.close()
+                        self.direct_guard=None
+            finally:
+                for key in ('arm_password','cat_password','cat_sudo','ipc_password'):
+                    self.options.pop(key,None)

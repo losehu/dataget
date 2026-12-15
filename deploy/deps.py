@@ -18,6 +18,7 @@ prepare can instead download directly and needs no prebuilt bundle.
 import argparse
 import grp
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -39,17 +40,21 @@ SDK = ROOT / 'cat/piper_wired_node/tools/realsense_sdk_wheel.json'
 PY_VERSION = '3.10.18'
 PY_ARCHIVE = 'Python-' + PY_VERSION + '.tar.xz'
 COMMON = 'ca-certificates network-manager iproute2 usbutils openssh-client kmod udev sudo'
-ARM = ('sshfs fuse3 libusb-1.0-0 libgl1 python3-pip python3-tk python3-pil '
+ARM = ('dnsmasq-base ethtool iputils-ping libglib2.0-bin xdg-user-dirs '
+       'sshfs fuse3 libusb-1.0-0 libgl1 python3-pip python3-tk python3-pil '
        'python3-pil.imagetk')
 BUILD_PYTHON = ('build-essential tk-dev libbz2-dev liblzma-dev libffi-dev libssl-dev '
                 'libsqlite3-dev libreadline-dev zlib1g-dev libgdbm-dev uuid-dev xz-utils')
 CAT = ('openssh-server netcat-openbsd python3-numpy python3-pil python3-msgpack libhdf5-103-1 '
-       'build-essential patch librockchip-mpp-dev libjpeg-turbo8-dev libusb-1.0-0 '
-       'libelf-dev libssl-dev bc flex bison v4l-utils')
+       'build-essential libusb-1.0-0 v4l-utils')
+UVC_BUILD = 'patch libelf-dev libssl-dev bc flex bison'
 DCXIN_HEVC = ('gstreamer1.0-tools gstreamer1.0-rockchip1 '
               'gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad')
 HEVC_ELEMENTS = ('fdsrc', 'jpegparse', 'capssetter', 'mppjpegdec', 'mpph265enc', 'h265parse', 'fdsink')
 APT = ['apt-get', '-y', '--no-remove', '--no-install-recommends', '--no-upgrade']
+BULLSEYE_MIRRORS = ('https://mirrors.tuna.tsinghua.edu.cn/debian',
+                    'https://mirrors.ustc.edu.cn/debian', 'https://deb.debian.org/debian')
+BULLSEYE_PACKAGES = 'main/binary-arm64/Packages.xz'
 
 
 def run(*cmd, capture=False, env=None, **kwargs):
@@ -92,14 +97,25 @@ def machine(role):
     release = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
                    if '=' in line)
     version = release['VERSION_ID'].strip('"')
-    if (release['ID'].strip('"') != 'ubuntu' or
-            version not in (('22.04', '24.04') if role == 'arm' else ('22.04',))):
-        raise RuntimeError('Expected Ubuntu 22.04 Cat or Ubuntu 22.04/24.04 ARM')
+    distro = release['ID'].strip('"')
+    bullseye = role == 'cat' and (distro, version) == ('debian', '11')
+    ubuntu = distro == 'ubuntu' and version in (('22.04', '24.04') if role == 'arm' else ('22.04',))
+    if not (ubuntu or bullseye):
+        raise RuntimeError('Expected Ubuntu 22.04 or Debian 11 (DCXIN) Cat, or Ubuntu 22.04/24.04 ARM')
     target = dict(role=role, arch=arch, release=version, kernel=platform.release())
     if role == 'cat':
         from .cameras import dcxin_ports
         if dcxin_ports():
             target['camera'] = 'dcxin'
+        if bullseye:
+            # The RealSense archive targets CPython 3.10 and its kernel patch
+            # is for the Ubuntu BSP. Never offer these binaries to Bullseye.
+            if target.get('camera') != 'dcxin':
+                raise RuntimeError('Debian 11 的 LubanCat 需要先接入 DCXIN 相机，无法使用 Ubuntu 的 D435i 安装包')
+            target['distro'] = 'debian'
+            from . import gsusb
+            if gsusb.required(target['kernel']):
+                target['build_gs_usb'] = True
     return target
 
 
@@ -113,6 +129,13 @@ def packages(target):
     deps = COMMON.split()
     if target['role'] == 'cat':
         deps += CAT.split()
+        if target.get('distro') == 'debian':
+            deps.append('libjpeg62-turbo-dev')
+        else:
+            deps.append('libjpeg-turbo8-dev')
+            deps += UVC_BUILD.split()
+        if target.get('camera') != 'dcxin':
+            deps.append('librockchip-mpp-dev')
         if target.get('camera') == 'dcxin':
             deps += DCXIN_HEVC.split()
             if not ffmpeg_tools_present():
@@ -151,7 +174,84 @@ def apt_targets(names, files):
     return [name for name in names if name not in local] + files
 
 
-def apt_downloads(output, vendor_files=()):
+def needs_index():
+    return (machine('cat').get('distro') == 'debian' and
+            not any(Path('/var/lib/apt/lists').glob('*_bullseye_main_binary-arm64_Packages*')))
+
+
+def relay_index(board, log):
+    """Relay signed metadata only. The target's apt performs authentication and resolution."""
+    if board.py('-c', 'from deploy.deps import needs_index; print(int(needs_index()))') != '1':
+        return []
+    log('Cat 缺少 Debian 11 软件包索引，由主机下载，交给 Cat 在临时目录验签')
+    with tempfile.TemporaryDirectory(prefix='piper-index-') as tmp:
+        root = Path(tmp)
+        folder = root / 'bullseye'
+        dist = folder / 'dists/bullseye'
+        for mirror in BULLSEYE_MIRRORS:
+            try:
+                base = mirror + '/dists/bullseye/'
+                fetch(base + 'InRelease', dist / 'InRelease')
+                # Early mirror consistency check only. This hash is trusted
+                # only once apt verifies InRelease against the board keyring.
+                release = (dist / 'InRelease').read_text()
+                match = re.search(r'^ +([a-f0-9]{64}) +\d+ +' + re.escape(BULLSEYE_PACKAGES) + r'$', release, re.M)
+                if not match or 'Codename: bullseye\n' not in release:
+                    raise ValueError('Missing Bullseye arm64 index')
+                fetch(base + BULLSEYE_PACKAGES, dist / BULLSEYE_PACKAGES, match[1])
+                (folder / 'mirror').write_text(mirror)
+                break
+            except (OSError, ValueError, HTTPException) as exc:
+                log('无法取得完整索引 ' + mirror + ' ' + str(exc))
+        else:
+            raise RuntimeError('无法下载 Debian 11 arm64 软件包索引，请检查主机网络')
+        board.transfer(root, [p.relative_to(root) for p in folder.rglob('*') if p.is_file()])
+    return ['--apt-index', board.stage + '/bullseye']
+
+
+def bullseye_apt(index, work):
+    """Use only the private file repository, without changing any system apt state."""
+    mirror = (index / 'mirror').read_text().strip()
+    if mirror not in BULLSEYE_MIRRORS:
+        raise ValueError('Invalid Debian mirror')
+    lists = work / 'lists'
+    (lists / 'partial').mkdir(parents=True)
+    source = work / 'bullseye.list'
+    source.write_text('deb [arch=arm64 signed-by=/usr/share/keyrings/debian-archive-keyring.gpg '
+                      'by-hash=no targets=Packages] ' + index.as_uri() + ' bullseye main\n')
+    # Desktop appstream installs these optional targets independently of
+    # sources.list. Disable them only for this private two-file repository.
+    config = work / 'packages-only.conf'
+    targets = ('DEP-11', 'DEP-11-icons-small', 'DEP-11-icons', 'DEP-11-icons-hidpi',
+               'DEP-11-icons-large', 'DEP-11-icons-large-hidpi')
+    config.write_text(''.join('#clear Acquire::IndexTargets::deb::' + t + ';\n' for t in targets)
+                      + '#clear APT::Update::Post-Invoke-Success;\n')
+    options = ['-c', str(config), '-o', 'Dir::Etc::sourcelist=' + str(source), '-o', 'Dir::Etc::sourceparts=-',
+               '-o', 'Dir::State::lists=' + str(lists), '-o', 'Dir::Cache::pkgcache=',
+               '-o', 'Dir::Cache::srcpkgcache=', '-o', 'Acquire::Languages=none']
+    run('apt-get', *options, '-o', 'APT::Update::Error-Mode=any', 'update')
+    if not any(lists.glob('*_bullseye_main_binary-arm64_Packages*')):
+        raise RuntimeError('Debian 11 软件包索引验签或加载失败')
+    return options, mirror
+
+
+def fetch_deb(row, destination):
+    """Retry only known Debian mirrors, keeping the same target-authenticated digest."""
+    url = row['url']
+    origin = next((m for m in BULLSEYE_MIRRORS if url.startswith(m + '/pool/main/')), None)
+    urls = [url]
+    if origin:
+        urls.extend(m + url[len(origin):] for m in BULLSEYE_MIRRORS if m != origin)
+    for candidate in urls:
+        try:
+            fetch(candidate, destination, row['sha256'])
+            return
+        except (OSError, ValueError, HTTPException):
+            if candidate == urls[-1]:
+                raise
+
+
+def apt_downloads(output, vendor_files=(), *, options=(), index=None, mirror=None):
     # apt-get --print-uris usually provides MD5 only. Use SHA256 from the
     # target's signed apt indices, including epochs encoded as %3a.
     wanted = {}
@@ -161,9 +261,11 @@ def apt_downloads(output, vendor_files=()):
         url, name, *_ = shlex.split(line)
         if url.startswith('file:'):
             local = Path(unquote(urlparse(url).path)).resolve()
-            if local not in vendor_files:
+            if local in vendor_files:
+                continue
+            if not index or not local.is_relative_to(index / 'pool/main'):
                 raise ValueError('Include local apt packages via --deb-dir: ' + str(local))
-            continue
+            url = mirror + '/' + str(local.relative_to(index))
         if Path(name).name != name or not name.endswith('.deb'):
             raise ValueError('Bad .deb filename: ' + name)
         package, version, arch = unquote(name[:-4]).split('_')
@@ -171,7 +273,7 @@ def apt_downloads(output, vendor_files=()):
     if not wanted:
         return []
     specs = [pkg + '=' + ver for pkg, ver, _ in wanted]
-    records = run('apt-cache', 'show', *specs, capture=True)
+    records = run('apt-cache', *options, 'show', *specs, capture=True)
     for paragraph in records.split('\n\n'):
         info = dict(line.split(': ', 1) for line in paragraph.splitlines()
                     if not line.startswith(' ') and ': ' in line)
@@ -184,15 +286,22 @@ def apt_downloads(output, vendor_files=()):
     return list(wanted.values())
 
 
-def plan(role, vendor=None):
+def plan(role, vendor=None, *, apt_index=None):
     target = machine(role)
     names, files = packages(target), debs(vendor)
     with tempfile.TemporaryDirectory() as cache:
         Path(cache, 'partial').mkdir()
-        output = run(*APT, '--print-uris', '--download-only', '-o', 'Debug::NoLocking=1',
+        options, mirror = (), None
+        if apt_index:
+            if target.get('distro') != 'debian':
+                raise ValueError('A relayed Bullseye index requires a Debian 11 Cat')
+            apt_index = apt_index.resolve()
+            options, mirror = bullseye_apt(apt_index, Path(cache))
+        output = run(*APT, *options, '--print-uris', '--download-only', '-o', 'Debug::NoLocking=1',
                      '-o', 'Dir::Cache::archives=' + cache, 'install', *apt_targets(names, files),
                      capture=True)
-    return dict(target=target, packages=names, downloads=apt_downloads(output, files),
+        downloads = apt_downloads(output, files, options=options, index=apt_index, mirror=mirror)
+    return dict(target=target, packages=names, downloads=downloads,
                 vendor={p.name: digest(p) for p in files})
 
 
@@ -207,6 +316,9 @@ def upstream():
 
 def assets(target, folder):
     if target['role'] == 'cat':
+        if target.get('build_gs_usb'):
+            from . import gsusb
+            fetch(gsusb.SOURCE, folder / 'gs_usb.c', gsusb.SHA256)
         if target.get('camera') == 'dcxin':
             return  # Standard UVC device, no vendor SDK or patched kernel module.
         sdk = json.loads(SDK.read_text())
@@ -223,9 +335,24 @@ def assets(target, folder):
     platforms = [f'manylinux_2_{v}_x86_64' for v in range(glibc, 4, -1)]
     platforms += ['manylinux2014_x86_64', 'manylinux2010_x86_64', 'manylinux1_x86_64', 'linux_x86_64']
     tags = [arg for tag in platforms for arg in ('--platform', tag)]
-    run(sys.executable, '-m', 'pip', '--isolated', '--disable-pip-version-check', 'download', '--only-binary=:all:', *tags,
-        '--python-version', '3.10', '--implementation', 'cp', '--abi', 'cp310',
-        '-r', REQUIREMENTS, '--dest', folder / 'wheels')
+    # The lock includes transitive dependencies. On Ubuntu 24.04 pip otherwise
+    # evaluates OpenCV's NumPy markers for the 3.12 host, not the 3.10 target.
+    # prepare_arm runs pip check in the target interpreter before publishing it.
+    cmd = [sys.executable, '-m', 'pip', '--isolated', '--disable-pip-version-check', 'download',
+           '--no-deps', '--timeout', '100', '--only-binary=:all:', *tags,
+           '--python-version', '3.10', '--implementation', 'cp', '--abi', 'cp310',
+           '-r', REQUIREMENTS, '--dest', folder / 'wheels']
+    with tempfile.TemporaryFile(mode='w+t', encoding='utf-8', errors='replace') as err:
+        try:
+            run(*cmd, stderr=err)
+        except subprocess.CalledProcessError:
+            err.seek(0)
+            detail = err.read()
+            print(detail, file=sys.stderr, end='')
+            if not re.search(r'timed out|timeout', detail, re.I):
+                raise
+            print('PyPI 下载超时，改用清华镜像，复用已下载的 wheel。', file=sys.stderr)
+            run(*cmd, '--index-url', 'https://pypi.tuna.tsinghua.edu.cn/simple')
 
 
 def inventory(folder):
@@ -252,7 +379,7 @@ def bundle(spec, offline_dir, vendor=None):
             if (Path(row['name']).name != row['name'] or not row['name'].endswith('.deb')
                     or not re.fullmatch('[0-9a-f]{64}', row['sha256'])):
                 raise ValueError('Invalid apt download plan')
-            fetch(row['url'], archives / row['name'], row['sha256'])
+            fetch_deb(row, archives / row['name'])
         assets(dict(spec['target'], packages=spec['packages']), folder)
         manifest = dict(target=spec['target'], packages=spec['packages'], files=inventory(folder),
                         requirements=digest(REQUIREMENTS) if role == 'arm' else None)
@@ -352,11 +479,13 @@ def build_cat(dest, folder, kernel, *, standard_uvc=False):
     node = dest / 'piper_wired_node'
     tools = node / 'tools'
     build = dest / '.piper-build'
-    if not Path('/usr/include/rockchip/rk_mpi.h').is_file():
+    if not standard_uvc and not Path('/usr/include/rockchip/rk_mpi.h').is_file():
         raise RuntimeError('Install matching RK3588 librockchip-mpp-dev headers and library')
     if not Path('/usr/include/jpeglib.h').is_file():
-        raise RuntimeError('Missing libjpeg-turbo8-dev headers')
+        raise RuntimeError('Missing jpeglib.h (Debian libjpeg62-turbo-dev / Ubuntu libjpeg-turbo8-dev)')
     if standard_uvc:
+        run('/usr/bin/python3', '-I', '-B', '-c',
+            "import sys; sys.path.insert(0, sys.argv[1]); import native_hdf5, numpy, msgpack, PIL.Image", node)
         build.mkdir(parents=True, exist_ok=True)
         (build / 'standard-uvc').touch()
     else:
@@ -395,7 +524,7 @@ def build_cat(dest, folder, kernel, *, standard_uvc=False):
         vermagic = run('modinfo', '-F', 'vermagic', kmod, capture=True).split()
         if not vermagic or vermagic[0] != kernel:
             raise RuntimeError('piper_uvc.ko does not match running kernel ' + kernel)
-    run('sh', node / 'build_v4l2_capture.sh')
+    run('sh', node / 'build_v4l2_capture.sh', *(['--dcxin'] if standard_uvc else []))
     monitor = build / 'monitor/src'
     shutil.copytree(ROOT / 'cat/system-config/opt/piper-camera-monitor/src', monitor)
     run('sh', monitor / 'build.sh')
@@ -403,7 +532,7 @@ def build_cat(dest, folder, kernel, *, standard_uvc=False):
         if not path.is_file() or not path.stat().st_size:
             raise RuntimeError('Missing build output: ' + str(path))
     linked = run('ldd', node / 'v4l2_capture', capture=True)
-    if 'not found' in linked or 'librockchip_mpp' not in linked or 'libjpeg' not in linked:
+    if 'not found' in linked or (not standard_uvc and 'librockchip_mpp' not in linked) or 'libjpeg' not in linked:
         raise RuntimeError('MPP or JPEG linkage failed: ' + linked)
 
 
@@ -531,6 +660,9 @@ def prepare(args):
 
     def build(cache):
         if args.role == 'cat':
+            if target.get('build_gs_usb'):
+                from . import gsusb
+                gsusb.build(cache, dest, target['kernel'])
             if target.get('camera') == 'dcxin':
                 check_cat_hevc(args.user or 'cat')
                 build_cat(dest, cache, target['kernel'], standard_uvc=True)
@@ -570,6 +702,7 @@ def main(argv=None):
             p.add_argument('--offline-dir', type=absolute, required=True)
         if name == 'plan':
             p.add_argument('--output', type=absolute, required=True)
+            p.add_argument('--apt-index', type=absolute, help='Temporary relayed Bullseye repository')
         elif name == 'bundle':
             p.add_argument('--plan', type=absolute, help='JSON from plan, default: resolve on this machine')
         else:
@@ -581,7 +714,7 @@ def main(argv=None):
                 p.add_argument('--home', type=absolute, default=Path('/home/arm'))
     args = parser.parse_args(argv)
     if args.action == 'plan':
-        args.output.write_text(json.dumps(plan(args.role, args.deb_dir), indent=2))
+        args.output.write_text(json.dumps(plan(args.role, args.deb_dir, apt_index=args.apt_index), indent=2))
         print('plan SHA256:', digest(args.output))
     elif args.action == 'bundle':
         spec = json.loads(args.plan.read_text()) if args.plan else plan(args.role, args.deb_dir)

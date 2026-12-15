@@ -28,14 +28,15 @@
 | 位置 | 需要准备 |
 | --- | --- |
 | ARM | Ubuntu 22.04 或 24.04 桌面，x86_64，接主臂 USB-CAN 适配器 |
-| Cat | RK3588 LubanCat，Ubuntu 22.04 厂商系统，arm64，接从臂 USB-CAN 和两至三台 DCXIN 或三台 D435i |
+| Cat | RK3588 LubanCat，arm64，接从臂 USB-CAN。厂商 Ubuntu 22.04 支持两至三台 DCXIN 或三台 D435i，Debian 11 仅支持 DCXIN |
 | 两台之间 | 支持 USB 3 数据传输的线缆，连接 Cat 的 USB OTG 口。新板未启用 RNDIS 时还需一条可用的管理网线 |
 | 账户 | 两端均使用有 sudo 权限的普通账户，家目录为 `/home/用户名`。Cat 需已启用 SSH，并允许该用户登录 |
 
 **已有采集系统时**，先停放机械臂，退出采集窗口，等归档结束。完整安装会暂停视频、更新服务并重新挂载目录。未封口的 `.partial.hdf5` 需要先核对并保留。不要为通过安装检查删除数据文件。
 
 - **已有 RNDIS** 时，确认 ARM 可以通过 USB 访问 Cat 的 `192.168.56.1`。助手将 ARM 直连接口配置为 `piperusb0`，地址为 `192.168.56.100/24`，Cat 接口为 `usb0`。
-- **Cat 尚未启用 RNDIS** 时，先让 ARM 能通过临时网线 SSH 登录 Cat，在助手中填写 Cat 在该管理网络上的局域网 IPv4 地址。助手通过这条连接配置 USB。若两条链路都无法登录，先在 Cat 本机或串口上配置有线管理地址和 SSH。
+- **新板没有 IP** 时，将 ARM 的空闲物理网口用一根网线直连 Cat。让 Cat 使用自动获取 IPv4，保持两边的 IPv6 链路本地通信可用。在「临时管理网口」选择这个接口，ARM 将临时使用 `192.168.246.1/24`，只给唯一发现的对端分配 `192.168.246.2`。不下发网关或 DNS，不开启转发。正常完成或取消后清理临时连接。不要选择连接公司网络或交换机的口。
+- **已有管理地址** 时，清空「临时管理网口」，填写 Cat 的局域网 IPv4 地址。助手将通过这条连接配置 USB。
 - 安装、验证和需要回退时都保持管理通道可用。临时网线只用于管理，采集使用 USB RNDIS。
 
 在「设备连接」页填写 Cat 地址、普通账户名和登录凭据，以及本机 ARM sudo 密码。若 SSH 使用密钥，可留空 Cat 登录密码。Cat sudo 密码与登录密码相同时留空，否则单独填写。连接时核对界面显示的 SSH 主机指纹。在 Cat 本机终端可用下面的命令查看 ED25519 指纹。两边的 `SHA256` 值相同再继续。
@@ -44,6 +45,21 @@
 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
+<a id="ssh-install"></a>
+### 无图形桌面安装
+
+在 ARM 普通桌面账户的终端运行。远程登录 ARM 时使用 `ssh -t`。仅适用于 Cat 使用 `cat` 账户和同一登录、sudo 密码，且两边各有一个 USB-CAN、Cat 已接三路 DCXIN 的情况。先用 `./install.sh --discover` 查 ARM 网口，按实际腕部、左上、右上顺序替换示例端口。只有已退出采集和归档、两臂已断电或可靠支撑、现场无人操作并允许重启服务时，才能使用下面的确认选项。
+
+```bash
+./install.sh --headless --direct enp2s0 \
+  --fingerprint 'SHA256:替换为已核对的Cat主机指纹' \
+  --camera-ports 8-1.2,8-1.3,8-1.4 --safe-to-install
+```
+
+终端分别提示输入 ARM sudo 和 Cat 登录密码。若管理地址已知，用 `--host 实际地址` 替换 `--direct enp2s0`。已有可用的 USB 3 RNDIS 时可省去两者。离线安装可附加 `--offline-dir /media/usb/piper-deps`。要选择不同设备、确认实时预览、配置手柄或调整已有绑定，请使用图形助手。
+
+新机尚未接通 USB 3 时，可通过管理网线给上述命令加 `--prepare-only`，先装依赖、驱动、两端程序和部署助手。此时只核对相机端口，不保存视角、不生成配对密钥、不启用采集服务。待 USB 3 就绪后去掉该选项重跑，或用桌面部署助手选择「完整安装」并确认视角。预安装不适用于已配对设备。
+
 ## 2. 选择依赖来源
 
 两端已经能通过 SSH 连接时，可以在 ARM 填好登录信息，点击「制作离线包」并选择一个空目录。助手会通过管理连接读取目标 Cat 的依赖计划，用 ARM 下载两端所需的依赖，最后显示两份清单的摘要。制包机需要能联网并已安装 pip。生成的是基于这两台系统当前状态的差量包。更换系统镜像、内核或基础软件后，请重新制包。代码包要单独保留。
@@ -51,7 +67,7 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 安装后，ARM 桌面提供「PiPER 部署与相机配置」。采集界面也提供「配置视角」，确认后会退出空闲采集窗口并打开重绑向导。需要等正在进行的后台归档结束后再连接。
 
 
-ARM 可联网时，将「离线包目录」留空，助手会按 Cat 给出的清单代取离线包，再通过 SSH 传回。Cat 仍需有与当前系统匹配的 APT 索引和厂商板级支持包（BSP），包括 Rockchip MPP 开发库。DCXIN 还需要厂商 GStreamer 插件 `gstreamer1.0-rockchip1`，D435i 还需要当前内核对应的头文件。ARM 代下载不能补齐缺失的厂商软件源。
+ARM 可联网时，将「离线包目录」留空，助手会按 Cat 给出的清单代取离线包，再通过 SSH 传回。Debian 11 缺少基础 APT 索引时，ARM 可代取并交给 Cat 临时验签。Cat 仍需匹配的厂商板级支持包。DCXIN 依赖厂商 GStreamer 插件 `gstreamer1.0-rockchip1`，D435i 需要 Rockchip MPP 开发库和内核头文件。ARM 代下载不能补齐缺失的厂商软件源。
 
 如果联网准备时需要额外提供厂商包，将匹配这台 Cat 的 `.deb` 文件单独放入一个目录，再运行下面的命令。该目录只放目标机需要的包。
 
@@ -135,6 +151,7 @@ ARM 通过 RNDIS 连接 Cat，Cat 用独立网线连接工控机。工控机须�
 | 现象 | 优先核对 |
 | --- | --- |
 | 找不到 USB RNDIS | Cat OTG 口、数据线、USB 3 协商速率及 `usbdevice` 服务。必要时通过临时网线初始化 |
+| 显示 Compliance、480 Mbps 或 high-speed | 工作站执行 `./install.sh --discover`，Cat 执行 `cat /sys/class/udc/*/{state,current_speed}`。需要 Cat 为 configured 且工作站显示至少 5000 Mbps。尝试翻转 Type-C 插头、换用已验证的 USB 3 线或主机端口。仅 ping 通不能确认速率 |
 | 找不到软件包或内核头 | Cat 的 APT 索引、运行内核版本、厂商 BSP，参见 [离线包排查](OFFLINE.md) |
 | Cat H.265 预检失败 | 核对视频服务账户的 `video` 组权限、`/dev/mpp_service`、GStreamer 硬编插件、FFmpeg 的 `hevc_metadata` 过滤器和 ffprobe，详见[硬编依赖与预检](OFFLINE.md) |
 | 预览提示占用 | 关闭其他占用相机的程序，退出上次预览后重试。无需卸载驱动 |

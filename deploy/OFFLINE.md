@@ -5,7 +5,11 @@
 | 角色 | 支持的系统 | 构建位置 |
 | --- | --- | --- |
 | `arm` | x86_64 主机，Ubuntu 22.04 或 24.04 | ARM 主机，Python 3.10 虚拟环境 |
-| `cat` | RK3588 LubanCat，arm64，Ubuntu 22.04 厂商系统 | Cat 本机。DCXIN 用系统 UVC，D435i 需当前内核对应的头文件编译驱动 |
+| `cat` | RK3588 LubanCat，arm64，厂商 Ubuntu 22.04 或 Debian 11 | Cat 本机。DCXIN 用系统 UVC，D435i 仅支持 Ubuntu，需当前内核的头文件编译驱动 |
+
+Debian 11 请先接上 DCXIN。若厂商镜像没有 Bullseye 的 arm64 基础包索引，请在联网 ARM 的部署助手中选择临时管理网口并制作离线包。助手代取签名索引，由 Cat 在临时目录用系统 Debian 密钥环验证，不改系统软件源。单独在离线 Cat 上执行下文的 `plan` 仍需要本机索引。
+
+对禁用 `CONFIG_CAN_GS_USB` 的 5.10.160 厂商内核，离线包会附带校验过 SHA256 的同版 `gs_usb.c`。Cat 需要匹配的完整内核头和 `Module.symvers`，在临时副本中构建驱动。DCXIN 透传 MJPEG，Debian 使用 `libjpeg62-turbo-dev`，无需 JPEG 编码用的 MPP 开发库。录制 H.265 仍需厂商 GStreamer MPP 插件。安装后可用 Cat 普通账户执行 `python3 -I -B ~/piper_wired_node/tools/check_mpp_hevc.py`，合成三路 JPEG，硬编后写入临时 HDF5，再用 FFmpeg 逐帧解码检查。测试不打开相机或 CAN。
 
 两端都要有可启动系统、Python 3、APT、dpkg 和管理员权限。首装介质需同时携带**完整项目源码**和**对应目标机的依赖目录**。依赖包不包含操作系统、USB gadget 固件、SSH 凭据、机器人标定或运行数据。尚未配置 RNDIS 的新板可在本机终端或串口上先导出清单，用移动介质传输。如果使用安装向导远程部署，需先让 ARM 能通过有线链路登录 Cat。
 

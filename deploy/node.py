@@ -102,13 +102,15 @@ def network(journal, role, request):
         journal.meta['network']['serial'] = request['rndis']['serial']
     else:
         backup_units(journal, ['usbdevice'])
+        configure_gadget_service(journal)
     journal.meta['network']['role'] = role
     journal.save()
     run('nmcli','connection','reload')
     if role == 'arm':
         run('udevadm', 'control', '--reload-rules')
         devices.bind_rndis(request['rndis']['serial'])
-    elif not Path('/sys/class/net/usb0').exists():
+    elif not Path('/sys/class/net/usb0').exists() or (
+            request.get('management') and gadget_unbound()):
         if not request.get('management'):
             raise RuntimeError('必须先通过临时网线开启 Cat USB 功能')
         run('systemctl','enable','usbdevice')
@@ -119,6 +121,8 @@ def network(journal, role, request):
             time.sleep(.25)
     if not Path('/sys/class/net', name).exists():
         raise RuntimeError('USB 网卡未出现，请核对 OTG 数据口与系统镜像')
+    if role == 'cat' and request.get('management'):
+        check_gadget_link()
     if address + '/24' not in run('ip','-4','-o','addr','show','dev',name):
         if role == 'cat' and not request.get('management'):
             raise RuntimeError('当前 USB 管理地址不匹配，请先连接临时管理网线')
@@ -130,6 +134,99 @@ def network(journal, role, request):
         if route.get('dev') != name or route.get('prefsrc') != LOCAL or route.get('gateway'):
             raise RuntimeError('RNDIS 直连路由冲突')
     return {'address': address}
+
+
+def gadget_unbound():
+    path = Path('/sys/kernel/config/usb_gadget/rockchip/UDC')
+    return path.is_file() and not path.read_text().strip()
+
+
+def check_gadget_link():
+    """A registered usb0 can exist long before a USB host is attached."""
+    controller = Path('/sys/kernel/config/usb_gadget/rockchip/UDC')
+    if not controller.is_file():
+        return
+    udc = controller.read_text().strip()
+    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._-]*', udc):
+        raise RuntimeError('Cat 未绑定 OTG 控制器，请检查 usbdevice 服务')
+    base = Path('/sys/class/udc') / udc
+    if not (base / 'state').is_file():
+        return
+    for _ in range(20):
+        state = (base / 'state').read_text().strip()
+        if state == 'configured':
+            speed = (base / 'current_speed').read_text().strip()
+            if speed in ('high-speed','full-speed','low-speed'):
+                raise RuntimeError('Cat 仅协商到 USB 2.0 或更低速率，请换 USB 3 数据线或接口')
+            if speed in ('super-speed','super-speed-plus'):
+                return
+        time.sleep(.25)
+    if state == 'configured':
+        raise RuntimeError('Cat 无法确认 USB 3 协商速率，请检查数据线后重试')
+    # The speed attribute can retain the last negotiated speed after disconnect.
+    # Debugfs is optional, including on boards with kernel lockdown.
+    try:
+        link = (Path('/sys/kernel/debug/usb') / udc / 'link_state').read_text().strip()
+    except OSError:
+        link = ''
+    if link == 'Compliance':
+        raise RuntimeError('Cat 的 USB 3 链路停在 Compliance，主机尚未识别 RNDIS。'
+                           '请用已验证的 5 Gbps 数据线直连另一个 USB 3 口，保留管理网线。')
+    raise RuntimeError('Cat 已开启 RNDIS，但 OTG 状态为 '+state+
+                       '。请检查主机到 Cat 的 USB 3 数据线和 Type-C 插头方向，保留管理网线。')
+
+
+def configure_gadget_service(journal):
+    # The Bullseye vendor launcher forks no daemon in RNDIS-only mode.
+    # Without RemainAfterExit systemd immediately invokes ExecStop.
+    unit = Path('/lib/systemd/system/usbdevice.service')
+    if (unit.is_file() and 'Type=forking' in unit.read_text().splitlines()
+            and 'ExecStart=/usr/bin/usbdevice start' in unit.read_text().splitlines()
+            and Path('/etc/debian_version').is_file()
+            and Path('/etc/debian_version').read_text().strip().startswith('11.')):
+        journal.write('/etc/systemd/system/usbdevice.service.d/90-piper-rndis.conf',
+                      '[Service]\nType=oneshot\nRemainAfterExit=yes\n',0o644)
+        run('systemctl','daemon-reload')
+
+
+def check_new(role, home):
+    if any((home / name / file).exists() for name in layout.DIRS[role]
+           for file in ('config.json','link.key','network.json')):
+        raise RuntimeError('发现已有配置，请用完整安装，禁止用预安装覆盖')
+    if any(active(unit) for unit in layout.SERVICES[role]):
+        raise RuntimeError('已有采集服务在运行，禁止用预安装覆盖')
+
+
+def preinstall(journal, role, plan, stage, home, owner):
+    """Deploy a fresh, inactive runtime. Never invent a peer, USB speed or keys."""
+    check_new(role,home)
+    if role=='cat':
+        backup_units(journal,['usbdevice'])
+        for path,(value,mode) in devices.gadget_files().items():
+            journal.write(path,value,mode)
+        configure_gadget_service(journal)
+        run('nmcli','connection','reload')
+        if not Path('/sys/class/net/usb0').exists() or gadget_unbound():
+            run('systemctl','enable','usbdevice')
+            run('systemctl','restart','usbdevice')
+    for name in layout.DIRS[role]:
+        folder=stage/name
+        for p in sorted(folder.rglob('*')):
+            rel=p.relative_to(folder)
+            if (p.is_symlink() or not p.is_file() or not layout.runtime_source(rel)
+                    or p.suffix in ('.desktop','.json')):
+                continue
+            payload=p
+            if p.suffix in ('.sh','.py'):
+                payload=layout.render(p.read_text(),plan)
+                if p.suffix=='.py':
+                    compile(payload,str(p),'exec')
+            mode=0o755 if p.suffix=='.sh' or p.name in ('v4l2_capture','live_archive.py','archive_serve.py') else 0o644
+            journal.write(home/name/rel,payload,mode,owner)
+    if role=='arm':
+        for path,value,mode in layout.assistant(home,plan):
+            journal.write(path,value,mode,owner)
+    return {}
 
 
 def keys(journal, plan, home, owner):
@@ -185,6 +282,9 @@ def prepare(journal, role, req, stage, home, owner):
     if req.get('vendor'):
         argv.extend(['--deb-dir',req['vendor']])
     run(*argv, timeout=4800, live=True)
+    if role == 'cat':
+        from . import gsusb
+        gsusb.install(journal, stage, run)
     run('modprobe','gs_usb',check=False)
     run('udevadm','settle','--timeout=8',check=False)
     return devices.scan()
@@ -436,6 +536,8 @@ def undo(journal):
             run('systemctl','disable',unit,check=False)
     joystick.undo_network(journal,run)
     journal.restore()
+    if any(p.endswith('/updates/piper/gs_usb.ko') for p in journal.meta.get('files', {})):
+        run('depmod','-a')
     # A boot menu failure must not suppress unrelated service recovery.
     boot_error = None
     try:
@@ -466,6 +568,12 @@ def execute(req):
     owner = (who.pw_uid, who.pw_gid)
     home = Path(who.pw_dir)
     action = req['action']
+    if role=='arm' and action in ('direct-up','direct-down'):
+        from . import direct
+        if action == 'direct-down':
+            return direct.down(req['tag'])
+        idle(role,home)
+        return direct.up(req['tag'],req['interface'])
     if action == 'history':
         return history()
     if action == 'verify':
@@ -502,6 +610,13 @@ def execute(req):
         return {}
     if state.meta['status'] not in ('preparing','applied'):
         raise RuntimeError('此部署批次已结束')
+    if action == 'check-new':
+        check_new(role,home)
+        return {}
+    if action == 'preinstall':
+        if plan[role+'_user']!=user or plan[role+'_home']!=str(home):
+            raise ValueError('预安装账户不一致')
+        return preinstall(state,role,plan,stage,home,owner)
     if action=='existing':
         return {'key_digest':sha(existing_link(role,home))}
     if action=='joystick-network' and role=='cat':

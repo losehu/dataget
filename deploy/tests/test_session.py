@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from deploy import session, transport
 from deploy.tests.test_layout import pair
@@ -44,6 +44,50 @@ class Sessions(unittest.TestCase):
         self.assertEqual(history,['arm begin','cat begin','cat network','arm USB'])
         self.assertTrue(s.pending)
         self.assertEqual(s.roles,['arm','cat'])
+
+    def test_direct_up_lost_response_still_requests_scoped_cleanup(self):
+        s = self.make()
+        del s.open
+        s.ipc = s.direct_guard = None
+        s.direct = 'enp2s0'
+        s.options = dict(arm_password='test', cat_password='test')
+        s.step.side_effect = [KeyboardInterrupt(), {}]
+        with patch.object(session.direct, 'reserve') as reserve:
+            with self.assertRaises(KeyboardInterrupt):
+                s.open()
+            reserve.assert_called_once_with(s.tag)
+            reserve.return_value.close.assert_not_called()
+            s.close()
+            s.close()
+            reserve.return_value.close.assert_called_once()
+        self.assertEqual(s.step.call_args_list, [
+            call('arm','direct-up',interface=s.direct),call('arm','direct-down')])
+        self.assertFalse(s.options)
+
+    def test_direct_cleanup_failure_releases_owner_and_secrets(self):
+        s = self.make()
+        s.ipc = None
+        guard = s.direct_guard = Mock()
+        s.options = dict(arm_password='test', cat_password='test')
+        s.board.close.side_effect = RuntimeError('SSH timeout')
+        s.step.side_effect = RuntimeError('cleanup failed')
+        with self.assertRaisesRegex(RuntimeError,'cleanup failed'):
+            s.close()
+        s.step.assert_called_once_with('arm','direct-down')
+        guard.close.assert_called_once()
+        self.assertIsNone(s.direct_guard)
+        self.assertFalse(s.options)
+
+    def test_busy_owner_does_not_trigger_other_sessions_cleanup(self):
+        s = self.make()
+        del s.open
+        s.ipc = s.direct_guard = None
+        s.direct = 'enp2s0'
+        with patch.object(session.direct, 'reserve', side_effect=OSError('busy')):
+            with self.assertRaisesRegex(OSError,'busy'):
+                s.open()
+            s.close()
+        s.step.assert_not_called()
 
     def test_management_host_mismatch_cannot_install(self):
         s=self.make()

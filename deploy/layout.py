@@ -197,16 +197,29 @@ def authorized(existing, plan):
     return '\n'.join(lines) + '\n'
 
 
-def assistant(home, plan):
-    """Keep a source copy for subsequent deployments without requiring the download drive."""
+def assistant_sources():
     from .transport import deploy_files
-    root = home/'.local/share/piper-installer'
-    sources = list(deploy_files())
+    sources = list(deploy_files(ROOT))
     sources.extend(p.relative_to(ROOT) for p in (ROOT/'deploy/tests').glob('*.py')
                    if p.is_file() and not p.is_symlink())
-    if (ROOT/'README.md').is_file():
+    if (ROOT/'README.md').is_file() and not (ROOT/'README.md').is_symlink():
         sources.append(Path('README.md'))
-    for rel in sources:
+    return sources
+
+
+def snapshot_assistant(destination):
+    """Rollbacks can remove the installed wizard while it still needs to run cleanup."""
+    import shutil
+    for rel in assistant_sources():
+        target = destination / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / rel, target)
+
+
+def assistant(home, plan):
+    """Keep a source copy for subsequent deployments without requiring the download drive."""
+    root = home/'.local/share/piper-installer'
+    for rel in assistant_sources():
         if (ROOT/rel).resolve() == root/rel:
             continue
         yield root/rel, ROOT/rel, 0o755 if rel.suffix=='.sh' else 0o644

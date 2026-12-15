@@ -5,6 +5,8 @@ import io
 from pathlib import Path
 import queue
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -65,7 +67,7 @@ class Wizard:
         self.view_cards = []
         self.previous = session.previous()
         self.vars = {k:tk.StringVar(value=v) for k,v in dict(
-            host=session.USB,cat_user='cat',cat_password='',arm_password='',cat_sudo='',
+            host=session.USB,direct='',cat_user='cat',cat_password='',arm_password='',cat_sudo='',
             vendor=options.vendor,offline_dir=options.offline_dir,usb='').items()}
         self.rebind=tk.BooleanVar(value=options.rebind)
         self.base=tk.BooleanVar(value=self.previous['base'])
@@ -137,7 +139,7 @@ class Wizard:
     def show_login(self):
         self.page(0,'01    连接 ARM 与 LubanCat','连接并准备环境','回退上次部署')
         self.status.set('尚未更改配置')
-        label(self.body,'已开启 RNDIS 用默认地址。新板未开启 USB 网络时，填入临时管理网线的 SSH 地址。',
+        label(self.body,'已开启 RNDIS 用默认地址。新板无 IP 可选择直连管理网口，自动分配临时地址。采集仍走 USB 3。',
               10,SUB).pack(fill='x',padx=20,pady=(0,8))
         for a,b in [(('Cat 地址','host'), ('Cat 用户','cat_user')),
                     (('Cat 登录密码','cat_password',True),('Cat sudo 密码','cat_sudo',True))]:
@@ -146,7 +148,9 @@ class Wizard:
             self.field(row,*b)
         row=self.row()
         self.field(row,'ARM sudo 密码','arm_password',True)
-        label(row,'SSH 可用密钥登录。Cat 的 sudo 密码相同时留空。',9,SUB).pack(side='left')
+        label(row,'临时管理网口',10,SUB,width=15).pack(side='left')
+        self.lan_box=choice(row,self.vars['direct'],[''],23)
+        self.lan_box.pack(side='left')
         row=self.row()
         label(row,'USB 网口',10,SUB,width=15).pack(side='left')
         self.usb_box=choice(row,self.vars['usb'],[],36)
@@ -235,12 +239,15 @@ class Wizard:
 
     def probe(self):
         try:
-            rows=devices.scan()['rndis']
+            found=devices.scan()
+            rows=found['rndis']
+            ports=[p['name'] for p in found.get('ethernet',[]) if p['carrier']]
+            self.lan_box.config(values=['',*ports])
             self.usbs=options_for(rows,'USB')
             self.usb_box.config(values=list(self.usbs))
             self.vars['usb'].set(saved_choice(self.usbs,self.previous['rndis_serial']))
             self.log('识别到 %d 个 RNDIS 接口。'%len(rows) if rows else
-                     '尚未发现 USB 网口。首次开通请提供可访问的网线管理地址。')
+                     '尚未发现 USB。首次开通可选择直连 Cat 的空闲管理网口，或填写已有管理地址。')
         except Exception as error:
             self.usbs={}
             self.log(str(error))
@@ -443,6 +450,8 @@ class Wizard:
         if not target:
             return
         options={k:v.get() for k,v in self.vars.items()}
+        if options['direct']:
+            options['host']=''
         def make():
             job=session.Session(options,self.log,self.confirm)
             try:
@@ -467,6 +476,8 @@ class Wizard:
             if not self.ipc_settings():
                 return
         opts={k:v.get() for k,v in self.vars.items()}
+        if opts['direct']:
+            opts['host']=''
         opts['base']=self.previous['base'] if self.rebind.get() else self.base.get()
         opts['pair_joystick']=self.base.get() and self.pair.get()
         opts['supplement']=supplement
@@ -629,6 +640,12 @@ class Wizard:
 
 
 def main():
+    if layout.ROOT == Path.home()/'.local/share/piper-installer':
+        # Keep the running wizard independent of the version being restored.
+        with tempfile.TemporaryDirectory(prefix='piper-wizard-') as tmp:
+            layout.snapshot_assistant(Path(tmp))
+            raise SystemExit(subprocess.call([sys.executable, '-B', '-m', 'deploy.gui',
+                                              *sys.argv[1:]], cwd=tmp))
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--offline-dir',default='')
     parser.add_argument('--vendor',default='')

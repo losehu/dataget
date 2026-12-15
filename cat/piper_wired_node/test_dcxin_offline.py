@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,6 +22,58 @@ def dcxin(port, name='cam0'):
     ident = 'dcxin-' + port
     return dict(name=name, identity_method='uvc_port', usb_path=port, usb_vid='1bcf',
                 usb_pid='2d50', serial=ident, factory_serial=ident, pixel_format='MJPG')
+
+
+class CaptureBuildTests(unittest.TestCase):
+    def test_native_and_extracted_jpeg_abis(self):
+        # Exercise the real shell branches without relying on host JPEG or MPP.
+        script = Path(__file__).with_name('build_v4l2_capture.sh').read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root/'build.sh'
+            build.write_text(script.replace('/usr/include/jpeglib.h', 'system-jpeglib.h'))
+            gcc = root/'gcc'
+            gcc.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > flags\ntouch v4l2_capture.new\n')
+            gcc.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ['PATH'])
+            link = root/'jpegdev/usr/lib/aarch64-linux-gnu/libjpeg.so'
+            link.parent.mkdir(parents=True)
+            for name, flag in [('libjpeg.so.62.3.0', '-l:libjpeg.so.62'),
+                               ('libjpeg.so.8', '-l:libjpeg.so.8'), (None, '-ljpeg')]:
+                with self.subTest(abi=name):
+                    if name:
+                        link.unlink(missing_ok=True)
+                        link.symlink_to(name)
+                    else:
+                        (root/'system-jpeglib.h').touch()
+                    subprocess.run(['sh', str(build)], check=True, env=env, capture_output=True)
+                    args = (root/'flags').read_text().splitlines()
+                    self.assertEqual(args[-2:], [flag, '-lrockchip_mpp'])
+                    self.assertIn('-DPIPER_MPP', args)
+                    subprocess.run(['sh', str(build), '--dcxin'], check=True, env=env, capture_output=True)
+                    native = (root/'flags').read_text().splitlines()
+                    self.assertEqual(native, [a for a in args if a not in ('-DPIPER_MPP', '-lrockchip_mpp')])
+            typo = subprocess.run(['sh', str(build), '--dcxin-typo'], env=env, capture_output=True)
+            self.assertEqual(typo.returncode, 2)
+
+    @unittest.skipUnless(sys.platform.startswith('linux') and shutil.which('gcc') and
+                         Path('/usr/include/jpeglib.h').exists(), 'requires Linux V4L2 and libjpeg headers')
+    def test_native_binary_accepts_probe_and_mjpeg_without_mpp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('build_v4l2_capture.sh', 'v4l2_capture.c'):
+                shutil.copyfile(Path(__file__).with_name(name), root/name)
+            subprocess.run(['sh', str(root/'build_v4l2_capture.sh'), '--dcxin'], check=True)
+            helper = root/'v4l2_capture'
+            linked = subprocess.check_output(['ldd', helper], text=True)
+            self.assertNotIn('librockchip_mpp', linked)
+            self.assertNotIn('not found', linked)
+            # A nonexistent device exercises argument parsing without opening a camera.
+            missing = str(root/'absent')
+            for args in (['--probe', missing], [missing, '1280', '720', '30', '--mjpeg']):
+                result = subprocess.run([helper, *args], capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(b'open camera', result.stderr)
 
 
 class UsbTests(unittest.TestCase):

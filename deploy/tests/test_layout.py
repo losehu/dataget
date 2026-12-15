@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from deploy import layout
 
@@ -31,6 +32,20 @@ def pair():
 
 
 class LayoutTests(unittest.TestCase):
+    def test_rollback_keeps_runner_without_copying_keys(self):
+        installed = self.work / 'installed'
+        snapshot = self.work / 'session'
+        (installed / 'deploy').mkdir(parents=True)
+        runner = installed / 'deploy/runner.py'
+        runner.write_text('# installed version')
+        (installed / 'deploy/link.key').write_bytes(b'private')
+        (installed / 'install.sh').write_text('#!/bin/bash')
+        with patch.object(layout, 'ROOT', installed):
+            layout.snapshot_assistant(snapshot)
+        runner.unlink()
+        self.assertEqual((snapshot / 'deploy/runner.py').read_text(), '# installed version')
+        self.assertFalse((snapshot / 'deploy/link.key').exists())
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -22,8 +22,11 @@
 #   python3 -c "import ctypes.util; print(ctypes.util.find_library('hdf5_serial'))"
 #
 # 编译需要的包：
-#   sudo apt install build-essential librockchip-mpp-dev   # v4l2_capture（硬件 JPEG）
-#   # libjpeg 头文件来自 libjpeg-turbo8-dev；装不上时按 build_v4l2_capture.sh 开头的说明解包 .deb
+#   sudo apt install build-essential
+#   # DCXIN 使用 sh build_v4l2_capture.sh --dcxin 直接读取相机 MJPEG。H.265 仍由 GStreamer MPP 处理。
+#   sudo apt install librockchip-mpp-dev   # 仅 D435i 需要 MPP 硬件 JPEG 编码开发库
+#   # Ubuntu 22.04 使用 libjpeg-turbo8-dev，Debian 11 使用 libjpeg62-turbo-dev。
+#   # 离线编译可按 build_v4l2_capture.sh 开头的说明解包同发行版的开发包。
 #   sudo apt install linux-headers-$(uname -r)             # 仅 D435i 需要 piper_uvc 内核模块
 #
 # DCXIN 使用系统 UVC。D435i 部署会将匹配的 RealSense SDK 解包到项目目录。
