@@ -8,6 +8,7 @@ from collector_support import PRESETS, selected_preset
 from arm_view import ArmView
 from camera_modes import modes_for, selected_mode
 from camera_preview import build_media_layout
+from recording_lamp import RecordingLamp, STATES
 from transport_profiles import PROFILES, current_profile
 
 BG = '#101827'
@@ -58,6 +59,11 @@ class CompactReadouts:
         self.counter_label, self.network_label, self.state_label = counter_label, network_label, state_label
         self.cache = None
         self.details = None
+        self.lamp = None
+        # Other layouts use the entire lower row for the arm view.
+        if len(app.camera_panes) == 3:
+            self.lamp = RecordingLamp(app.media)
+            self.lamp.grid(row=1, column=0, sticky='nsew', padx=6)
         self.traces = [variable.trace_add('write', self.refresh)
                        for variable in (app.counter, app.network_status, app.follow_status,
                                         app.record_status, app.status)]
@@ -65,18 +71,22 @@ class CompactReadouts:
 
     def refresh(self, *unused):
         app = self.app
+        if self.lamp is not None:
+            self.lamp.refresh(app)
         values = tuple(variable.get() for variable in
                        (app.counter, app.network_status, app.follow_status, app.record_status, app.status))
-        if values == self.cache:
+        phase = self.lamp.phase if self.lamp is not None else None
+        if (values, phase) == self.cache:
             return
-        self.cache = values
+        self.cache = values, phase
         counter, network, follow, record, status = values
         self.counter_label.configure(text=compact_counter(counter))
         self.network_label.configure(text=compact_network(network),
                                      fg='#ff7777' if '异常' in network else '#8ad8ff')
         alert = any(word in status for word in ('错误', '失败', '异常', '禁止', '超时', '超出'))
+        colour = STATES[phase][0] if phase else '#ffdc8c'
         self.state_label.configure(text=compact_state(follow, record, status),
-                                   fg='#ff7777' if alert else '#ffdc8c')
+                                   fg='#ff7777' if alert else colour)
 
     def show_details(self):
         if self.details is not None and self.details.winfo_exists():
@@ -89,8 +99,11 @@ class CompactReadouts:
         detail.geometry('1050x440')
         detail.transient(app.window)
         detail.bind('<Escape>', lambda event: app.stop_motion())
-        for variable in (app.counter, app.network_status, app.follow_status,
-                         app.record_status, app.status, app.summary):
+        variables = [app.counter, app.network_status, app.follow_status,
+                     app.record_status, app.status, app.summary]
+        if getattr(app, 'live_archive', None):
+            variables.append(app.live_archive['bar'].details)
+        for variable in variables:
             tk.Label(detail, textvariable=variable, bg=BG, fg='#dbe5ef', anchor='w',
                      justify='left', wraplength=1000, font=('Sans', 11)).pack(fill='x', padx=16, pady=5)
         folder = app.cfg.get('remote_data_root', str(Path(app.cfg['data_root']).absolute()))

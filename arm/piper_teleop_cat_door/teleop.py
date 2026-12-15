@@ -25,6 +25,7 @@ from arm_view import ArmView
 from home_dialog import HomePlanDialog
 from wired_client import open_bus, get_link
 from collector_layout import build_collector_layout
+from recording_lamp import episode_phase
 from collector_support import PRESETS, selected_preset, write_config, describe, SerialJobs
 from camera_usb import require_usb3
 from storage import require_storage
@@ -76,6 +77,7 @@ class App:
         self.cancel_start = False
         self.saving_episode = None
         self.start_after_save = False
+        self.record_phase = None
         self.pending_error = None
         self.review_queue = []
         self.cfg['follow_preset'] = selected_preset(cfg)
@@ -115,7 +117,12 @@ class App:
         base_feed_ui.start(self)
         self.window.after(100, self.tick)
         if self.library and self.library.counts()['pending']:
-            self.record_status.set('有待审记录，点“待审”可继续核对')
+            self._record_notice('等待审查', '有待审记录，点“待审”可继续核对')
+
+    def _record_notice(self, phase, text):
+        """UI state between recordings, including reservation, review and commit."""
+        self.record_phase = phase
+        self.record_status.set(text)
 
     def change_preset(self, unused=None):
         old = selected_preset(self.cfg)
@@ -150,17 +157,17 @@ class App:
                 self._clear_next_recording()
                 self.log('catalog_error', action=name, reason=describe(error))
                 self.status.set(name + '失败：' + describe(error))
-                self.record_status.set('保存失败，请检查数据目录并点“待审”重试' if name == '登记' else name + '失败')
-                self.task_entry.configure(state='normal')
-                self.review_queue.clear()
                 if name == '登记':
                     self.pending_error = self.episode
+                self._record_notice('录制失败', '保存失败，请检查数据目录并点“待审”重试' if name == '登记' else name + '失败')
+                self.task_entry.configure(state='normal')
+                self.review_queue.clear()
                 return
             done(result)
         self.io_action = (name, self.jobs.submit(work, completed))
 
-    def _cancel_reservation(self, idx, reason):
-        self.record_status.set('已取消本条')
+    def _cancel_reservation(self, idx, reason, failed=False):
+        self._record_notice('录制失败' if failed else None, '未开始录制' if failed else '已取消本条')
         self.status.set(reason)
         self._submit_library('取消预留', lambda: self.library.cancel(idx, reason), lambda _: None)
 
@@ -247,7 +254,8 @@ class App:
                 self.status.set('连接切换失败：'+str(error))
             self.control=None;self.saved_control=None;self.last_ctrl_error=None
             self.episode=None;self.last_ep=None;self.cameras_ready=False
-            self.follow_status.set('未启动跟随');self.record_status.set('未开始记录')
+            self.follow_status.set('未启动跟随')
+            self._record_notice(None, '未开始记录')
             self.transport_label.set(PROFILES[self.transport_name]['label'])
             self.busy=self.switching_transport=False
             self.transport_selector.configure(state='readonly');self.mode_selector.configure(state='readonly')
@@ -528,6 +536,8 @@ class App:
         if self.closing or self.setup_cancelled.is_set():
             return
         self.last_ctrl_error = None
+        if self.record_phase == '录制失败':
+            self._record_notice(None, '未开始记录')
         self.log('operator_requested_start_follow', preset=selected_preset(self.cfg))
         try:
             self.control = Controller(self.cfg, self.leader, self.follower, self.cameras)
@@ -575,17 +585,19 @@ class App:
             snapshot=self.cameras.capture_snapshot() if callable(getattr(type(self.cameras),'capture_snapshot',None)) else self.cameras.latest()
             require_usb3(snapshot, self.cfg)
         except RuntimeError as error:
+            self._record_notice('录制失败', '未开始录制')
             self.status.set(str(error))
             return
         blocked = base_feed_ui.record_block_reason(self)
         if blocked:
             # Same place and same behaviour as require_storage / require_usb3: this only
             # refuses to start a recording; following and the arms are untouched.
+            self._record_notice('录制失败', '未开始录制')
             self.status.set(blocked)
             return
         self.cancel_start = False
         controller = self.control
-        self.record_status.set('正在分配录制编号…')
+        self._record_notice('准备录制', '正在分配录制编号…')
         def reserved(idx):
             if (self.cancel_start or controller is not self.control or not controller.ready
                     or controller.stop.is_set() or self.closing):
@@ -597,7 +609,7 @@ class App:
                 cfg.update(base_feed_ui.quality_settings(self))
                 ep = Episode(cfg, task, self.cameras, controller, episode_id=idx)
             except Exception as error:
-                self._cancel_reservation(idx, '未开始录制：' + describe(error))
+                self._cancel_reservation(idx, '未开始录制：' + describe(error), failed=True)
                 return
             self.episode = ep
             controller.episode = ep
@@ -616,7 +628,7 @@ class App:
             self.start_after_save = False
             if self.control:
                 self.control.episode = None
-            self.record_status.set('正在保存…')
+            self._record_notice('保存中', '正在保存…')
             self.status.set('跟随继续。现在按回车可排队录制下一条。')
 
     def discard_episode(self):
@@ -631,7 +643,7 @@ class App:
             self.episode.discard()
             if self.control:
                 self.control.episode = None
-            self.record_status.set('正在作废本条…')
+            self._record_notice('正在作废', '正在作废本条…')
             self.status.set('已停止记录，本条不计入保留条数；机械臂继续跟随。')
 
     def stop_motion(self):
@@ -785,7 +797,8 @@ class App:
         ep = self.episode
         if ep:
             if not ep.done.is_set():
-                self.record_status.set(('保存中' if ep.stop.is_set() else ('正在准备录制' if getattr(ep, 'preparing', False) else '● 记录中')) +
+                phase = episode_phase(ep)
+                self.record_status.set(('● 录制中' if phase == '录制中' else phase) +
                                        '  第 %s 条 · %d 帧 · %.1f 秒' %
                                        ('%06d' % ep.episode_id if ep.episode_id is not None else '试录', ep.frames, time.monotonic() - ep.started))
             elif self.last_ep is not ep and not self.io_action and self.pending_error is not ep:
@@ -816,7 +829,7 @@ class App:
             self._clear_next_recording()
         self._report_episode(ep)
         if entry['status'] != 'pending':
-            self.record_status.set('第 %06d 条文件缺失或未封口，已隔离待核' % entry['id'])
+            self._record_notice('录制失败', '第 %06d 条文件缺失或未封口，已隔离待核' % entry['id'])
             self.status.set(ep.error or '待核数据不参与训练和自动搬运')
         elif ep.discard_requested:
             self._commit_review(entry, False)
@@ -829,7 +842,7 @@ class App:
             issues = entry.get('quality', {}).get('issues', [])
             keep = True
             if issues:
-                self.record_status.set('第 %06d 条质量检查有问题，等待选择' % entry['id'])
+                self._record_notice('等待审查', '第 %06d 条质量检查有问题，等待选择' % entry['id'])
                 # No modal grab: the live window's emergency button stays usable.
                 dialog = tk.Toplevel(self.window)
                 dialog.title('本条质量报告：保留还是丢弃？')
@@ -858,11 +871,12 @@ class App:
                 self.window.wait_window(dialog)
                 self.window.focus_set()
                 if self.closing or chosen['keep'] is None:
-                    self.record_status.set('本条已落盘，暂存待审查；点“待审”可继续')
+                    self._record_notice('等待审查', '本条已落盘，暂存待审查；点“待审”可继续')
                     return
                 keep = chosen['keep']
             self._commit_review(entry, keep)
         except Exception as e:
+            self._record_notice('录制失败', '审查失败')
             self.status.set('审查失败，数据保持待审查：' + describe(e))
         finally:
             if not self.io_action:
@@ -871,13 +885,13 @@ class App:
                 self.review_queue.clear()
 
     def _commit_review(self, entry, keep):
-        self.record_status.set('正在提交第 %06d 条…' % entry['id'])
+        self._record_notice('保存中' if keep else '正在作废', '正在提交第 %06d 条…' % entry['id'])
         def committed(saved):
             ep = self.saving_episode if self.start_after_save else None
             self._clear_next_recording()
             if keep:
                 self.session_saved += 1
-            self.record_status.set(('✓ 已保留' if keep else '已丢弃') + '第 %06d 条 · 回车开始下一条' % saved['id'])
+            self._record_notice(None, ('✓ 已保留' if keep else '已丢弃') + '第 %06d 条 · 回车开始下一条' % saved['id'])
             quality = saved.get('quality', {})
             report = '已丢弃；' if not keep else ('已标记质量问题；' if quality.get('issues') else '质量通过；')
             for key, label in [('camera_pair_skew_ms', '相机间'), ('image_action_skew_ms', '图像与动作')]:

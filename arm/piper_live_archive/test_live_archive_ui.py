@@ -11,7 +11,7 @@ import tempfile
 import time
 import types
 
-sys.modules.setdefault('tkinter', types.SimpleNamespace(Label=lambda *a, **k: Bar()))
+sys.modules.setdefault('tkinter', types.SimpleNamespace())
 import live_archive_ui as ui                      # noqa: E402
 
 
@@ -26,14 +26,12 @@ class Done:
 
 
 class Bar:
-    def __init__(self):
+    def __init__(self, window):
         self.text = self.fg = None
 
-    def pack(self, **kw):
-        pass
-
-    def configure(self, text=None, fg=None):
-        self.text, self.fg = text, fg
+    def show(self, fields, colour):
+        self.fields = fields
+        self.text, self.fg = ' '.join(fields), colour
 
 
 class App:
@@ -59,6 +57,7 @@ def check(name, condition, detail=''):
 
 def main():
     ok = True
+    ui.ArchiveBar = Bar
     with tempfile.TemporaryDirectory() as tmp:
         ui.STATUS = Path(tmp) / 'status.json'
         ui.ARCHIVER = Path(tmp) / 'missing_archiver.py'
@@ -90,6 +89,10 @@ def main():
         status(state='paused_recording', recording=True, moved=2, bytes=3.2e9, cat_free=12e9)
         ui.tick(app)
         ok &= check('paused line', '录制中已暂停' in app.live_archive['bar'].text, app.live_archive['bar'].text)
+        fields = app.live_archive['bar'].fields
+        ok &= check('idle fields keep their columns', len(fields) == 9 and fields[1] == '待传 —'
+                    and fields[2].startswith('本次已搬 2 条') and fields[4] == 'LubanCat 剩余 12.0 GB'
+                    and fields[5:8] == ('当前文件 —', '—', '—'))
 
         status(state='waiting', hevc=dict(done=8, queued=2, error=None))
         ui.tick(app)

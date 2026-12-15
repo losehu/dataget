@@ -153,6 +153,33 @@ class DoorTests(unittest.TestCase):
     def test_real_tk_space_enter_no_motion(self):
         self._exercise_tk(press_keys=True)
 
+    @unittest.skipUnless(os.environ.get('PIPER_TEST_XVFB') == '1', 'requires a private Xvfb display')
+    def test_archive_columns_stay_fixed(self):
+        ui = teleop.live_archive_ui
+        window = teleop.tk.Tk()
+        self.addCleanup(window.destroy)
+        bar = ui.ArchiveBar(window)
+        now = time.time()
+        for width in (1100, 1500):
+            window.geometry('%dx720' % width)
+            baseline = None
+            for status in (dict(state='waiting', backlog_episodes=0),
+                           dict(state='transferring', moved=1023, cat_free=10e9, cat_hevc_verified=1120,
+                                current=dict(rel='raw/episode_001855.pending.status.json',
+                                             size=100, done=92, mb_s=11.7)),
+                           dict(state='paused_recording', backlog_episodes=120, backlog_bytes=10e9),
+                           dict(state='verifying', verifying_id=1801, diagnostic_ids=[1768]),
+                           dict(state='error', error='断开连接\n' + '很长的路径/' * 80)):
+                bar.show(*ui.archive_fields(status, now))
+                window.update()
+                positions = [(cell.winfo_rootx(), cell.winfo_rooty(), cell.winfo_width(), cell.winfo_height())
+                             for cell in [bar.frame, *bar.cells]]
+                if baseline is None:
+                    baseline = positions
+                self.assertEqual(positions, baseline)
+                self.assertTrue(all(cell.winfo_ismapped() for cell in bar.cells))
+            self.assertIn(status['error'], bar.details.get())
+
     def _exercise_tk(self, press_keys=False):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'config.json'
@@ -283,19 +310,36 @@ class DoorTests(unittest.TestCase):
             return ep
 
         with patch.object(teleop, 'Episode', side_effect=fake_episode) as create:
+            lamp = app.display_readouts.lamp
+            self.assertIsNotNone(lamp)
+            until(lambda: lamp.phase == '跟随中')
+            self.assertLess(lamp.winfo_rooty(), app.start_button.winfo_rooty())
+            self.assertEqual(lamp.winfo_rootx(), app.start_button.winfo_rootx())
             press('Return')
+            self.assertEqual(lamp.phase, '准备录制')
             until(lambda: app.episode is not None)
+            self.assertEqual(lamp.phase, '录制中')
+            centre = lamp.icon.width() // 2
+            rgb = lamp.tk.call(str(lamp.icon), 'get', centre, centre)
+            self.assertEqual(lamp.itemcget(lamp.title, 'fill'), '#%02x%02x%02x' % tuple(rgb))
+            self.assertIn('000001', lamp.itemcget(lamp.detail, 'text'))
+            self.assertIn('3 帧', lamp.itemcget(lamp.metrics, 'text'))
             press('space')
+            self.assertEqual(lamp.phase, '保存中')
             press('Return')
             press('Return')
+            self.assertEqual(lamp.phase, '下一条已排队')
             self.assertEqual(create.call_count, 1)
             until(lambda: app.session_saved == 1 and create.call_count == 2)
             self.assertEqual(app.episode.episode_id, 2)
+            self.assertEqual(lamp.phase, '录制中')
             press('space')
             press('KP_Enter')
             self.assertIn('排队', app.status.get())
             press('BackSpace')
+            self.assertEqual(lamp.phase, '保存中')
             until(lambda: app.session_saved == 2 and not app.busy)
+            self.assertEqual(lamp.phase, '跟随中')
             self.assertEqual(create.call_count, 2)
             self.assertEqual([row['status'] for row in app.library.data['episodes']],
                              ['accepted', 'accepted'])
