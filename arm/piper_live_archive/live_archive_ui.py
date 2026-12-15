@@ -168,7 +168,7 @@ def _tick(app):
             color = '#ff7777'
             text = '视频校验失败 #%s，Cat 原件保留  |  ' % '、'.join(list(failures)[:5]) + text
         if status.get('unconfirmed'):
-            # Never cleared while the archiver runs: these episodes still need a human.
+            # The archiver clears an ID only after a fully verified retry and delete ACK.
             text += '  |  ⚠ %d 条删除未确认（%s），ARM 副本已保留：%s' % (
                 len(status['unconfirmed']), '、'.join(str(i) for i in status['unconfirmed'][:5]),
                 status.get('warning') or '见 log.jsonl')

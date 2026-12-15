@@ -217,11 +217,49 @@ class Archiver:
         self.verify_errors = {}
         self.diagnostic_stamps = {}
         self.status = dict(state='starting', since=now_iso(), pid=os.getpid(), moved=0, copied_only=0,
+                           parent_pid=vars(opts).get('parent_pid'),
                            by_status={}, bytes=0, dest=None, current=None, cat_free=None, cat_total=None,
                            backlog_episodes=None, backlog_bytes=None, error=None, recording=False,
                            unconfirmed=[], warning=None, cat_hevc_verified=0, diagnostic_ids=[])
         self.last_status = 0
         self.log = (STATE / 'log.jsonl').open('a')
+
+    def resume_unconfirmed(self, peer):
+        """Recover an interrupted delete in the original batch, under the singleton lock."""
+        path = STATE / 'status.json'
+        parent = self.status['parent_pid']
+        if not parent or not peer or not path.exists():
+            return
+        try:
+            old = json.loads(path.read_text())
+            # Pre-upgrade status did not have parent_pid. Only take it over on
+            # an orderly stop. A new collector normally starts a new batch.
+            if (not old.get('unconfirmed') or old.get('peer') != peer
+                    or old.get('parent_pid', parent) != parent
+                    or ('parent_pid' not in old and old.get('state') != 'stopped')):
+                return
+            dest = Path(old['dest'])
+            if (dest.parent != self.root or not re.fullmatch(r'LubanCat_live_\d{8}_\d{6}', dest.name)
+                    or dest.resolve(strict=True) != self.root.resolve(strict=True) / dest.name
+                    or any((dest / name).is_symlink() for name in
+                           (*FOLDERS, 'manifest.json', 'SHA256.json'))):
+                raise ValueError('invalid archive directory')
+            with batch_lock(dest):
+                doc = json.loads((dest / 'manifest.json').read_text())
+                sums = json.loads((dest / 'SHA256.json').read_text())
+                rows = doc['episodes']
+                if (doc.get('live_archive') is not True or not isinstance(sums, dict)
+                        or len({r['id'] for r in rows}) != len(rows)
+                        or any(r['file'] not in sums for r in rows)):
+                    raise ValueError('invalid archive metadata')
+                restored = {k: old[k] for k in ('since', 'moved', 'by_status', 'bytes', 'dest',
+                            'copied_only', 'cat_hevc_verified', 'unconfirmed', 'warning')}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            self.note(event='resume_refused', error=str(exc))
+            return
+        self.dest, self.rows = dest, rows
+        self.status.update(restored)
+        self.note(event='resumed', dest=str(dest), unconfirmed=old['unconfirmed'])
 
     def note(self, **event):
         event['time'] = now_iso()
@@ -354,15 +392,17 @@ class Archiver:
         self.status['diagnostic_ids'] = diagnostics
         return work, backlog
 
-    def fetch(self, remote, rel, s):
+    def fetch(self, remote, rel, s, expected=None):
         dest = self.ensure_dest()
         target = dest / rel
         tmp = target.with_name(target.name + '.copying')
-        remote.call(op='send', rel=rel, sig=s, rate=self.o.rate_mb_s * 1e6,
-                    rate_recording=self.o.rate_recording_mb_s * 1e6, quiet_s=self.o.quiet_s)
         h, got = hashlib.sha256(), 0
         t0, base = time.monotonic(), 0          # speed shown since the last pause
-        with tmp.open('wb') as f:
+        # Even a retry needs a fresh Cat digest from this SSH session. Stream
+        # those bytes through the hash without overwriting an existing copy.
+        with (tmp.open('xb') if expected is None else contextlib.nullcontext()) as f:
+            remote.call(op='send', rel=rel, sig=s, rate=self.o.rate_mb_s * 1e6,
+                        rate_recording=self.o.rate_recording_mb_s * 1e6, quiet_s=self.o.quiet_s)
             while True:
                 head = remote.read()
                 kind = head.get('t')
@@ -375,7 +415,8 @@ class Archiver:
                         raise ValueError('LubanCat 归档端给了异常的块长度 %r' % (n,))
                     block = remote.read_exact(n)
                     h.update(block)
-                    f.write(block)
+                    if f is not None:
+                        f.write(block)
                     got += n
                     self.publish(state='transferring', recording=False,
                                  current=dict(rel=rel, done=got, size=s[2],
@@ -392,22 +433,27 @@ class Archiver:
                     raise RuntimeError('unexpected reply %r' % head)
                 if stop:
                     raise KeyboardInterrupt
-            f.flush()
-            os.fsync(f.fileno())
+            if f is not None:
+                f.flush()
+                os.fsync(f.fileno())
         if got != s[2] or head['size'] != s[2]:
             raise RuntimeError('大小不符 %s: %d/%d' % (rel, got, s[2]))
         if h.hexdigest() != head['sha']:
             raise RuntimeError('SHA-256 不一致（传输）: ' + rel)
         h2 = hashlib.sha256()
-        with tmp.open('rb') as f:
+        with (tmp if expected is None else target).open('rb') as f:
             while block := f.read(4 << 20):
                 h2.update(block)
+        if expected is not None:
+            if h2.hexdigest() != expected or head['sha'] != expected:
+                raise RemoteError(dict(error='同名文件 SHA-256 冲突，两端保留：' + rel))
+            return expected
         if h2.hexdigest() != head['sha']:
             raise RuntimeError('SHA-256 不一致（ARM 落盘）: ' + rel)
         os.utime(tmp, ns=(s[3], s[3]))
-        if target.exists():
-            raise FileExistsError('归档里已有同名文件: %s' % target)
-        tmp.rename(target)
+        # Atomic no-clobber publish, including a concurrent local creator.
+        os.link(tmp, target)
+        tmp.unlink()
         fsync_dir(target.parent)
         self.status['bytes'] += got
         return head['sha']
@@ -452,12 +498,50 @@ class Archiver:
             raise ValueError('校验期间文件变动')
         return out.strip().decode('ascii')
 
+    def retry_copy(self, entry, files, move):
+        """Only a complete, previously recorded copy can be reused. Never adopt a stray file."""
+        folder = self.ensure_dest()
+        idx = entry['id']
+        previous = next((r for r in self.rows if r['id'] == idx), None)
+        if idx not in self.status['unconfirmed']:
+            if previous or any(os.path.lexists(folder / rel) for rel in files):
+                raise RemoteError(dict(error='归档已有同名记录，两端保留'))
+            return {}, {}
+        if not move or (previous is not None and previous != entry):
+            raise RemoteError(dict(error='待确认条目的审核信息已变更，两端保留'))
+        try:
+            catalog = json.loads((folder / 'SHA256.json').read_text())
+            prefix = tuple('%s/episode_%06d.' % (sub, idx) for sub in FOLDERS)
+            sums = {k: v for k, v in catalog.items() if k.startswith(prefix)}
+            if set(sums) != set(files) or not all(re.fullmatch('[0-9a-f]{64}', v) for v in sums.values()):
+                raise ValueError('归档文件清单与源文件不一致')
+            stamps = self.copy_stamps(files)
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            raise RemoteError(dict(error='原副本无法复核，两端保留：%s' % exc)) from exc
+        return sums, stamps
+
+    def copy_stamps(self, files):
+        stamps = {}
+        for rel, sig in files.items():
+            path = self.dest / rel
+            if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+                raise ValueError('invalid archive file: ' + rel)
+            st = path.stat()
+            if st.st_size != sig[2]:
+                raise ValueError('archive size mismatch: ' + rel)
+            stamps[rel] = st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns
+        return stamps
+
     def move_episode(self, remote, key, entry, files, move):
+        existing, stamps = self.retry_copy(entry, files, move)
         sums = {}
         cat_hevc = False
         try:
             for rel, s in sorted(files.items()):
-                sums[rel] = self.fetch(remote, rel, s)
+                try:
+                    sums[rel] = self.fetch(remote, rel, s, existing.get(rel))
+                except FileExistsError as exc:
+                    raise RemoteError(dict(error='同名文件冲突，两端保留：' + rel)) from exc
             if move or entry['status'] == 'pending':
                 # Never infer the codec from the current camera setting. Old JPEG
                 # backlog and new hardware video may be present in the same batch.
@@ -465,6 +549,8 @@ class Archiver:
                     kind = self.verify_video(entry, files)
                     self.verify_errors.pop(key, None)
                     if kind == 'cat_aborted':
+                        if existing:
+                            raise ValueError('原副本被识别为中止录像，保留原位')
                         self.preserve_diagnostic(entry, files, sums)
                         return
                     cat_hevc = kind == 'cat_hevc'
@@ -476,16 +562,27 @@ class Archiver:
                 finally:
                     self.publish(force=True, verifying_id=None, state='transferring',
                                  video_verify_errors=self.verify_errors.copy())
+            if existing:
+                try:
+                    if self.copy_stamps(files) != stamps:
+                        raise ValueError('校验期间文件变动')
+                except (OSError, ValueError) as exc:
+                    raise RemoteError(dict(error='原副本已变更，两端保留：%s' % exc)) from exc
             self.record(entry, sums)
         except BaseException:
-            # Nothing was deleted yet, so drop our half-done copy and let a later snapshot
-            # retry it; otherwise the episode would block itself with FileExistsError.
-            self.rollback(entry, sums)
+            if not existing:
+                self.rollback(entry, sums)
             raise
         if move:
             rep = self.delete(remote, entry, files, sums)
             if rep is None:                 # delete outcome unknown; copy kept, warned, skip
                 return
+            self.retry_after.pop(key, None)
+            if existing:
+                pending = self.status['unconfirmed']
+                pending.remove(entry['id'])
+                self.status['warning'] = '其余条目仍需核对，详见 log.jsonl' if pending else None
+                self.note(event='delete_recovered', id=entry['id'], files=sorted(files))
             self.status['moved'] += 1
             if cat_hevc:
                 self.status['cat_hevc_verified'] += 1
@@ -521,7 +618,8 @@ class Archiver:
             rep = remote.rpc(op='delete', entry=entry, files=files, sha=sums)
         except RemoteError as error:
             if error.args[0].get('phase') == 'precheck':
-                self.rollback(entry, sums)
+                if entry['id'] not in self.status['unconfirmed']:
+                    self.rollback(entry, sums)
                 raise
             self.keep_unverified(entry, files, error.args[0].get('error'))
             return None                     # connection is fine; just leave this episode
@@ -546,9 +644,7 @@ class Archiver:
                   kept=str(self.dest), files=sorted(files))
         warning = '第 %d 条已存到 ARM，但 LubanCat 删除结果未知（%s）；ARM 副本已保留，请人工核对' % (
             entry['id'], reason)
-        # Sticky: the normal status line is overwritten every few seconds, and this is the
-        # one condition an operator must not miss (it can mean a duplicate or a half-deleted
-        # episode on the LubanCat).
+        # Only a complete, reverified delete ACK for this episode can clear it.
         if entry['id'] not in self.status['unconfirmed']:
             self.status['unconfirmed'].append(entry['id'])
         self.publish(force=True, warning=warning)
@@ -566,7 +662,7 @@ class Archiver:
                 self.status['bytes'] -= target.stat().st_size
                 target.unlink()
         self.rows = [r for r in self.rows if r['id'] != entry['id']]
-        for leftover in self.dest.rglob('*.copying'):
+        for leftover in self.dest.glob('*/episode_%06d.*.copying' % entry['id']):
             leftover.unlink()
         self.write_meta(remove=sums)
 
@@ -608,6 +704,7 @@ class Archiver:
 
     def run(self):
         remote = None
+        self.resume_unconfirmed(mounted_peer())
         backoff = 1
         result = 0
         while not stop:

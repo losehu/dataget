@@ -90,6 +90,23 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.manifest()
 
+    def test_delete_index_race_rechecks_review_and_never_unlinks(self):
+        snap = server.op_snapshot({})
+        files = snap['groups']['1']
+        digest = hashlib.sha256(self.file.read_bytes()).hexdigest()
+        self.patch(server, 'hashes', {(rel, tuple(sig)): digest for rel, sig in files.items()})
+        req = dict(entry=self.entry, files=files, sha={rel: digest for rel in files})
+        for outcome in (server.CatalogChanged(), {1: dict(self.entry, status='pending')}):
+            with patch.object(server, '_read_manifest', side_effect=[server.CatalogChanged(), outcome]) as read:
+                self.assertEqual(server.op_delete(req)['phase'], 'precheck')
+                self.assertEqual(read.call_count, 2)
+                self.assertTrue(self.file.exists())
+
+    def test_snapshot_retries_a_racing_publication_once(self):
+        with patch.object(server, '_version', side_effect=[1, None, 2, None, 2, None, 2, None]):
+            self.assertEqual(server.manifest(), {1: self.entry})
+            self.assertEqual(server._catalog_cache[0], (2, None))
+
     def test_pause_space_is_fresh(self):
         pacer = server.Pacer({})
         self.patch(server, 'free_bytes', Mock(side_effect=[1000, 0]))

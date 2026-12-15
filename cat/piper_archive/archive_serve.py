@@ -161,7 +161,19 @@ def _version(path):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+class CatalogChanged(ValueError):
+    """The collector published a new index while we read the previous one."""
+
+
 def manifest():
+    """Retry one concurrent publication. Never accept the old, raced snapshot."""
+    try:
+        return _read_manifest()
+    except CatalogChanged:
+        return _read_manifest()
+
+
+def _read_manifest():
     """Same committed view for listing and removal, including in-session journals."""
     global _catalog_cache
     snap, log = ROOT / 'manifest.json', ROOT / 'manifest.jsonl'
@@ -197,7 +209,7 @@ def manifest():
                 raise ValueError('snapshot/journal conflict at episode %d' % idx)
         entries = logged
     if version != (_version(snap), _version(log)):
-        raise ValueError('catalog changed during read')
+        raise CatalogChanged('catalog changed during read')
     _catalog_cache = version, entries
     return entries
 
@@ -356,7 +368,11 @@ def op_delete(req):
     if not isinstance(sha, dict) or not isinstance(files, dict) or not files:
         return refuse(error='bad delete request')
     i = entry['id']
-    live = manifest().get(i)
+    try:
+        live = manifest().get(i)
+    except (OSError, ValueError) as exc:
+        # This is before the first unlink. The client may retry a fresh snapshot.
+        return refuse(error='catalog precheck: %s' % exc, id=i)
     if live != entry or live.get('status') not in FINAL or live.get('file') not in files:
         return refuse(error='manifest entry changed or not final', id=i)
     current = groups().get(i, {})
