@@ -1,4 +1,5 @@
 """Exclusive dataset catalog. Writes run serially on the app's storage worker."""
+from contextlib import contextmanager
 import datetime
 import errno
 import fcntl
@@ -6,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -19,6 +21,8 @@ NAME = re.compile(r'episode_(\d+)(?:\.(pending|aborted|partial))?\.hdf5')
 RETAINED = ('accepted', 'retained_issues')
 RNDIS_CHUNK = 32 * 1024
 RNDIS_BYTES_PER_SECOND = 12_000_000
+REVIEW_OPEN_DELAYS = (.1, .2, .4, .8, 1.)
+SHORT_EOF = re.compile(r'truncated file:\s*eof\s*=\s*(\d+),[^)]*?stored_eof\s*=\s*(\d+)')
 
 
 def _stamp(path):
@@ -359,6 +363,45 @@ class Library:
                 and path.parent in (self.root / 'raw', self.root / 'discarded')
                 and not path.is_symlink())
 
+    @contextmanager
+    def _review_file(self, entry, source, target):
+        """Retry only a short HDF5 open, never a write, close or review commit."""
+        # Pin this directory entry for the duration of the retry. Cached lengths
+        # may grow, and SSHFS inode numbers are not stable across separate opens.
+        fd = os.open(source, getattr(os, 'O_PATH', os.O_RDONLY) | os.O_NOFOLLOW)
+        try:
+            original = os.fstat(fd)
+            if not stat.S_ISREG(original.st_mode):
+                raise RuntimeError('录制文件类型异常，已停止审查')
+            for attempt in range(len(REVIEW_OPEN_DELAYS) + 1):
+                if attempt:
+                    time.sleep(REVIEW_OPEN_DELAYS[attempt - 1])
+                    self._check_version()
+                    if (self._entry(entry['id']) is not entry or entry['status'] != 'pending'
+                            or source != self.root / entry['file']
+                            or not os.path.samestat(original, source.lstat())):
+                        raise RuntimeError('重试时待审记录已变更，未提交')
+                if source != target and os.path.lexists(target):
+                    raise FileExistsError('禁止覆盖已有数据: ' + str(target))
+                try:
+                    handle = h5py.File(source, 'r+')
+                    break
+                except OSError as error:
+                    match = SHORT_EOF.search(str(error))
+                    if not match or int(match[1]) >= int(match[2]):
+                        raise
+                    if attempt == len(REVIEW_OPEN_DELAYS):
+                        raise OSError('第 %06d 条文件长度仍不足，已保留待审：%s' %
+                                      (entry['id'], error)) from error
+                    if not attempt:
+                        print('第 %06d 条读取长度不足，后台重试：%s' % (entry['id'], error), flush=True)
+            with handle as f:
+                if not os.path.samestat(original, os.fstat(f.id.get_vfd_handle())):
+                    raise RuntimeError('打开的录制文件已替换，未提交')
+                yield f
+        finally:
+            os.close(fd)
+
     def decide(self, entry, keep):
         self._check_version()
         if self._entry(entry['id']) is not entry or entry['status'] != 'pending':
@@ -369,9 +412,7 @@ class Library:
         folder = 'raw' if keep else 'discarded'
         target = self.root / folder / ('episode_%06d.hdf5' % entry['id'])
         target.parent.mkdir(exist_ok=True)
-        if target != source and target.exists():
-            raise FileExistsError('禁止覆盖已有数据: ' + str(target))
-        with h5py.File(source, 'r+') as f:
+        with self._review_file(entry, source, target) as f:
             if int(f.attrs.get('episode_id', entry['id'])) != entry['id']:
                 raise RuntimeError('HDF5 内部编号冲突，已保留原文件')
             quality = _review_quality(f.attrs, entry.get('quality', {}))

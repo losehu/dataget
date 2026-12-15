@@ -145,6 +145,54 @@ class Recording(unittest.TestCase):
             for key in ['action', 'timestamp', 'timing/write_monotonic', 'base/command']:
                 self.assertEqual(len(f[key]), 5)
 
+    def test_review_name_appears_only_after_final_quality_write(self):
+        original = recorder.Episode._quality_report
+        for abort in (None, 'interrupted'):
+            with self.subTest(abort=abort):
+                observed = []
+                def observe(ep, *args):
+                    path = Path(ep.path)
+                    before = sorted(path.parent.glob('*.hdf5'))
+                    original(ep, *args)
+                    observed.append((before, path, path.stat().st_size, ep.done.is_set()))
+                with patch.object(recorder.Episode, '_quality_report', observe):
+                    ep = self.record(abort=abort, quality_only=bool(abort))
+                (before, partial, length, done), = observed
+                self.assertEqual(before, [partial])
+                self.assertFalse(done)
+                self.assertEqual(partial.name, 'episode_000003.partial.hdf5')
+                self.assertFalse(partial.exists())
+                self.assertTrue(ep.path.endswith('.aborted.hdf5' if abort else '.pending.hdf5'))
+                self.assertEqual(Path(ep.path).stat().st_size, length)
+                with recorder.h5py.File(ep.path, 'r') as f:
+                    self.assertEqual(f.attrs['episode_id'], 3)
+                    self.assertTrue(f.attrs['quality_checked'])
+                    self.assertEqual(json.loads(f.attrs['quality_json']), ep.quality)
+
+    def test_incomplete_quality_write_does_not_publish(self):
+        with patch.object(recorder, 'inspect_quality', side_effect=OSError('read failed')):
+            ep = self.record()
+        self.assertTrue(ep.done.is_set())
+        self.assertTrue(ep.path.endswith('.partial.hdf5'))
+        self.assertTrue(Path(ep.path).exists())
+        self.assertFalse(ep.quality['quality_checked'])
+        self.assertIn('read failed', ep.error)
+        self.control.request_stop.assert_called_once()
+
+    def test_late_collision_preserves_both_files(self):
+        original = recorder.Episode._quality_report
+        def publish_other(ep, *args):
+            original(ep, *args)
+            Path(ep.path).with_name('episode_000003.pending.hdf5').write_bytes(b'existing')
+        with patch.object(recorder.Episode, '_quality_report', publish_other):
+            ep = self.record()
+        self.assertTrue(ep.done.is_set())
+        self.assertTrue(ep.path.endswith('.partial.hdf5'))
+        self.assertEqual(Path(ep.path).with_name('episode_000003.pending.hdf5').read_bytes(), b'existing')
+        self.assertTrue(Path(ep.path).exists())
+        self.assertTrue(ep.quality['fatal_error'])
+        self.control.request_stop.assert_called_once()
+
     def test_encoding_error_aborts_only_the_episode(self):
         for phase in ('start', 'append', 'drain', 'finish'):
             with self.subTest(phase=phase):

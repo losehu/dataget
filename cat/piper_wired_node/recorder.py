@@ -493,6 +493,8 @@ class Episode:
                 started_wall = requested_wall + datetime.timedelta(seconds=elapsed)
             with h5py.File(partial, 'x') as f, ExitStack() as outputs:
                 created = True
+                if self.episode_id is not None:
+                    f.attrs['episode_id'] = self.episode_id
                 f.attrs['quality_checked'] = False
                 f.attrs['image_action_export_limit_ms'] = self.cfg.get('max_image_action_skew_ms', 20)
                 f.attrs['control_sample_age_limit_s'] = CONTROL_SAMPLE_MAX_AGE
@@ -706,11 +708,10 @@ class Episode:
                 f.attrs['complete'] = not self.discard_requested
                 _sync_episode_file(f, self.cfg)
             target = root / (name + ('.hdf5' if self.diagnostic else '.pending.hdf5'))
-            if target.exists():
+            if os.path.lexists(target):
                 raise FileExistsError(str(target))
-            partial.rename(target)
-            self.path = str(target)
         except Exception as e:
+            target = None
             self.error = str(e) or type(e).__name__
             self.quality_only = isinstance(e, QualityAbort)
             if self.abort_reason:
@@ -729,20 +730,36 @@ class Episode:
                         f.attrs['operator_discarded'] = self.discard_requested
                         f.attrs['camera_pairing_dropped_json'] = json.dumps(pairer.dropped)
                     target = root / (name + '.aborted.hdf5')
-                    if target.exists():
+                    if os.path.lexists(target):
                         raise FileExistsError(str(target))
-                    partial.rename(target)
-                    self.path = str(target)
                 except Exception as cleanup:
+                    target = None
                     self.error += '；保存中止记录失败：' + (str(cleanup) or type(cleanup).__name__)
                     self.quality_only = False
             if self.controller and not self.quality_only and not stop_relayed:
                 self.controller.request_stop('记录失败: ' + self.error)
-        finally:
-            if created:
-                self._quality_report(skipped, first_anchor_delay, camera_end)
-            else:
-                self.quality = {'issues': [self.error], 'fatal_error': self.error}
+        if not created:
+            self.quality = {'issues': [self.error], 'fatal_error': self.error}
+            return
+        # Quality attributes can extend the HDF5 file. Keep them private under
+        # .partial until the last writer has flushed, fsynced and closed it.
+        # Otherwise an ARM SSHFS directory scan can cache the earlier EOF.
+        self._quality_report(skipped, first_anchor_delay, camera_end)
+        if target is None or not self.quality.get('quality_checked'):
+            return
+        try:
+            if os.path.lexists(target):
+                raise FileExistsError(str(target))
+            partial.rename(target)
+            self.path = str(target)
+        except OSError as exc:
+            problem = '发布录制文件失败，已保留临时文件：' + str(exc)
+            self.error = (self.error + '；' if self.error else '') + problem
+            self.quality_only = False
+            self.quality['issues'].append(problem)
+            self.quality.update(quality_only=False, fatal_error=self.error)
+            if self.controller and not stop_relayed:
+                self.controller.request_stop(problem)
 
     def _quality_report(self, skipped, first_anchor_delay, camera_end=None):
         try:
