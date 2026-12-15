@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from deploy import layout
+from deploy.tests.test_devices import lan_plan
 
 
 def public_key(byte):
@@ -29,6 +30,13 @@ def pair():
                 rndis=dict(name='enx01', serial='NEW-USB', speed_mbps=5000),
                 cameras=cameras, assignments=assignments, base=False, pair_id='1a2b3c4d5e6f7a8b',
                 storage_pub=public_key(1), archive_pub=public_key(2))
+
+
+def lan_pair():
+    p = pair()
+    p.pop('rndis')
+    p.update(connection_profile='ethernet', ethernet=lan_plan()['ethernet'])
+    return p
 
 
 class LayoutTests(unittest.TestCase):
@@ -193,6 +201,40 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(rotated.count(self.plan['archive_pub']), 1)
         with self.assertRaises(ValueError):
             layout.authorized(first, dict(self.plan, archive_pub=public_key(4) + '\nother'))
+
+    def test_ethernet_does_not_enable_usb_or_reuse_an_old_port(self):
+        self.plan = lan_pair()
+        for role, endpoint, peer, iface, folder in (
+                ('arm','192.168.1.1','192.168.1.3','enp3s0',layout.SHARED),
+                ('cat','192.168.1.3','192.168.1.1','eth0',layout.NODE)):
+            out = self.render(role)
+            cfg = out[layout.APP[role]+'/config.json'][0]
+            self.assertEqual(cfg['connection_profile'], 'ethernet')
+            net = out[folder+'/network.json'][0]
+            self.assertEqual((net['local_ip'], net['peer_ip'], net['interface']), (endpoint,peer,iface))
+            self.assertNotIn('listen_profiles', net)
+            self.assertNotIn('rndis_serial', net)
+            self.assertNotIn('eth1', json.dumps(net))
+            system = {path:(text,mode) for path,text,mode in layout.system(role, self.plan)}
+            self.assertNotIn('/etc/init.d/.usb_config', system)
+            self.assertFalse(any(path.endswith('.nmconnection') or 'rndis' in path for path in system))
+            if role == 'arm':
+                self.assertEqual(system['/etc/piper-cat/storage_transport'], ('ethernet\n',0o600))
+                sudoers = 'arm-team ALL=(root) NOPASSWD: /usr/local/sbin/piper-cat-storage-transport ethernet\n'
+                self.assertEqual(system['/etc/sudoers.d/piper-storage'], (sudoers,0o440))
+                self.assertIn("'ethernet': ('192.168.1.1', '192.168.1.3')",
+                              system['/usr/local/sbin/piper-cat-storage-launch'][0])
+
+    def test_switching_profiles_restricts_archive_and_storage_to_one_source(self):
+        other = layout.authorized('', dict(self.plan, pair_id='0102030405060708',
+                                           storage_pub=public_key(5), archive_pub=public_key(6)))
+        current = layout.authorized(other, self.plan)
+        eth = layout.authorized(current, lan_pair())
+        self.assertTrue(eth.startswith(other))
+        self.assertEqual(eth[len(other):].count('restrict,from="192.168.1.1",command='), 2)
+        self.assertNotIn('192.168.56.100', eth[len(other):])
+        self.assertEqual(layout.authorized(eth, lan_pair()), eth)
+        self.assertEqual(layout.authorized(eth, self.plan), current)
 
     def test_invalid_installation_targets(self):
         for user, home in [('root', '/home/root'), ('arm', '/tmp/arm'), ('bad user', '/home/bad user')]:

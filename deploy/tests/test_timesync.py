@@ -2,6 +2,8 @@
 import base64
 from contextlib import nullcontext
 import fcntl
+import hashlib
+import hmac
 import json
 from pathlib import Path
 import socket
@@ -19,6 +21,110 @@ NONCE = b'n' * 16
 ARM_PEER = (sync.ARM, sync.PORT)
 CAT_PEER = (sync.CAT, 42000)
 SECRET = b'x' * 32
+ETHERNET = dict(connection_profile='ethernet',
+                arm_user='operator', arm_home='/home/operator',
+                cat_user='board', cat_home='/home/board',
+                ethernet=dict(arm=dict(name='enp128s31f6'), cat=dict(name='eth0')))
+
+
+class StockNtpTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.path = lambda *parts: root / Path(*parts).relative_to('/')
+        fake = patch.object(sync, 'Path', self.path)
+        fake.start()
+        self.addCleanup(fake.stop)
+        self.stock = ''.join(f'pool {i}.debian.pool.ntp.org iburst\n' for i in range(4))
+        for name, value in [('/etc/os-release', 'ID=debian\nVERSION_ID="11"\n'),
+                            ('/etc/ntp.conf', '# Debian\n' + self.stock),
+                            ('/etc/default/ntp', "NTPD_OPTS='-g'\n"),
+                            ('/proc/1009/cmdline', '\0'.join(['/usr/sbin/ntpd','-p','/var/run/ntpd.pid',
+                                                            '-g','-u','105:109','']))]:
+            path = self.path(name)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(value)
+        self.show = ('systemctl', 'show', 'ntp.service', '--all', '-p',
+                     'LoadState,ActiveState,UnitFileState,FragmentPath,DropInPaths,NeedDaemonReload,MainPID')
+        self.conf = ('dpkg-query', '-W', '-f=${Conffiles}', 'ntp')
+        self.replies = {
+            self.show: 'MainPID=1009\nLoadState=loaded\nActiveState=active\nUnitFileState=enabled\n'
+                       'FragmentPath=/lib/systemd/system/ntp.service\nDropInPaths=\nNeedDaemonReload=no',
+            ('dpkg-query', '-W', '-f=${Status}', 'ntp'): 'install ok installed',
+            ('dpkg', '--verify', 'ntp'): '',
+            ('ip', '-j', '-4', 'route', 'show', 'table', 'all', 'default'): '[]',
+            ('ip', '-j', '-6', 'route', 'show', 'table', 'all', 'default'): '[]',
+            ('timedatectl', 'show', '-p', 'NTPSynchronized', '--value'): 'no',
+        }
+        self.make_manifest()
+
+    def make_manifest(self):
+        self.replies[self.conf] = '\n'.join(' ' + name + ' ' + hashlib.md5(
+            self.path(name).read_bytes(), usedforsecurity=False).hexdigest()
+            for name in ('/etc/default/ntp', '/etc/ntp.conf'))
+
+    def run_read_only(self, *args):
+        self.assertIn(args, self.replies)
+        return self.replies[args]
+
+    def test_stock_config_only_if_both_families_offline_and_unsynchronized(self):
+        self.assertTrue(sync.stock_offline_ntp(self.run_read_only))
+        for cmd, original in list(self.replies.items()):
+            bad = ['']
+            if cmd[0] == 'systemctl':
+                bad += [original.replace(a, b) for a, b in [
+                    ('active', 'inactive'), ('enabled', 'disabled'), ('MainPID=1009', 'MainPID=0'),
+                    ('/lib/systemd', '/etc/systemd'), ('DropInPaths=', 'DropInPaths=/etc/custom.conf'),
+                    ('NeedDaemonReload=no', 'NeedDaemonReload=yes')]]
+            if cmd[0] == 'ip':
+                bad += ['[{"dst":"default","dev":"eth0"}]', '{}', 'not json']
+            if cmd[0] == 'timedatectl':
+                bad += ['yes', 'unknown']
+            if cmd[0] == 'dpkg':
+                bad += ['??5??????   /lib/systemd/system/ntp.service']
+            if cmd == self.conf:
+                bad += [original.splitlines()[0], original + ' obsolete', original + '\n' + original]
+            for value in bad:
+                if value != original:
+                    with self.subTest(cmd=cmd, value=value), patch.dict(self.replies, {cmd: value}):
+                        self.assertFalse(sync.stock_offline_ntp(self.run_read_only))
+        self.assertFalse(sync.stock_offline_ntp(Mock(side_effect=RuntimeError('unit query failed'))))
+
+    def test_modified_config_or_package_with_custom_upstreams_is_preserved(self):
+        for name in ('/etc/ntp.conf', '/etc/default/ntp'):
+            path = self.path(name)
+            previous = path.read_bytes()
+            path.write_bytes(previous + b'# administrator edit\n')
+            self.assertFalse(sync.stock_offline_ntp(self.run_read_only))
+            path.write_bytes(previous)
+        for name, extra in [('/etc/ntp.conf', 'server local.example iburst'),
+                            ('/etc/ntp.conf', 'includefile /etc/custom'),
+                            ('/etc/default/ntp', "NTPD_OPTS='-c /run/custom'")]:
+            with self.subTest(extra=extra):
+                path = self.path(name)
+                previous = path.read_text()
+                path.write_text(previous + extra + '\n')
+                self.assertFalse(sync.stock_offline_ntp(self.run_read_only))
+                self.make_manifest()
+                self.assertFalse(sync.stock_offline_ntp(self.run_read_only))
+                path.write_text(previous)
+                self.make_manifest()
+        self.path('/etc/default/ntp').unlink()
+        self.assertFalse(sync.stock_offline_ntp(self.run_read_only))
+
+    def test_other_distro_missing_process_or_dhcp_override_is_preserved(self):
+        release = self.path('/etc/os-release')
+        original = release.read_text()
+        for distro in ('ID=debian\nVERSION_ID="12"', 'ID=ubuntu\nVERSION_ID="11"', ''):
+            release.write_text(distro)
+            self.assertFalse(sync.stock_offline_ntp(self.run_read_only))
+        release.write_text(original)
+        cmdline = self.path('/proc/1009/cmdline')
+        cmdline.write_bytes(cmdline.read_bytes() + b'-c\0/run/ntp.conf.dhcp\0')
+        self.assertFalse(sync.stock_offline_ntp(self.run_read_only))
+        cmdline.unlink()
+        self.assertFalse(sync.stock_offline_ntp(self.run_read_only))
 
 
 class TimeTests(unittest.TestCase):
@@ -71,6 +177,81 @@ class TimeTests(unittest.TestCase):
                 self.assertIn('OnUnitInactiveSec=30s', timer)
                 self.assertNotIn('OnCalendar', timer)
         self.assertEqual(keys[0], keys[1])
+        self.assertEqual(keys[0], hmac.digest(SECRET, b'piper/usb-rndis/utc-time/v1', 'sha256'))
+
+    def test_ethernet_services_start_standalone_with_paired_endpoints(self):
+        keys = []
+        for role, dev, peer, unit in [('arm', 'enp128s31f6', '192.168.1.3', sync.SERVER_UNIT),
+                                     ('cat', 'eth0', '192.168.1.1', sync.CLIENT_UNIT)]:
+            files = {p: value for p, value, mode in sync.files(role, ETHERNET, link=SECRET)}
+            keys.append(files[sync.KEY_PATH])
+            self.assertEqual(files[sync.PROGRAM], Path(sync.__file__).read_text())
+            service = files['/etc/systemd/system/' + unit]
+            self.assertIn('IPAddressDeny=any\nIPAddressAllow=' + peer + '/32\n', service)
+            self.assertNotIn('192.168.56.', service)
+            self.assertNotIn('CAP_NET_RAW', service)
+            start, = [line for line in service.splitlines() if line.startswith('ExecStart=')]
+            argv = start.split()[4:]
+            home = ETHERNET[role + '_home']
+            self.assertEqual(argv, [sync.PROGRAM, role, home, 'ethernet', dev])
+            (self.home/'clock.key').write_bytes(keys[-1])
+            with patch.object(sync.sys, 'argv', argv), \
+                    patch.dict(sync.os.environ, CREDENTIALS_DIRECTORY=str(self.home)), \
+                    patch.object(sync, 'serve') as serve, patch('builtins.print'), \
+                    patch.object(sync, 'align', return_value=sync.OK) as align:
+                if role == 'arm':
+                    sync.main()
+                    serve.assert_called_once_with(Path(home), keys[-1], 'ethernet', dev)
+                    align.assert_not_called()
+                else:
+                    self.sock.side_effect = [nullcontext(Mock())]
+                    self.assertEqual(sync.main(), sync.OK)
+                    client = align.call_args.args[0]
+                    self.assertEqual((client.dev, client.peer, client.key), (dev, peer, keys[-1]))
+        self.assertEqual(keys[0], keys[1])
+        self.assertNotEqual(keys[0], hmac.digest(SECRET, b'piper/usb-rndis/utc-time/v1', 'sha256'))
+
+    def test_no_unvalidated_device_or_fallback_on_bad_plan(self):
+        for dev in ('', None, 1, 'lo', 'usb0', 'piperusb0', 'a'*16, '-x', 'a/b', 'a b',
+                    '%i', '$(id)', 'eth0\nExecStart=/bin/true'):
+            plan = dict(ETHERNET, ethernet={'cat': {'name': dev}})
+            with self.subTest(dev=dev), self.assertRaises(ValueError):
+                sync.files('cat', plan, link=SECRET)
+            with self.assertRaises(ValueError):
+                sync.Link(Mock(), 'cat', SECRET, 'ethernet', dev)
+        for invalid in (dict(ETHERNET, ethernet={}), dict(ETHERNET, connection_profile='wifi')):
+            with self.assertRaises(ValueError):
+                sync.files('arm', invalid, link=SECRET)
+
+    def test_ethernet_packets_require_selected_device_address_and_server_port(self):
+        self.mock(socket, 'if_nametoindex', side_effect={'enp128s31f6': 2, 'eth0': 3}.__getitem__)
+        a, c = Mock(), Mock()
+        server = sync.Link(a, 'arm', SECRET, 'ethernet', 'enp128s31f6')
+        client = sync.Link(c, 'cat', SECRET, 'ethernet', 'eth0')
+        source, dest = ('192.168.1.1', sync.PORT), ('192.168.1.3', 30000)
+        a.bind.assert_called_once_with(source)
+        c.bind.assert_called_once_with((dest[0], 0))
+        server.send(dest, sync.OFFER, NONCE, TOKEN, ARM)
+        packets, ancillary, _, peer = a.sendmsg.call_args.args
+        self.assertEqual(peer, dest)
+        self.assertEqual(sync.IFACE.unpack(ancillary[0][2])[:2], (2, socket.inet_aton(source[0])))
+
+        def incoming(ip=dest[0], index=3, peer=source):
+            info = sync.IFACE.pack(index, bytes(4), socket.inet_aton(ip))
+            return packets[0], [(socket.IPPROTO_IP, sync.PKTINFO, info)], 0, peer
+
+        c.recvmsg.side_effect = [incoming(index=4), incoming(ip=sync.CAT), incoming(peer=ARM_PEER),
+                                 incoming(peer=(source[0], 30001)), incoming()]
+        with patch.object(sync.time, 'monotonic_ns', side_effect=[0, 2_000_000]), \
+                patch.object(sync.time, 'time_ns', side_effect=[LOCAL, LOCAL + 2_000_000]):
+            self.assertEqual(sync.sample(client, NONCE)[0], sync.OK)
+        self.assertEqual(c.recvmsg.call_count, 5)
+        _, ancillary, _, peer = c.sendmsg.call_args.args
+        self.assertEqual(peer, source)
+        self.assertEqual(sync.IFACE.unpack(ancillary[0][2])[:2], (3, socket.inet_aton(dest[0])))
+        with self.assertRaises(ValueError):
+            client.send(ARM_PEER, sync.PROBE, NONCE)
+        self.set_clock.assert_not_called()
 
     def test_wire_auth_incoming_nic_and_egress_binding(self):
         self.mock(socket, 'if_nametoindex', side_effect={'piperusb0': 4, 'usb0': 6}.__getitem__)
@@ -116,9 +297,10 @@ class TimeTests(unittest.TestCase):
 
     def simulate(self, *, stamp=ARM, second=ARM, rtt=0, ntp=sync.OK, idle=True,
                  kind=sync.STAMP, echo=NONCE, token=TOKEN, after=None):
-        self.link = Mock()
-        self.link.receive.side_effect = [(ARM_PEER, sync.OFFER, NONCE, TOKEN, stamp),
-                                         (ARM_PEER, kind, echo, token, second)]
+        self.link = Mock(peer=sync.ETH_ARM)
+        peer = (self.link.peer, sync.PORT)
+        self.link.receive.side_effect = [(peer, sync.OFFER, NONCE, TOKEN, stamp),
+                                         (peer, kind, echo, token, second)]
         with patch('builtins.print'), patch.object(sync, 'ntp_gate', return_value=ntp), \
                 patch.object(sync, 'idle', return_value=nullcontext(idle)), \
                 patch.object(sync.time, 'monotonic_ns', side_effect=[0, rtt, 2*rtt, 3*rtt, 3*rtt]), \
@@ -133,6 +315,8 @@ class TimeTests(unittest.TestCase):
         self.assertEqual(code, sync.SET)
         self.set_clock.assert_called_once_with(sync.time.CLOCK_REALTIME, ARM + 6*ms)
         self.assertEqual(self.link.send.call_args.args[1], sync.DONE)
+        self.assertEqual([call.args[0] for call in self.link.send.call_args_list],
+                         [(sync.ETH_ARM, sync.PORT)] * 3)
 
     def test_defer_without_writing(self):
         for expected, kwargs in [

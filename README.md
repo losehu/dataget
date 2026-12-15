@@ -10,13 +10,16 @@
 
 已有离线包时运行 `./install.sh --offline-dir /media/usb/piper-deps`，把示例路径换成离线包父目录的绝对路径。
 
-Cat 可用 RK3588 LubanCat 厂商版 Ubuntu 22.04，或 Debian 11 搭配 DCXIN。两端需要有 sudo 权限的普通账户，Cat 需要开启 SSH。已有 USB RNDIS 可直接登录。新板没有 IP 时，将网线从 ARM 空闲网口直连 Cat，在助手选择「临时管理网口」，由 ARM 自动分配管理地址。采集仍走 USB 3 RNDIS，需协商到至少 5000 Mbps。
+Cat 可用 RK3588 LubanCat 厂商版 Ubuntu 22.04，或 Debian 11 搭配 DCXIN。两端需要有 sudo 权限的普通账户，Cat 需要开启 SSH。
 
-助手按实际序列号配对，在实时预览中选择相机视角。安装过程不启动跟随。手动启动跟随时仍有原来的基础回位。远程终端部署三路 DCXIN 可运行 `./install.sh --headless --help`，见[无图形桌面安装](deploy/README.md#ssh-install)。
+- 使用**千兆网线**时，将 ARM 的空闲物理网口直连 Cat，在「采集链路」选择「千兆网线」，在「采集网口」确认所接网卡显示 1000 Mbps。初装自动配置 ARM `192.168.1.1/24`、Cat `192.168.1.3/24`，原网线重装复用已配对的网口。保留 Wi-Fi 默认路由。请勿选择承担上网路由或已有其他用途的网口，确保现有网络不占用该网段。
+- 新机默认使用 **USB RNDIS**，用 USB 3 数据线连接 Cat 的 OTG 口，协商速率须达到 5000 Mbps。新板无 IP 时，可通过「临时管理网口」自动分配管理地址。
 
-已有 USB 开门版可用 `./install.sh --supplement` 单独补齐 X1W 底盘手柄采集、ARM 的完全抢占配置、ARM 到 Cat 的 UTC 对时。首次或更换工控机时打开「工控机设置」。全新设备选「完整安装」。请先退出采集，等归档完成。
+助手按 USB-CAN 序列号和网卡身份配对，在实时预览中选择相机视角。安装过程不启动跟随。手动启动跟随时仍有原来的基础回位。远程终端部署三路 DCXIN 可运行 `./install.sh --headless --help`。网线采集用 `--ethernet enp2s0` 指定实际网口，与 USB 模式的管理选项 `--direct`、`--host` 互斥。见[无图形桌面安装](deploy/README.md#ssh-install)。
 
-开门版支持 DCXIN USB 3 摄像头的原生 MJPEG。默认 1280×720、30 fps，USB RNDIS 三路录制由 LubanCat 直接硬编 H.265。相机给出的 USB 序列号可能相同，首次部署按物理端口绑定。日常需要换视角时，停止跟随和录制，点击采集窗口中的「相机视角」，对照实时画面调整视角和旋转，点击「保存并应用」。设置保存在 ARM 本地，下一次连接自动使用。
+已配对的开门版可用 `./install.sh --supplement` 单独补齐 X1W 底盘手柄采集、ARM 的完全抢占配置和 ARM 到 Cat 的 UTC 对时。首次或更换工控机时打开「工控机设置」。新设备或更换采集链路选「完整安装」。请先退出采集，等归档完成。
+
+开门版支持 DCXIN USB 3 摄像头的原生 MJPEG。默认 1280×720、30 fps，两种采集链路均支持 LubanCat 三路硬编 H.265。相机给出的 USB 序列号可能相同，首次部署按物理端口绑定。日常需要换视角时，停止跟随和录制，点击采集窗口中的「相机视角」，对照实时画面调整视角和旋转，点击「保存并应用」。设置保存在 ARM 本地，下一次连接自动使用。
 
 **先读 [部署与回退说明](deploy/README.md) 和 [离线依赖说明](deploy/OFFLINE.md)。** 下文保留原设备的架构、手工部署资料与实测记录。USB RNDIS 和 CAN 序列号规则已改为模板，**不要把模板直接复制到系统目录**。全新硬件仍需现场验收。
 
@@ -29,10 +32,10 @@ ARM 主机 (x86_64, Ubuntu 24.04/6.8)        LubanCat (RK3588, Ubuntu 22.04, 6.1
 ├─ can0 主臂 (gs_usb)                      ├─ v4l2_capture       DCXIN 相机原生 MJPEG
 ├─ /mnt/piper_cat (sshfs) ← 审核索引       ├─ recorder.py        MPP 硬编 → HDF5 / eMMC
 └─ piperusb0 192.168.56.100 ── USB ──→     └─ usb0 192.168.56.1 (dwc3 gadget, RNDIS)
-                              或网线 ──→      eth1 192.168.1.3  (ARM 侧 eno1 192.168.1.1)
+   专用网口 192.168.1.1 ──── 或网线 ──→       专用网口 192.168.1.3
 ```
 
-部署助手使用 `usb_rndis`。保留的千兆网线采集模式需要另行绑定两端的直连网卡，程序不会自动切换链路。图中的网口名为原机示例。
+助手将选定的 `usb_rndis` 或 `ethernet` 写到两端。控制、预览、挂载、归档及对时使用同一条专用链路，不自动切换。
 
 ## 仓库目录
 
@@ -101,7 +104,7 @@ chmod 600 link.key
 |---|---|---|
 | `storage_key` | 挂 LubanCat 数据目录用的 SSH 私钥 | `ssh-keygen -t ed25519 -f storage_key -N ""`，公钥追加到 Cat 的 `~cat/.ssh/authorized_keys` |
 | `storage_known_hosts` | 对应的 LubanCat 主机公钥 | 通过 Cat 本机核对主机指纹后登记 |
-| `storage_transport` | 当前链路（`ethernet` / `usb_rndis`） | 助手写入 `usb_rndis`，缺少此文件会回落到 `ethernet` |
+| `storage_transport` | 当前链路（`ethernet` / `usb_rndis`） | 助手写入选定的采集链路，旧版缺少此文件时挂载工具默认读取 `ethernet` |
 
 ## 3. 构建产物（可重建，所以不入库）
 
@@ -132,24 +135,13 @@ sudo apt install python3-numpy python3-pil python3-msgpack \
 
 ## 2. 网络：USB gadget 与网线
 
-USB 侧 `usb0` 由 Rockchip 自带的 `usbdevice.service` 创建，模式取决于
-`/etc/init.d/.usb_config`，内容必须是 `usb_rndis_en`（仓库里有一份）。
-两个固定 IP 用 NetworkManager keyfile 配置：
+千兆网线模式由部署助手识别直连 Cat 网口，核对双方 MAC 地址和 SSH 指纹，再配置 NetworkManager。Cat 端可用 `ip route get 192.168.1.1` 检查实际网口与源地址 `192.168.1.3`。旧模板的 `eth1` 不适用于所有机器。
 
-```sh
-sudo cp cat/system-config/etc/init.d/.usb_config /etc/init.d/.usb_config
-sudo cp "cat/system-config/etc/NetworkManager/system-connections/Piper ARM Ethernet.nmconnection" \
-        "cat/system-config/etc/NetworkManager/system-connections/Piper ARM USB RNDIS.nmconnection" \
-        /etc/NetworkManager/system-connections/
-sudo chmod 600 "/etc/NetworkManager/system-connections/Piper ARM Ethernet.nmconnection" \
-               "/etc/NetworkManager/system-connections/Piper ARM USB RNDIS.nmconnection"
-sudo systemctl restart NetworkManager
-```
+USB RNDIS 模式下，Rockchip 的 `usbdevice.service` 根据 `/etc/init.d/.usb_config` 中的 `usb_rndis_en` 创建 `usb0`。助手只为所选链路生成配置，NetworkManager 连接文件权限为 `600`。
 
-`chmod 600` 不能省，NetworkManager 会拒绝读权限过宽的 keyfile。网口名不一样时改
-`interface-name=`（eth1 / usb0），IP 要和 `transport_profiles.py` 里的一致。
+## 3. D435i 专用的 `piper_uvc` 驱动
 
-## 3. `piper_uvc`：加深 USB 接收队列的 UVC 驱动（必需）
+DCXIN 使用系统 `uvcvideo`，可跳过本节。
 
 `piper-cat-video.service.d/80-require-patched-uvc.conf` 设了 `PIPER_RGB_DRIVER=piper_uvc`，
 `wired_video_node.factory_identities()` 要等三台相机的 `:1.3`（RGB）接口都绑到这个驱动才继续，
@@ -226,9 +218,9 @@ sudo reboot        # system.conf.d 的 CPUAffinity 要重启后才对所有进�
 | 文件 | 作用 |
 |---|---|
 | `piper-cat-node.service` + `90-control-cores.conf` | 控制端点；主进程独占 CPU2 并由 `piper-cat-node-rt` 设成 SCHED_FIFO 40，看门狗子进程放 CPU3 |
-| `piper-cat-video.service` + 三个 drop-in | 相机服务；固定在 A76 大核 `CPUAffinity=4 5 6 7`，`LimitMEMLOCK=infinity`，要求 `piper_uvc` |
+| `piper-cat-video.service` 和附加配置 | 相机服务固定在 A76 大核 `CPUAffinity=4 5 6 7`，`LimitMEMLOCK=infinity`。D435i 要求 `piper_uvc`，DCXIN 使用 `uvcvideo` |
 | `piper-cat-camera-irq.service` | 相机 xHCI 中断固定到 CPU6 |
-| `piper-cat-net-irq.service` | dwc3 中断移到 CPU3、mmc0 移到 CPU1、unbound workqueue cpumask 设为 `f3` |
+| `piper-cat-net-irq.service` | 所选千兆网口或 USB 控制器 dwc3 的中断移到 CPU3，mmc0 移到 CPU1，unbound workqueue cpumask 设为 `f3` |
 | `system.conf.d/90-piper-control-cpu.conf` | systemd 默认 `CPUAffinity=0 1 3-7`，把其余进程挡在 CPU2 之外 |
 | `sysctl.d/90-piper-capture.conf` | `vm.swappiness=10`、`vm.min_free_kbytes=65536`、`vm.watermark_scale_factor=100` |
 | `piper-cat-rgb-uvc.service` | 加载 `piper_uvc.ko` 并重绑三个 RGB 接口 |
@@ -262,7 +254,9 @@ python3.10 -m venv ~/piper_teleop_cat/.venv-py310
 
 ## 2. 网络
 
-`70-piper-cat-rndis.rules` 中的 `__RNDIS_SERIAL__` 由部署助手根据本机识别的 LubanCat USB gadget 序列号填入。生成的规则将对应网口命名为 `piperusb0`，ARM 的共享 `network.json` 同时记录 `rndis_serial`。换板后重新配对，不要沿用旧机规则。
+千兆网线模式下，ARM 的共享 `network.json` 记录直连网口名和双方 MAC 地址，用 `ip route get 192.168.1.3` 检查源地址是否为 `192.168.1.1`。
+
+USB RNDIS 模式下，部署助手根据 LubanCat USB gadget 序列号填入 `70-piper-cat-rndis.rules` 中的 `__RNDIS_SERIAL__`。生成的规则将对应网口命名为 `piperusb0`，共享 `network.json` 同时记录 `rndis_serial`。换板后重新配对，不要沿用旧机规则。
 
 可在 ARM 上只读核对检测到的设备和实际生效的规则。
 
@@ -272,7 +266,7 @@ cat /etc/udev/rules.d/70-piper-cat-rndis.rules
 ip -4 addr show piperusb0
 ```
 
-临时 SSH 管理网线不会自动成为采集链路。保留的千兆直连模式使用绑定的网口名和 MAC 地址。
+仅在部署助手中明确选择「千兆网线」时才会配置网线采集。
 
 ## 3. 程序目录
 
@@ -295,7 +289,7 @@ MIT 参数来自 `mit_assist.json` 和 `mit_assist_filtered.json`，边录边传
 历史待审可用「待审」按钮继续处理。未登记的文件不自动分配新编号。
 
 录制队列溢出、样本缺失和配对超时会写入质检报告。纯录制质量问题不主动停跟随，真实控制断链和硬件故障仍触发保护。
-USB RNDIS 按图像与动作发送时刻之差测量样本年龄，记录在 `timing/control_sample_age`，控制周期开始到发送的间隔另记在 `timing/control_command_ack_lag`。
+两种采集链路均按图像与动作发送时刻之差测量样本年龄，记录在 `timing/control_sample_age`，控制周期开始到发送的间隔另记在 `timing/control_command_ack_lag`。
 默认超过 20 ms 的数据不能用于训练导出，超过 50 ms 中止当前有线录制。开始录制最多等 2 秒匹配实时样本。
 MIT 在线调参重新检查接管误差，反馈过期触发保护。遥测记录本周期实际发送的量化力矩和发送时间。
 
@@ -305,7 +299,7 @@ MIT 在线调参重新检查接管误差，反馈过期触发保护。遥测记�
 
 本分支每次提交后原子更新 `manifest.json`，归档可以直接读取。启动时遇到兼容的 `manifest.jsonl` 会先合并再保留带时间戳的日志备份。发现快照和日志冲突时拒绝覆盖。
 
-USB RNDIS 的共享挂载上，ARM 后台按 32 KiB 分块提交大索引，块间按 12 MB/s 留出间隔，避免大块连续写入与控制报文争用链路。2.43 MB 索引每次提交会增加约 0.20 秒等待，实际准备时间还取决于 SSHFS 与存储。等界面显示正在录制再开始动作。相机数据、质检文件和普通以太网索引不走这项限速。
+USB RNDIS 和千兆网线的共享挂载上，ARM 后台按 32 KiB 分块提交大索引，块间按 12 MB/s 留出间隔，避免大块连续写入与控制报文争用链路。2.43 MB 索引每次提交会增加约 0.20 秒等待，实际准备时间还取决于 SSHFS 与存储。等界面显示正在录制再开始动作。相机数据和质检文件不走这项限速。
 
 Cat 看门狗仍每 5 ms 检查。健康轮询先只读检查，临近截止、读状态耗时过长或疑似异常时加锁复核，锁停和指令发送仍互斥。控制指令获取锁后按原 25 ms 时限检查。查看 Cat 的 `control_time_rejected` 日志时，`receive_to_lock_ms` 为接收函数返回至请求锁的耗时，`lock_wait_ms` 为请求锁至取到锁后读时钟的耗时，两段都可能包含调度等待。离线回归测试在 `cat/piper_wired_node` 目录运行 `python3 -m unittest test_control_wait_offline`。
 
@@ -398,19 +392,22 @@ chmod +x ~/桌面/*.desktop
 
 # 五、装完必须逐项核对
 
-少装一个单元**不会有任何报错**，所以这一步不能省。两台都跑一遍，每条都要对上。
+按实际采集链路和相机型号检查对应单元。网线模式下核对直连路由，USB 模式下核对 RNDIS 地址。
 
 ## LubanCat
 
 ```sh
-systemctl is-active piper-cat-camera-irq piper-cat-net-irq piper-cat-node \
-                    piper-cat-video piper-cat-rgb-uvc
-grep -E "dwc3|mmc0|xhci" /proc/interrupts                      # 计数分别落在 CPU3 / CPU1 / CPU6
+systemctl is-active piper-cat-camera-irq piper-cat-net-irq piper-cat-node piper-cat-video
+journalctl -u piper-cat-net-irq -b -n 12 --no-pager
 chrt -p $(systemctl show -p MainPID --value piper-cat-node)    # SCHED_FIFO 40
 journalctl -u piper-cat-video -b | grep "memory locked"
+ip -4 route get 192.168.1.1                                  # 千兆网线应显示 src 192.168.1.3
+ip -4 addr show usb0                                          # 仅 USB RNDIS，192.168.56.1/24
+
+# 仅 D435i
+systemctl is-active piper-cat-rgb-uvc
 journalctl -u piper-cat-video -b | grep -o 'output=jpeg95-rk3588-hardware' | head -1  # 必须有
 lsusb -t | grep -c piper_uvc                                   # 三路 RGB 都绑上了，应 ≥ 3
-ip -4 addr show usb0                                           # 192.168.56.1/24
 ```
 
 `V4L2 capture started` 后面跟着 8 条 `Rejected frame ... bytes=0` 是**正常的**：那是启动时
@@ -423,7 +420,8 @@ systemctl is-active piper-arm-rt piper-cat-storage
 systemctl show -p Result piper-leader-can-up    # 一次性服务，完成后检查 Result=success
 grep -o 'preempt=full' /proc/cmdline    # Secure Boot 机器必须有；否则 sudo cat /sys/kernel/debug/sched/preempt 应显示 (full)
 mountpoint /mnt/piper_cat               # 数据盘已挂上
-ip -4 addr show piperusb0               # 192.168.56.100/24
+ip -4 route get 192.168.1.3             # 千兆网线应显示 src 192.168.1.1
+ip -4 addr show piperusb0               # 仅 USB RNDIS，192.168.56.100/24
 ip -d link show type can              # 核对 /etc/piper/can.json 中绑定的接口及速率
 ls /dev/shm/piper-rt-threads/ | wc -l   # 平时应接近 0；堆了一堆就是 piper-arm-rt 没在跑
 ```
@@ -523,26 +521,9 @@ ARM 只回滚本次新增的文件，先搬其他条目，30 秒后再试。已�
 文件缺失、内容冲突或审核信息变化时保留两端文件，其他条目继续传输。若原件已不完整或已全部消失，
 请保留 ARM 副本并按日志核对。
 
-### 手工配置归档的历史示例
+### 归档连接与授权
 
-助手已安装归档程序和独立受限密钥。当前界面已包含归档状态条，无需运行 `patch_live_archive.py`。请勿在已部署的机器上重复生成密钥。
-
-```bash
-# ARM
-mkdir -p ~/piper_live_archive && cp arm/piper_live_archive/*.py ~/piper_live_archive/ && chmod 755 ~/piper_live_archive/*.py
-d=~/.config/piper-live-archive; mkdir -p $d && chmod 700 $d
-ssh-keygen -t ed25519 -N "" -C piper-live-archive@arm -f $d/id_ed25519
-k=$(ssh cat@192.168.56.1 'cat /etc/ssh/ssh_host_ed25519_key.pub' | cut -d" " -f1,2)   # 或在 Cat 上看
-printf '192.168.56.1 %s\n192.168.1.3 %s\n' "$k" "$k" > $d/known_hosts
-
-# LubanCat
-mkdir -p ~/piper_archive && cp cat/piper_archive/archive_serve.py ~/piper_archive/ && chmod 755 ~/piper_archive/archive_serve.py
-cp -p ~/.ssh/authorized_keys ~/.ssh/authorized_keys.bak_prelivearchive
-cat >> ~/.ssh/authorized_keys <<K
-restrict,from="192.168.1.1,192.168.56.100",command="/usr/bin/python3 -I /home/cat/piper_archive/archive_serve.py" <ARM 的 id_ed25519.pub>
-K
-```
-采集程序**重启后**生效。两条已有的 `command="internal-sftp"` 钥匙（录制用）不要动。
+助手把归档密钥和已核对的 Cat 主机公钥保存在 ARM 的 `~/.config/piper-live-archive/`。Cat 的挂载和归档授权分别限于 `internal-sftp` 和 `archive_serve.py`，只接受所配对的 ARM 源地址。千兆网线使用 `192.168.1.1`，USB RNDIS 使用 `192.168.56.100`。更换链路时用「完整安装」重新配对，避免在已部署的机器上重复生成密钥。
 
 ### 调
 设置在**采集程序目录下的 `live_archive.json`**（即 `~/piper_teleop_cat_door/live_archive.json`），不在 `config.json` 里——`teleop.py` 每次启动跟随都会重写 `config.json`。
@@ -580,7 +561,7 @@ K
 
 ### LubanCat 直接硬编 H.265
 
-USB RNDIS 开门版使用三路 DCXIN、1280×720、30 fps 时，Cat 默认按已配对的三路帧顺序编码。相机仍输出原生 MJPEG，预览和相机角色不变。GStreamer 的 `mppjpegdec` 硬解 JPEG，`mpph265enc` 硬编 HEVC，固定 QP 26、GOP 15。FFmpeg 用 `-c:v copy` 写入 MP4 并标注全范围色彩。硬件固定 QP 与软件 x265 的 CRF 是两种不同的质量控制方式。体积会随场景及运动变化。
+开门版通过 USB RNDIS 或千兆网线使用三路 DCXIN、1280×720、30 fps 时，Cat 默认按已配对的三路帧顺序编码。相机仍输出原生 MJPEG，预览和相机角色不变。GStreamer 的 `mppjpegdec` 硬解 JPEG，`mpph265enc` 硬编 HEVC，固定 QP 26、GOP 15。FFmpeg 用 `-c:v copy` 写入 MP4 并标注全范围色彩。硬件固定 QP 与软件 x265 的 CRF 是两种不同的质量控制方式。体积会随场景及运动变化。
 
 HDF5 的 `archive_encoder=rk3588_mpp` 标识硬编，每路 `video_rate_control=fixqp`、`video_qp=26`。Cat 逐块写入视频，收尾时确认视频头、帧数、尺寸和时长。此模式的 `timing/write_monotonic` 及 `frame_to_write_ms` 对应动作和时间戳批写，视频异步封装完成后才发布文件。硬编器出错会中止该条并报告错误，不能混写 JPEG。
 
@@ -630,7 +611,7 @@ Python 训练代码在导入 `episode_video` 后可使用 `for i, rgb in enumera
 
 ## LubanCat 系统时间
 
-离线启动时 Cat 的系统时间可能与 ARM 相差数天。新版完整安装和增补模式会配置经 USB 认证的 UTC 对时，以 ARM 为时间参考。请先确认 ARM 的系统时间，并在 Cat 上用 `journalctl -u piper-time-sync.service -n 10` 检查结果。采集或归档期间会暂缓校时。分析校准前的旧日志仍需按当时的偏移量换算。录制数据使用原有的单调时钟和链路时钟映射 `ClockMap`。
+离线启动时 Cat 的系统时间可能与 ARM 相差数天。新版完整安装和增补模式会在配对的 USB RNDIS 或千兆网线上配置认证 UTC 对时，以 ARM 为时间参考。请先确认 ARM 的系统时间，并在 Cat 上用 `journalctl -u piper-time-sync.service -n 10` 检查结果。采集或归档期间会暂缓校时。分析校准前的旧日志仍需按当时的偏移量换算。录制数据使用原有的单调时钟和链路时钟映射 `ClockMap`。
 
 ## 主臂平时不广播
 

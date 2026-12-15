@@ -18,7 +18,8 @@ DATA=Path('/home/cat/Piper网线遥操数据')
 def recording_codec(cfg, profile):
     """The local service chooses the encoder from its negotiated camera set."""
     cameras = cfg['cameras']
-    if (profile != 'usb_rndis' or (cfg['width'], cfg['height'], cfg['fps']) != (1280, 720, 30)
+    if (profile not in ('usb_rndis', 'ethernet')
+            or (cfg['width'], cfg['height'], cfg['fps']) != (1280, 720, 30)
             or len(cameras) != 3 or not all(c.get('identity_method') == 'uvc_port'
                                             and c.get('pixel_format') == 'MJPG' for c in cameras)):
         return 'mjpeg'

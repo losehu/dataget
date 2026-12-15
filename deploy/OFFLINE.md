@@ -7,9 +7,18 @@
 | `arm` | x86_64 主机，Ubuntu 22.04 或 24.04 | ARM 主机，Python 3.10 虚拟环境 |
 | `cat` | RK3588 LubanCat，arm64，厂商 Ubuntu 22.04 或 Debian 11 | Cat 本机。DCXIN 用系统 UVC，D435i 仅支持 Ubuntu，需当前内核的头文件编译驱动 |
 
-Debian 11 请先接上 DCXIN。若厂商镜像没有 Bullseye 的 arm64 基础包索引，请在联网 ARM 的部署助手中选择临时管理网口并制作离线包。助手代取签名索引，由 Cat 在临时目录用系统 Debian 密钥环验证，不改系统软件源。单独在离线 Cat 上执行下文的 `plan` 仍需要本机索引。
+## 选择直连方式
 
-对禁用 `CONFIG_CAN_GS_USB` 的 5.10.160 厂商内核，离线包会附带校验过 SHA256 的同版 `gs_usb.c`。Cat 需要匹配的完整内核头和 `Module.symvers`，在临时副本中构建驱动。DCXIN 透传 MJPEG，Debian 使用 `libjpeg62-turbo-dev`，无需 JPEG 编码用的 MPP 开发库。录制 H.265 仍需厂商 GStreamer MPP 插件。安装后可用 Cat 普通账户执行 `python3 -I -B ~/piper_wired_node/tools/check_mpp_hevc.py`，合成三路 JPEG，硬编后写入临时 HDF5，再用 FFmpeg 逐帧解码检查。测试不打开相机或 CAN。
+在联网 ARM 上打开部署助手，选择「采集链路」并点击「制作离线包」。两端离线安装时用 `./install.sh --offline-dir /media/usb/piper-deps` 打开同一助手，选择对应链路。依赖包不包含网卡身份和密钥，安装时会核对设备并配对。
+
+- 使用**千兆网线**时，选择直连 Cat 的 ARM 专用网口，确认显示 1000 Mbps。正式部署会自动配置 ARM `192.168.1.1/24`、Cat `192.168.1.3/24`，原网线重装复用配对。保留 Wi-Fi 上网，勿选带默认路由的网口。三路 DCXIN 也可按[终端部署示例](README.md#ssh-install)使用 `--headless --ethernet enp2s0`，再加 `--offline-dir /media/usb/piper-deps`。替换实际网口名，勿同时传入 `--host` 或 `--direct`。
+- 使用默认的 **USB RNDIS** 时，接通 USB 3 OTG 数据线。首次开通 RNDIS 可选择临时管理网口，或填写 Cat 已有管理地址。
+
+Debian 11 请先接上 DCXIN。若厂商镜像没有 Bullseye 的 arm64 基础包索引，请在联网 ARM 的部署助手中制作离线包。助手代取签名索引，由 Cat 在临时目录用系统 Debian 密钥环验证，不改系统软件源。单独在离线 Cat 上执行下文的 `plan` 仍需要本机索引。
+
+对禁用 `CONFIG_CAN_GS_USB` 的 5.10.160 厂商内核，离线包会附带校验过 SHA256 的同版 `gs_usb.c`。Cat 需要匹配的完整内核头和 `Module.symvers`，在临时副本中构建驱动。DCXIN 透传 MJPEG，Debian 使用 `libjpeg62-turbo-dev`，无需 JPEG 编码用的 MPP 开发库。
+
+两种采集链路的三路 DCXIN 在 1280×720、30 fps 下都使用 Cat 的 GStreamer MPP 插件硬编 H.265。安装后可用 Cat 普通账户执行 `python3 -I -B ~/piper_wired_node/tools/check_mpp_hevc.py --profile ethernet`，USB 模式改用 `--profile usb_rndis`。程序合成三路 JPEG，硬编后写入临时 HDF5，再用 FFmpeg 逐帧解码检查。此测试不打开相机或 CAN，也不测试网线。
 
 两端都要有可启动系统、Python 3、APT、dpkg 和管理员权限。首装介质需同时携带**完整项目源码**和**对应目标机的依赖目录**。依赖包不包含操作系统、USB gadget 固件、SSH 凭据、机器人标定或运行数据。尚未配置 RNDIS 的新板可在本机终端或串口上先导出清单，用移动介质传输。如果使用安装向导远程部署，需先让 ARM 能通过有线链路登录 Cat。
 
@@ -112,7 +121,7 @@ sudo /usr/bin/python3 -m deploy.deps prepare --role arm --user arm --home /home/
 - H.265 由 GStreamer 的 MPP 插件硬编。FFmpeg 只做 `-c:v copy` 重封装和全范围标记修正，普通 Ubuntu 版即可。预检要求 `ffmpeg -hide_banner -bsfs` 包含 `hevc_metadata`，并验证 `ffprobe -version`。在 Cat 仓库根目录可以单独运行 `sudo /usr/bin/python3 -B -c "from deploy.deps import check_cat_hevc; check_cat_hevc('cat')"` 复核本节的硬编依赖，账户名按实际修改。该命令不会安装软件包。
 - 两类相机都构建 `v4l2_capture` 和三个监控程序，检查 MPP 和 JPEG 的动态链接。安装器根据 `system_files()` 的路径和权限安装暂存目录里的构建结果。预检不会打开相机、启动控制服务或重绑摄像头，验收时还需实际录制并核对三路帧数。
 - ARM 使用普通用户权限创建独立的版本目录，验证导入、版本及 `pip check` 后发布 `~/piper_teleop_cat/.venv-py310` 软链接。若已有环境，验证通过就复用，失败则保留原目录并报告错误。
-- `bootstrap` 和 `prepare` 会修改系统软件包状态。系统包、私有 Python 和新建的虚拟环境不在项目文件回退日志内。构建成功也不能证明相机、USB 链路或机械臂已通过现场验收。
+- `bootstrap` 和 `prepare` 会修改系统软件包状态。系统包、私有 Python 和新建的虚拟环境不在项目文件回退日志内。构建成功后仍需验收相机、采集链路和机械臂。
 
 ## 四、校验范围
 
@@ -123,6 +132,6 @@ sudo /usr/bin/python3 -m deploy.deps prepare --role arm --user arm --home /home/
 
 ## 五、补齐三项时的离线条件
 
-- 已配对的 USB 设备可执行 `./install.sh --supplement`。已有采集环境时直接使用两端本地程序。仅补齐不会下载系统包。
+- 已配对的 USB RNDIS 或千兆网线设备可执行 `./install.sh --supplement`。已有采集环境时直接使用两端本地程序。仅补齐不会下载系统包。
 - 新版 Cat 依赖清单包含 `netcat-openbsd`，新配对工控机时要使用它。请重新制作旧版离线包。工控机数据源脚本随安装包提供，工控机需已有 SSH、ROS 2 Humble、Galileo 导航环境和厂商 SDK。配对通过现场局域网完成。
-- 对时使用系统 Python 3 和 systemd，无需公网时间服务器。请预先校准 ARM。开启 Secure Boot 的机器使用已有 Ubuntu 内核和 GRUB 工具，不随包提供替换内核或签名密钥。
+- 对时使用已配对的采集网口、系统 Python 3 和 systemd，无需公网时间服务器。请预先校准 ARM。开启 Secure Boot 的机器使用已有 Ubuntu 内核和 GRUB 工具，不随包提供替换内核或签名密钥。

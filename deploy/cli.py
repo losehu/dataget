@@ -22,6 +22,7 @@ def arguments(argv):
     net = p.add_mutually_exclusive_group()
     net.add_argument('--host', type=transport.host_ip, help='Cat 管理 IPv4，默认直连 USB RNDIS')
     net.add_argument('--direct', metavar='IFACE', help='通过指定的空闲网口临时连接 Cat')
+    net.add_argument('--ethernet', metavar='IFACE', help='使用指定的千兆网口直连 Cat 进行部署和采集')
     p.add_argument('--prepare-only', action='store_true',
                    help='初装时先通过管理网线安装依赖、驱动和程序，不配对、不启动采集服务')
     p.add_argument('--offline-dir', type=Path, help='包含 arm/ 和 cat/ 的离线包目录')
@@ -34,7 +35,8 @@ def arguments(argv):
         p.error('预安装需要 --direct 或管理网线的 --host 地址')
     if not re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}', args.fingerprint):
         p.error('请输入完整的 OpenSSH SHA256 指纹')
-    if args.direct is not None and not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}', args.direct):
+    port = args.direct if args.direct is not None else args.ethernet
+    if port is not None and not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}', port):
         p.error('直连网口名称无效')
     ports = [port.strip() for port in args.camera_ports.split(',')]
     if len(ports) != 3 or len(set(ports)) != 3 or not all(
@@ -51,7 +53,7 @@ def arguments(argv):
 def bootstrap(args, password):
     # On a fresh host connect() needs these before prepare() can install packages.
     commands = ['ssh', 'ssh-keyscan', 'nmcli', 'ip', 'udevadm']
-    if args.direct:
+    if args.direct or args.ethernet:
         commands += ['/usr/sbin/dnsmasq', 'ethtool', 'ping']
     if all(shutil.which(cmd, path=os.defpath + ':/usr/sbin:/sbin') for cmd in commands):
         return
@@ -111,6 +113,8 @@ def deploy(args, arm_password, cat_password, log):
     options = dict(host=args.host or '', direct=args.direct or '', cat_user='cat',
                    arm_password=arm_password, cat_password=cat_password,
                    offline_dir=str(args.offline_dir or ''), pair_joystick=False)
+    if args.ethernet:
+        options.update(connection_profile='ethernet',ethernet_interface=args.ethernet)
     job = session.Session(options, log, confirm)
     stopping = False
     failure = None

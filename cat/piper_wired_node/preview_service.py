@@ -4,6 +4,8 @@ import hmac
 import io
 from itertools import product
 import json
+import os
+from contextlib import contextmanager
 from pathlib import Path
 import secrets
 import signal
@@ -18,7 +20,8 @@ from camera_modes import verify_mode
 from local_capture import LocalCameras,local_event
 from local_recorder import LocalRecorder
 
-USB_PREVIEW_BYTES_PER_SECOND = 1024 * 1024
+# Preview and control share the direct link. This cap covers all cameras together.
+PREVIEW_RATES = dict.fromkeys(('usb_rndis', 'ethernet'), 1024 * 1024)
 
 
 def exact(conn,count):
@@ -49,7 +52,7 @@ def send_preview(conn,packet,stopped,shutdown,byte_rate=None):
 def preview_image(frame, profile):
     raw = frame['jpeg']
     width, height = frame['width'], frame['height']
-    if profile != 'usb_rndis':
+    if profile not in PREVIEW_RATES:
         quality = None if frame.get('capture_pixel_format') == 'MJPG' else 95
         return raw, width, height, quality
     # Only the disposable preview is downsized. LocalCameras retains the
@@ -86,13 +89,26 @@ def synchronized_preview_set(cameras, names, previous, max_skew, now):
     return best
 
 
+@contextmanager
+def camera_memory():
+    if os.environ.get('PIPER_CAMERA_MEMORY')!='1':
+        yield
+        return
+    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as lease:
+        lease.settimeout(3)
+        lease.connect('/run/piper-camera-memory.sock')
+        if lease.recv(1)!=b'1':
+            raise RuntimeError('相机内存频率准备失败')
+        yield
+
+
 def session(conn,address,profiles,key,shutdown):
     local_ip=conn.getsockname()[0]
     selected=next((p for p in profiles if p['local_ip']==local_ip and p['peer_ip']==address[0]),None)
     if selected is None:raise ValueError('Viewer is not on an allowlisted direct link')
     assert_wired(selected)
     profile=selected.get('connection_profile','ethernet')
-    preview_rate=USB_PREVIEW_BYTES_PER_SECOND if profile=='usb_rndis' else None
+    preview_rate=PREVIEW_RATES.get(profile)
     conn.settimeout(2);conn.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
     conn.setsockopt(socket.SOL_SOCKET,socket.SO_SNDBUF,32768 if preview_rate else 262144)
     conn.setsockopt(socket.IPPROTO_IP,socket.IP_TOS,0x20)
@@ -107,7 +123,12 @@ def session(conn,address,profiles,key,shutdown):
     registered = json.loads((ROOT/'config.json').read_text())
     negotiated = verify_mode(body, exact(conn,32), key, nonce, registered)
     cameras_cfg = dict(registered, **negotiated)
-    cameras=LocalCameras(cameras_cfg);recorder=LocalRecorder(cameras,selected.get('connection_profile','ethernet'))
+    with camera_memory():
+        stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg)
+
+
+def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg):
+    cameras=LocalCameras(cameras_cfg);recorder=LocalRecorder(cameras,profile)
     stopped=threading.Event();threads=[]
     last_command=time.monotonic()
     def receive_commands():
@@ -139,7 +160,7 @@ def session(conn,address,profiles,key,shutdown):
                 error=None
                 try:frames=cameras.latest()
                 except RuntimeError as caught:frames={};error=str(caught)
-                status=dict(type='ACQUISITION',t=time.monotonic(),profile=selected.get('connection_profile','ethernet'),
+                status=dict(type='ACQUISITION',t=time.monotonic(),profile=profile,
                     width=cameras_cfg['width'],height=cameras_cfg['height'],fps=cameras_cfg['fps'],error=error,
                     cameras={name:{k:f.get(k) for k in ['t','arrival_t','number','usb_speed_mbps','factory_serial']} for name,f in frames.items()},
                     record=recorder.status())
@@ -186,7 +207,7 @@ def session(conn,address,profiles,key,shutdown):
         conn.close()
         for worker in threads:worker.join(.3)
         recorder.close();cameras.close()
-        try:local_event(dict(type='ACQUISITION',t=time.monotonic(),profile=selected.get('connection_profile','ethernet'),error='Preview session closed',cameras={},record=None))
+        try:local_event(dict(type='ACQUISITION',t=time.monotonic(),profile=profile,error='Preview session closed',cameras={},record=None))
         except OSError:pass
 
 

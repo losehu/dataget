@@ -35,6 +35,21 @@ class ArchiveTests(unittest.TestCase):
         active.start()
         self.addCleanup(active.stop)
 
+    def test_archive_ssh_follows_the_single_mounted_link(self):
+        rows = []
+        for peer, local in [('192.168.1.3','192.168.1.1'), ('192.168.56.1','192.168.56.100')]:
+            rows.append(f'29 1 0:1 / {client.MOUNT} rw - fuse.sshfs cat@{peer}:/home/cat/data rw\n')
+            with self.subTest(peer=peer), patch.object(Path, 'read_text', return_value=rows[-1]), \
+                    patch.object(client.subprocess, 'Popen') as popen, \
+                    patch.object(client.Remote, 'read', return_value=dict(t='hello')):
+                remote = client.Remote(client.mounted_peer())
+                remote.close()
+                command = popen.call_args.args[0]
+                self.assertIn('BindAddress='+local, command)
+                self.assertEqual(command[-1], 'cat@'+peer)
+        with patch.object(Path, 'read_text', return_value=''.join(rows)):
+            self.assertIsNone(client.mounted_peer())
+
     def test_conflict_kept_in_place(self):
         (self.file.parent / 'episode_000001.aborted.hdf5').touch()
         snap = server.op_snapshot({})

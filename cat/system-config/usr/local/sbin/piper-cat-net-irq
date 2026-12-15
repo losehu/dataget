@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keep the USB-RNDIS control link (dwc3 gadget) away from eMMC block dispatch.
+# Keep the selected control link away from eMMC block dispatch.
 # The kernel is PREEMPT_VOLUNTARY: a kworker issuing eMMC writes on the same
 # CPU delayed control packets 10-27 ms during recording.
 set -eu
@@ -7,19 +7,24 @@ irq_of() { awk -v n="$1" '$NF == n {sub(/:$/, "", $1); print $1}' /proc/interrup
 # 开机时这个服务（After=systemd-udev-trigger）比 dwc3 探测完成早几秒：2026-12-10 实测
 # 服务在 13:17:02 执行、dwc3 13:17:06 才出现，于是 exit 1，整场 USB 中断和 eMMC 派发都挤在
 # CPU0 上没人管。失败是静默的（Type=oneshot 不重试），只有去看 systemctl 才知道。所以这里等。
-dwc=''; mmc=''
+net=${PIPER_NET_IRQ:-dwc3}
+case "$net" in ''|*[!a-zA-Z0-9_.-]*) echo "Invalid network IRQ label" >&2; exit 1;; esac
+irqs=''; mmc=''
 n=0
 while [ $n -lt 60 ]; do
-    dwc=$(irq_of dwc3); mmc=$(irq_of mmc0)
-    [ -n "$dwc" ] && [ -n "$mmc" ] && break
+    irqs=$(irq_of "$net"); mmc=$(irq_of mmc0)
+    [ -n "$irqs" ] && [ -n "$mmc" ] && break
     n=$((n + 1)); sleep 1
 done
-[ -n "$dwc" ] && [ -n "$mmc" ] || { echo "dwc3/mmc0 IRQ not found after ${n}s" >&2; exit 1; }
-[ $n -gt 0 ] && echo "waited ${n}s for the dwc3/mmc0 IRQs to appear"
-echo 3 > /proc/irq/$dwc/smp_affinity_list
+[ -n "$irqs" ] && [ -n "$mmc" ] || { echo "$net/mmc0 IRQ not found after ${n}s" >&2; exit 1; }
+for irq in $irqs; do
+    case "$irq" in *[!0-9]*) exit 1;; esac
+    echo 3 > /proc/irq/$irq/smp_affinity_list
+    echo "$net IRQ $irq -> CPU$(cat /proc/irq/$irq/effective_affinity_list)"
+done
 echo 1 > /proc/irq/$mmc/smp_affinity_list
 echo f3 > /sys/devices/virtual/workqueue/cpumask
-echo "dwc3 IRQ $dwc -> CPU$(cat /proc/irq/$dwc/effective_affinity_list); mmc0 IRQ $mmc -> CPU$(cat /proc/irq/$mmc/effective_affinity_list); unbound workqueues $(cat /sys/devices/virtual/workqueue/cpumask)"
+echo "mmc0 IRQ $mmc -> CPU$(cat /proc/irq/$mmc/effective_affinity_list); unbound workqueues $(cat /sys/devices/virtual/workqueue/cpumask)"
 # CPU2 is reserved for the control endpoint (piper-cat-node, SCHED_FIFO).
 for p in $(ps -eo pid=); do
     [ -r /proc/$p/exe ] && continue

@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from . import devices, layout, joystick, preempt, timesync
+from . import devices, layout, joystick, preempt, timesync, lan
 from .transaction import Journal, STATE, history, sha
 
 PY = '/usr/bin/python3'
@@ -236,6 +236,8 @@ def keys(journal, plan, home, owner):
     owner_dir(etc, (0,0))
     owner_dir(archive, owner)
     host = plan['host_key']
+    ethernet = devices.profile(plan)=='ethernet'
+    remote = devices.LAN_IP['cat'] if ethernet else REMOTE
     if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/]{65,100}={0,2}', host):
         raise ValueError('主机公钥格式不正确')
     result = {}
@@ -251,11 +253,11 @@ def keys(journal, plan, home, owner):
             raise RuntimeError('密钥权限或所有者异常 ' + str(key_path))
         result[name+'_pub'] = ' '.join(run('ssh-keygen','-y','-P','','-f',key_path).split()[:2])
         previous = known.read_text().splitlines() if known.exists() else []
-        lines = [l for l in previous if not l.startswith(REMOTE+' ')]
-        journal.write(known, '\n'.join(lines+[REMOTE+' '+host])+'\n',0o600,uid)
+        lines = [l for l in previous if not l.startswith(remote+' ')]
+        journal.write(known, '\n'.join(lines+[remote+' '+host])+'\n',0o600,uid)
     pair = home/layout.SHARED/'link.key'
     old = layout.json_at(home/layout.SHARED/'network.json')
-    reuse = pair.exists() and old.get('rndis_serial') == plan['rndis']['serial']
+    reuse = (not ethernet and pair.exists() and old.get('rndis_serial') == plan['rndis']['serial'])
     key = pair.read_bytes() if reuse else secrets.token_bytes(32)
     if len(key) != 32:
         raise RuntimeError('已有链路密钥长度异常')
@@ -332,20 +334,24 @@ def check_plan(role, plan):
     matches = [x for x in inventory['can'] if x['serial']==adapter['serial']]
     if len(matches)!=1 or matches[0]['id_serial'] != adapter['id_serial']:
         raise RuntimeError('USB-CAN 发生变化，请重新发现')
+    if devices.profile(plan)=='ethernet':
+        lan.verify(plan,role,run)
+        return
     if role == 'arm' and not any(x['serial']==plan['rndis']['serial'] and x['name']=='piperusb0'
                                  for x in inventory['rndis']):
         raise RuntimeError('RNDIS 设备已更换，请重新发现')
 
 
-def existing_link(role, home):
+def existing_link(role, home, profile='usb_rndis'):
     folder = home/(layout.SHARED if role=='arm' else layout.NODE)
     key = folder/'link.key'
     if key.is_symlink() or not key.is_file() or key.stat().st_size!=32:
         raise RuntimeError('找不到已配对的链路密钥，请选完整安装')
     if not (home/layout.APP[role]/'config.json').is_file():
         raise RuntimeError('缺少已有的采集程序，请选完整安装')
-    if role=='arm' and layout.json_at(folder/'network.json').get('connection_profile')!='usb_rndis':
-        raise RuntimeError('仅补齐模式要求原系统已经使用 USB RNDIS')
+    if role=='arm' and layout.json_at(folder/'network.json').get('connection_profile')!=profile:
+        expected='千兆网线' if profile=='ethernet' else 'USB RNDIS'
+        raise RuntimeError('仅补齐模式需要与已有采集链路一致，当前选择 '+expected)
     return key.read_bytes()
 
 
@@ -357,6 +363,13 @@ def begin_features(journal,role,plan,files,*,link=None):
     if role=='arm':
         backup_units(journal,[preempt.UNIT])
     stop(saved)
+    if role=='cat' and devices.profile(plan)=='ethernet' and timesync.stock_offline_ntp(run):
+        # An isolated stock Debian image has no route to the public pools.
+        # Do not bypass the clock client's idle, authentication or NTP checks.
+        backup_units(journal,['ntp.service'])
+        run('systemctl','disable','--now','ntp.service')
+        print('Cat 无公网路由，已备份并停用未同步的原装 Debian NTP，使用 ARM 直连授时。',
+              file=sys.stderr,flush=True)
     files.extend(timesync.files(role,plan,link=link))
     return units
 
@@ -371,7 +384,9 @@ def feature_result(role):
 
 def supplement(journal,role,plan,home,owner):
     """An existing USB pair can add these features without reinstalling the capture stack."""
-    link=existing_link(role,home)
+    link=existing_link(role,home,devices.profile(plan))
+    if devices.profile(plan)=='ethernet':
+        lan.verify(plan,role,run)
     if sha(link)!=plan['key_digest']:
         raise RuntimeError('已有链路密钥已变化，取消补齐')
     files=[]
@@ -427,6 +442,16 @@ def write_install(journal, role, plan, stage, home, owner):
                 backup_units(journal,[watcher])
                 stop([watcher])
                 run('systemctl','disable',watcher)
+    if role=='cat' and not plan.get('rebind'):
+        from . import camera_memory
+        if mjpeg and camera_memory.supported():
+            files.extend(camera_memory.files(plan['cat_user']))
+            units.insert(units.index('piper-cat-video'),camera_memory.SOCKET)
+        irq='dwc3'
+        if devices.profile(plan)=='ethernet':
+            irq=devices.lan_binding(plan,'cat')['name']
+        files.append(('/etc/systemd/system/piper-cat-net-irq.service.d/90-interface.conf',
+                      '[Service]\nEnvironment=PIPER_NET_IRQ='+irq+'\n',0o644))
     backup_units(journal, units)
     stop(units)
     for path, value, mode in files:
@@ -516,7 +541,7 @@ check_interfaces(cfg)
 cam=Cameras(cfg)
 try:
     wait_cameras(cam,lambda:False)
-    print('USB RNDIS + SSHFS + camera preview OK')
+    print('Direct link + SSHFS + camera preview OK')
 finally:
     cam.close()"""
         run('runuser','-u',home.name,'--',exe,'-B','-c',script,directory,timeout=32)
@@ -535,7 +560,9 @@ def undo(journal):
         if not units[unit]['enabled']:
             run('systemctl','disable',unit,check=False)
     joystick.undo_network(journal,run)
-    journal.restore()
+    # Removing an active NM file drops SSH immediately on Ubuntu. Both nodes
+    # must finish undo over this link before releasing either port.
+    journal.restore(defer=lan.deferred(journal) if journal.meta.get('lan') else ())
     if any(p.endswith('/updates/piper/gs_usb.ko') for p in journal.meta.get('files', {})):
         run('depmod','-a')
     # A boot menu failure must not suppress unrelated service recovery.
@@ -580,6 +607,13 @@ def execute(req):
         return verify(role,home,features=not req.get('reuse'))
     if action=='ipc-info' and role=='arm':
         return Journal(req['tag']).meta.get('ipc')
+    if action=='lan-inspect':
+        return lan.inspect(role,req['installed'],run,dev=req.get('interface',''),peer_mac=req.get('peer_mac',''))
+    if action=='lan-restore':
+        saved=Journal(req['tag'])
+        if saved.meta['status']!='reverted':
+            raise RuntimeError('当前批次尚未回退')
+        return lan.restore(saved,run)
     if action=='check-features':
         idle(role,home)
         return feature_result(role)
@@ -610,6 +644,10 @@ def execute(req):
         return {}
     if state.meta['status'] not in ('preparing','applied'):
         raise RuntimeError('此部署批次已结束')
+    if action=='lan-prepare':
+        return lan.prepare(state,role,plan,run)
+    if action=='lan-activate':
+        return lan.activate(state,role,run)
     if action == 'check-new':
         check_new(role,home)
         return {}
@@ -618,7 +656,7 @@ def execute(req):
             raise ValueError('预安装账户不一致')
         return preinstall(state,role,plan,stage,home,owner)
     if action=='existing':
-        return {'key_digest':sha(existing_link(role,home))}
+        return {'key_digest':sha(existing_link(role,home,devices.profile(req)))}
     if action=='joystick-network' and role=='cat':
         if not os.access('/usr/bin/nc',os.X_OK):
             raise RuntimeError('请先安装 Cat 的 netcat-openbsd，或使用完整安装')

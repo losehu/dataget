@@ -156,7 +156,8 @@ def system(role, plan):
         if not p.is_file() or p.is_symlink() or '__pycache__' in p.parts:
             continue
         path = '/' + str(p.relative_to(base))
-        if path in generated or path.startswith(('/etc/udev/', '/etc/NetworkManager/')):
+        if (path in generated or path == '/etc/init.d/.usb_config'
+                or path.startswith(('/etc/udev/', '/etc/NetworkManager/'))):
             continue
         if p.name in ('piper-follower-can-up', 'piper-follower-can-up.service',
                       'piper-calibration-can0-up.py'):
@@ -174,24 +175,29 @@ def system(role, plan):
     for path, (text, mode) in generated.items():
         yield path, text, mode
     if role == 'arm':
-        yield '/etc/piper-cat/storage_transport', 'usb_rndis\n', 0o600
+        profile = devices.profile(plan)
+        yield '/etc/piper-cat/storage_transport', profile + '\n', 0o600
         yield '/etc/sudoers.d/piper-storage', (
-            plan['arm_user'] + ' ALL=(root) NOPASSWD: /usr/local/sbin/piper-cat-storage-transport usb_rndis\n'
+            plan['arm_user'] + ' ALL=(root) NOPASSWD: /usr/local/sbin/piper-cat-storage-transport ' + profile + '\n'
         ), 0o440
 
 
 def authorized(existing, plan):
     """Replace just the two keys managed for this pair; leave unrelated lines intact."""
     prefix = 'piper-install-' + plan['pair_id'] + '-'
+    source = (devices.LAN_IP if devices.profile(plan) == 'ethernet' else devices.USB_IP)['arm']
     lines = existing.splitlines()
     for name, command in [('storage', 'internal-sftp'),
                           ('archive', '/usr/bin/python3 -I '+plan['cat_home']+'/piper_archive/archive_serve.py')]:
         pub = plan[name+'_pub']
         if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/]{65,100}={0,2}', pub):
             raise ValueError('SSH 公钥格式无效')
-        restriction = f'restrict,from="192.168.56.100",command="{command}" '
-        managed = re.compile(re.escape(restriction) + r'ssh-ed25519 [A-Za-z0-9+/]{65,100}={0,2} ' +
-                             re.escape(prefix + name))
+        # A transport change must retire the previous source for the same pair.
+        # Keep unrelated keys and all hand-written restrictions intact.
+        restriction = f'restrict,from="{source}",command="{command}" '
+        sources = '|'.join(re.escape(ips['arm']) for ips in (devices.USB_IP, devices.LAN_IP))
+        managed = re.compile(r'restrict,from="(?:' + sources + r')",command="' + re.escape(command)
+                             + r'" ssh-ed25519 [A-Za-z0-9+/]{65,100}={0,2} ' + re.escape(prefix + name))
         lines = [line for line in lines if not managed.fullmatch(line)]
         lines.append(restriction + pub + ' ' + prefix + name)
     return '\n'.join(lines) + '\n'

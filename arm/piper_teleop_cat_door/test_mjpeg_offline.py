@@ -1,7 +1,9 @@
 """No hardware access. Verify the same protocol and role metadata on ARM and Cat."""
 import importlib.util
+import hmac
 import io
 import json
+import socket
 import sys
 import tempfile
 import threading
@@ -77,14 +79,56 @@ class MjpegTests(unittest.TestCase):
                 Image.new('RGB', (width, height), 'blue').save(data, format='JPEG', quality=78)
                 original = data.getvalue()
                 frame = dict(jpeg=original, width=width, height=height, capture_pixel_format='MJPG')
-                self.assertEqual(preview.preview_image(frame, 'ethernet'), (original, width, height, None))
-                payload, w, h, q = preview.preview_image(frame, 'usb_rndis')
-                self.assertEqual((w, h, q), (480, height * 480 // width, 75))
-                with Image.open(io.BytesIO(payload)) as decoded:
-                    decoded.load()
-                    self.assertEqual(decoded.size, (w, h))
+                for profile in ('ethernet', 'usb_rndis'):
+                    self.assertEqual(preview.PREVIEW_RATES[profile], 1024 * 1024)
+                    payload, w, h, q = preview.preview_image(frame, profile)
+                    self.assertEqual((w, h, q), (480, height * 480 // width, 75))
+                    with Image.open(io.BytesIO(payload)) as decoded:
+                        decoded.load()
+                        self.assertEqual(decoded.size, (w, h))
                 self.assertEqual(frame['jpeg'], original)
                 self.assertEqual((frame['width'], frame['height']), (width, height))
+
+    def test_arm_accepts_compact_ethernet_preview_and_checks_capture_dimensions(self):
+        try:
+            from PIL import Image
+            import wired_cameras as receiver
+        except ImportError:
+            self.skipTest('needs preview dependencies')
+        image = io.BytesIO()
+        Image.new('RGB', (480, 270), 'green').save(image, format='JPEG', quality=75)
+        raw = image.getvalue()
+        cfg = dict(self.native, record_on_nvidia=True)
+        cam = cfg['cameras'][0]
+        link = Mock(key=b'k'*32, cfg=dict(connection_profile='ethernet',
+                    local_ip='192.168.1.1', peer_ip='192.168.1.3', video_port=45441))
+        link.clock.uncertainty = .001
+        link.clock.local.side_effect = lambda t: t
+        for width in (1280, 480):
+            with self.subTest(capture_width=width), patch.object(receiver, 'assert_wired'), \
+                    patch.object(receiver, 'get_link', return_value=link), \
+                    patch.object(threading.Thread, 'start'), patch.object(socket, 'socket') as make:
+                viewer = receiver.Cameras(cfg)
+                body = json.dumps(dict(name=cam['name'], serial=cam['serial'], factory_serial=cam['factory_serial'],
+                    usb_path=cam['usb_path'], usb_speed_mbps=5000, preview_only=True, capture_pixel_format='MJPG',
+                    capture_width=width, capture_height=720, capture_fps=30, width=480, height=270,
+                    format='JPEG', jpeg_quality=75, size=len(raw), flags=0x2000, number=1, t=time.monotonic())).encode()
+                packet = b'n'*32 + len(body).to_bytes(4,'big') + body + raw + hmac.digest(link.key,body+raw,'sha256')
+                data = io.BytesIO(packet)
+                def receive(size):
+                    block = data.read(size)
+                    if data.tell() == len(packet):
+                        viewer.closed.set()
+                    return block
+                make.return_value.recv.side_effect = receive
+                viewer.run()
+                make.return_value.setsockopt.assert_called_with(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                if width == 1280:
+                    self.assertFalse(viewer.errors)
+                    self.assertEqual(viewer.buffers[cam['name']][0]['jpeg'], raw)
+                else:
+                    self.assertIn('原始采集模式不符', viewer.errors['wired'])
+                    self.assertFalse(viewer.buffers[cam['name']])
 
     def test_camera_encoded_bytes_persist_in_hdf5(self):
         try:

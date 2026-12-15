@@ -15,6 +15,7 @@ RULES = '/etc/udev/rules.d/'
 CAN_HELPER = '/usr/local/sbin/piper-wired-can-up.py'
 USB_IP = {'arm': '192.168.56.100', 'cat': '192.168.56.1'}
 USB_NAME = {'arm': 'piperusb0', 'cat': 'usb0'}
+LAN_IP = {'arm': '192.168.1.1', 'cat': '192.168.1.3'}
 
 
 def _read(path):
@@ -64,7 +65,8 @@ def scan(*, include_can=True):
         elif driver == 'rndis_host':
             if (serial and _read(usb / 'idVendor') == '2207' and _read(usb / 'idProduct') == '0019'):
                 output['rndis'].append(dict(name=net.name, serial=serial, speed_mbps=_speed(usb)))
-        elif not (net / 'wireless').exists() and not (net / 'phy80211').exists():
+        elif (net.name not in USB_NAME.values() and not (net / 'wireless').exists()
+              and not (net / 'phy80211').exists()):
             output['ethernet'].append(dict(name=net.name, mac=_read(net / 'address'),
                                            speed_mbps=_speed(net), carrier=_read(net / 'carrier') == '1'))
     return output
@@ -84,6 +86,31 @@ def _rndis_serial(device):
     if type(speed) not in (int, float) or not math.isfinite(speed) or speed < 5000:
         raise ValueError('USB RNDIS 未达到 5000 Mbps，请检查 USB 3 数据线与接口')
     return serial
+
+
+def profile(plan):
+    name = plan.get('connection_profile', 'usb_rndis')
+    if name not in ('usb_rndis', 'ethernet'):
+        raise ValueError('未知采集链路')
+    return name
+
+
+def lan_binding(plan, role):
+    """Validate the hardware identity and negotiated link before rendering any files."""
+    ports = plan.get('ethernet')
+    if role not in LAN_IP or not isinstance(ports, dict) or not isinstance(ports.get(role), dict):
+        raise ValueError('缺少千兆直连网卡信息')
+    port = ports[role]
+    name, mac = port.get('name'), port.get('mac')
+    if (not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}', name)
+            or name in ('lo', 'usb0', 'piperusb0')):
+        raise ValueError('直连网口名称无效')
+    if (not isinstance(mac, str) or not re.fullmatch(r'(?:[A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2}', mac)
+            or int(mac[:2], 16) & 1 or mac == '00:00:00:00:00:00'):
+        raise ValueError('直连网卡 MAC 地址无效')
+    if port.get('carrier') is not True or port.get('speed_mbps') != 1000:
+        raise ValueError('直连网卡未协商为 1000 Mbps，请检查网口和网线')
+    return dict(port, mac=mac.lower())
 
 
 def _binding(role, plan):
@@ -114,22 +141,31 @@ def build_configs(role, plan, cfg, network):
     leader, follower = (_binding(key, plan) for key in ('arm', 'cat'))
     if leader['serial'] == follower['serial']:
         raise ValueError('主从臂 USB-CAN 序列号重复')
+    transport = profile(plan)
+    peer = 'cat' if role == 'arm' else 'arm'
     cfg, network = copy.deepcopy(cfg), copy.deepcopy(network)
     cfg.update(leader=leader['channel'], follower='netcan0',
                adapter_serials={leader['channel']: leader['id_serial'], 'netcan0': follower['id_serial']},
-               remote_adapter_serial=follower['serial'], connection_profile='usb_rndis',
+               remote_adapter_serial=follower['serial'], connection_profile=transport,
                lock_root=str(Path(plan[role + '_home']) / 'piper_calibration'))
     network.setdefault('control_port', 45440)
     network.setdefault('video_port', 45441)
     network.update(key_file='link.key', can_serial=follower['serial'], can_channel=follower['channel'],
                    lock_file=str(Path(plan['cat_home']) / 'piper_wired_node' / '.can.lock'),
-                   rndis_serial=_rndis_serial(plan['rndis']), connection_profile='usb_rndis',
-                   transport_role='arm' if role == 'arm' else 'nvidia',
-                   interface=USB_NAME[role], local_ip=USB_IP[role],
-                   peer_ip=USB_IP['cat' if role == 'arm' else 'arm'])
+                   connection_profile=transport, transport_role='arm' if role == 'arm' else 'nvidia')
     for key in ('listen_profiles', 'data_interface', 'data_local_ip', 'data_peer_ip',
-                'ethernet_interface', 'ethernet_mac'):
+                'ethernet_interface', 'ethernet_mac', 'peer_ethernet_mac', 'rndis_serial'):
         network.pop(key, None)  # No implicit control path on the management network.
+    if transport == 'ethernet':
+        local, remote = lan_binding(plan, role), lan_binding(plan, peer)
+        if local['mac'] == remote['mac']:
+            raise ValueError('直连网卡 MAC 地址重复')
+        network.update(interface=local['name'], ethernet_interface=local['name'],
+                       ethernet_mac=local['mac'], peer_ethernet_mac=remote['mac'],
+                       local_ip=LAN_IP[role], peer_ip=LAN_IP[peer])
+    else:
+        network.update(rndis_serial=_rndis_serial(plan['rndis']), interface=USB_NAME[role],
+                       local_ip=USB_IP[role], peer_ip=USB_IP[peer])
     return cfg, network
 
 
@@ -153,7 +189,11 @@ def arm_usb_files(rndis):
 
 def system_files(role, plan):
     binding = _binding(role, plan)
-    files = gadget_files() if role == 'cat' else arm_usb_files(plan['rndis'])
+    if profile(plan) == 'ethernet':
+        lan_binding(plan, role)
+        files = {}  # The network transaction owns the dedicated Ethernet profile.
+    else:
+        files = gadget_files() if role == 'cat' else arm_usb_files(plan['rndis'])
     files[CAN_HELPER] = (_template('cat', CAN_HELPER), 0o755)
     files['/etc/piper/can.json'] = (json.dumps(binding, sort_keys=True) + '\n', 0o600)
     if role == 'arm':

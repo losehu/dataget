@@ -18,11 +18,15 @@ MANAGED = '.config/piper-x1w'
 PROFILE = 'piper-x1w-direct'
 LINK_FILE = '/etc/NetworkManager/system-connections/'+PROFILE+'.nmconnection'
 PUBLIC = re.compile(r'ssh-ed25519 [A-Za-z0-9+/]{65,100}={0,2}')
-USB = devices.USB_IP
+
+
+def _jump(cfg):
+    return devices.LAN_IP if devices.profile(cfg) == 'ethernet' else devices.USB_IP
 
 
 def target(options):
     """Validate before assembling a key restriction, SSH command or NM profile."""
+    profile = devices.profile(options)
     host = ipaddress.IPv4Address(transport.host_ip(options.get('ipc_host',DEFAULT_HOST)))
     cidr = ipaddress.IPv4Interface(options.get('ipc_cidr',DEFAULT_CIDR))
     user = options.get('ipc_user','galileo')
@@ -32,16 +36,26 @@ def target(options):
     if interface and (not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}',interface)
                       or interface in ('lo','usb0','piperusb0')):
         raise ValueError('请填 Cat 的独立有线网口，或留空自动选择')
+    # Keep the USB network reserved even when this installation uses Ethernet.
+    protected = [devices.USB_IP]
+    if profile == 'ethernet':
+        protected.append(devices.LAN_IP)
     if (host not in cidr.network or host==cidr.ip or not 8<=cidr.network.prefixlen<=30
-            or not cidr.network.is_private or cidr.network.overlaps(ipaddress.ip_network('192.168.56.0/24'))
+            or not cidr.network.is_private
+            or any(cidr.network.overlaps(ipaddress.ip_network(ips['arm']+'/24', strict=False))
+                   for ips in protected)
             or any(ip in (cidr.network.network_address,cidr.network.broadcast_address) for ip in (host,cidr.ip))):
-        raise ValueError('工控机与 Cat 有线地址须在同一私有网段，不能与 USB 网段重叠或使用相同地址')
-    return dict(ipc_host=str(host),ipc_cidr=str(cidr),cat_ip=str(cidr.ip),
-                ipc_user=user,ipc_interface=interface)
+        raise ValueError('工控机与 Cat 有线地址须在同一私有网段，不能与采集或 USB 网段重叠或使用相同地址')
+    cfg = dict(ipc_host=str(host),ipc_cidr=str(cidr),cat_ip=str(cidr.ip),
+               ipc_user=user,ipc_interface=interface)
+    if profile == 'ethernet':
+        cfg['connection_profile'] = profile
+    return cfg
 
 
 def route_info(run, host):
-    rows = json.loads(run('ip','-j','-4','route','get',host,check=False) or '[]')
+    family = '-6' if ':' in host else '-4'
+    rows = json.loads(run('ip','-j',family,'route','get',host,check=False) or '[]')
     return rows[0] if len(rows)==1 else {}
 
 
@@ -50,17 +64,33 @@ def configure_network(journal, opts, management, run):
     cfg = target(opts)
     host, source, chosen = cfg['ipc_host'],cfg['cat_ip'],cfg['ipc_interface']
     if management:
-        management = str(ipaddress.ip_address(management))
+        management = ipaddress.ip_address(management)
+        if management in ipaddress.ip_interface(cfg['ipc_cidr']).network:
+            raise RuntimeError('手柄地址与部署管理连接冲突，未修改手柄网络')
     ports = {row['name']:row for row in devices.scan()['ethernet']
              if row['name'] not in ('lo','usb0','piperusb0') and row['carrier']}
+    # Exclude both paths before considering an already configured IPC route.
+    # The upload may still be using a different management interface.
+    if devices.profile(cfg) == 'ethernet':
+        capture = route_info(run, devices.LAN_IP['arm'])
+        if (capture.get('dev') not in ports or capture.get('gateway')
+                or capture.get('prefsrc') != devices.LAN_IP['cat']):
+            raise RuntimeError('无法确认 Cat 到 ARM 的千兆采集网口，未修改手柄网络')
+        ports.pop(capture['dev'])
+    if management:
+        protected = route_info(run, str(management)).get('dev')
+        if not protected:
+            raise RuntimeError('无法确认部署管理网口，未修改手柄网络')
+        ports.pop(protected, None)
     route = route_info(run,host)
+    if route.get('dev') and route['dev'] not in ports and not route.get('gateway'):
+        raise RuntimeError('手柄目标已直连其他受保护的网口，未修改手柄网络')
     if (route.get('dev') in ports and not route.get('gateway') and route.get('prefsrc')==source
             and (not chosen or route.get('dev')==chosen)):
         return dict(cfg,ipc_interface=route['dev'])
-    protected = route_info(run,management).get('dev') if management else None
     choices = []
     for dev in ports:
-        if (chosen and dev!=chosen) or dev==protected:
+        if chosen and dev!=chosen:
             continue
         if run('ip','-4','route','show','default','dev',dev):
             continue
@@ -118,6 +148,7 @@ def material(home, owner, journal, key_name, run):
 
 def arm_install(journal, home, owner, request, run, owner_dir):
     cfg=target(request)
+    jump=_jump(cfg)
     for key in ('cat_key','ipc_key'):
         if not PUBLIC.fullmatch(request[key]):
             raise ValueError('主机公钥格式无效')
@@ -127,7 +158,7 @@ def arm_install(journal, home, owner, request, run, owner_dir):
     pubs={name:material(home,owner,journal,name,run) for name in ('relay','feed')}
     if pubs['relay']==pubs['feed']:
         raise RuntimeError('跳板和手柄源不能共用私钥')
-    hosts = USB['cat']+' '+request['cat_key']+'\n'+cfg['ipc_host']+' '+request['ipc_key']+'\n'
+    hosts = jump['cat']+' '+request['cat_key']+'\n'+cfg['ipc_host']+' '+request['ipc_key']+'\n'
     journal.write(directory/'hosts',hosts,0o600,owner)
     ssh = f"""Host x1w-ipc-feed
     HostName {cfg['ipc_host']}
@@ -136,9 +167,9 @@ def arm_install(journal, home, owner, request, run, owner_dir):
     ProxyCommand /usr/bin/ssh -F {directory}/ssh_config -T x1w-cat-jump
 
 Host x1w-cat-jump
-    HostName {USB['cat']}
+    HostName {jump['cat']}
     User {request['cat_user']}
-    BindAddress {USB['arm']}
+    BindAddress {jump['arm']}
     IdentityFile {directory}/relay
 
 Host *
@@ -162,6 +193,7 @@ Host *
 
 def relay_authorization(journal, home, owner, request, owner_dir):
     cfg=target(request)
+    jump=_jump(cfg)
     pub=request['relay']
     if not PUBLIC.fullmatch(pub):
         raise ValueError('无效跳板公钥')
@@ -175,13 +207,14 @@ def relay_authorization(journal, home, owner, request, owner_dir):
     label='piper-install-x1w-'+request['pair_id']
     if not re.fullmatch('[a-f0-9]{16}',request['pair_id']):
         raise ValueError('无效配对编号')
-    managed=re.compile(r'restrict,from="'+re.escape(USB['arm'])+
-        r'",command="/usr/bin/nc -4 -s [0-9.]+ -w 20 [0-9.]+ 22" '+PUBLIC.pattern+' '+re.escape(label))
+    sources = '|'.join(re.escape(ips['arm']) for ips in (devices.USB_IP, devices.LAN_IP))
+    managed=re.compile(r'restrict,from="(?:'+sources+
+        r')",command="/usr/bin/nc -4 -s [0-9.]+ -w 20 [0-9.]+ 22" '+PUBLIC.pattern+' '+re.escape(label))
     lines=[line for line in lines if not managed.fullmatch(line)]
     if any(pub.split()[1] in row.split() for row in lines if not row.lstrip().startswith('#')):
         raise RuntimeError('跳板公钥已有其他授权，请先核对，未作更改')
     command=f"/usr/bin/nc -4 -s {cfg['cat_ip']} -w 20 {cfg['ipc_host']} 22"
-    lines.append(f'restrict,from="{USB["arm"]}",command="{command}" {pub} {label}')
+    lines.append(f'restrict,from="{jump["arm"]}",command="{command}" {pub} {label}')
     journal.write(auth,'\n'.join(lines)+'\n',0o600,owner)
 
 

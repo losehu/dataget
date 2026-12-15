@@ -20,6 +20,7 @@ BG, PANEL, FIELD = '#0d1726', '#182739', '#24384d'
 TEXT, SUB, GOOD, BLUE = '#f1f6fa', '#abc0d4', '#60e6be', '#3065dc'
 FONT = 'Noto Sans CJK SC'
 MODES = ('完整安装', '仅补齐手柄、实时内核和对时', '仅重新分配相机')
+LINKS = {'USB RNDIS':'usb_rndis', '千兆网线':'ethernet'}
 VIEWS = ('腕部相机','左上视角','右上视角')
 UNUSED_VIEW = '不使用此视角'
 RESAMPLE = getattr(Image,'Resampling', Image).LANCZOS
@@ -66,8 +67,11 @@ class Wizard:
         self.choices = {}
         self.view_cards = []
         self.previous = session.previous()
+        self.link=tk.StringVar(value='千兆网线' if self.previous.get('connection_profile')=='ethernet' else 'USB RNDIS')
+        self.lan_host=tk.StringVar(value=devices.LAN_IP['cat'])
         self.vars = {k:tk.StringVar(value=v) for k,v in dict(
             host=session.USB,direct='',cat_user='cat',cat_password='',arm_password='',cat_sudo='',
+            ethernet_interface=self.previous.get('ethernet_interface') or '',
             vendor=options.vendor,offline_dir=options.offline_dir,usb='').items()}
         self.rebind=tk.BooleanVar(value=options.rebind)
         self.base=tk.BooleanVar(value=self.previous['base'])
@@ -81,7 +85,7 @@ class Wizard:
                            ('ipc_cidr',joystick.DEFAULT_CIDR),('ipc_interface',''),('ipc_password','')]:
             self.vars[name]=tk.StringVar(value=stored.get(name,value) if name!='ipc_password' else '')
         self.status=tk.StringVar(value='等待连接')
-        self.log_text=tk.StringVar(value='准备好 USB 3 数据线、两端的 USB-CAN 和两至三台 DCXIN 或三台 D435i。')
+        self.log_text=tk.StringVar(value='接好采集链路、两端的 USB-CAN 和两至三台 DCXIN 或三台 D435i。')
         self.top=tk.Frame(root,bg=BG)
         self.top.pack(fill='x',padx=24,pady=(13,8))
         label(self.top,'PiPER',19,GOOD,True).pack(side='left')
@@ -102,7 +106,7 @@ class Wizard:
         self.body=tk.Frame(root,bg=PANEL)
         self.body.pack(expand=True,fill='both',padx=24,pady=6)
         self.show_login()
-        root.after(1200,self.watch_usb)
+        root.after(1200,self.watch_links)
         root.protocol('WM_DELETE_WINDOW',self.quit)
         root.after(50,self.pump)
 
@@ -127,6 +131,7 @@ class Wizard:
         entry=tk.Entry(row,textvariable=self.vars[key],font=(FONT,10),show='●' if password else '',
                        fg=TEXT,bg=FIELD,insertbackground=TEXT,relief='flat',width=17)
         entry.pack(side='left',expand=True,fill='x',ipady=5,padx=(0,12))
+        return entry
 
     def check(self,row,text,var):
         tk.Checkbutton(row,text=text,variable=var,fg=TEXT,bg=PANEL,selectcolor=FIELD,
@@ -140,18 +145,29 @@ class Wizard:
     def show_login(self):
         self.page(0,'01    连接 ARM 与 LubanCat','连接并准备环境','回退上次部署')
         self.status.set('尚未更改配置')
-        label(self.body,'已开启 RNDIS 用默认地址。新板无 IP 可选择直连管理网口，自动分配临时地址。采集仍走 USB 3。',
-              10,SUB).pack(fill='x',padx=20,pady=(0,8))
+        row=self.row()
+        label(row,'采集链路',10,SUB,width=15).pack(side='left')
+        self.link_box=choice(row,self.link,list(LINKS),16)
+        self.link_box.pack(side='left')
+        self.link_box.bind('<<ComboboxSelected>>',lambda e:self.set_link())
+        self.link_hint=label(row,'',9,SUB)
+        self.link_hint.pack(side='left',padx=12)
         for a,b in [(('Cat 地址','host'), ('Cat 用户','cat_user')),
                     (('Cat 登录密码','cat_password',True),('Cat sudo 密码','cat_sudo',True))]:
             row=self.row()
-            self.field(row,*a)
+            entry=self.field(row,*a)
+            if a[1]=='host':
+                self.host_entry=entry
             self.field(row,*b)
         row=self.row()
         self.field(row,'ARM sudo 密码','arm_password',True)
-        label(row,'临时管理网口',10,SUB,width=15).pack(side='left')
-        self.lan_box=choice(row,self.vars['direct'],[''],23)
+        self.lan_label=label(row,'临时管理网口',10,SUB,width=15)
+        self.lan_label.pack(side='left')
+        self.lan_box=choice(row,self.vars['direct'],[''],18)
         self.lan_box.pack(side='left')
+        self.lan_box.bind('<<ComboboxSelected>>',lambda e:self.show_lan_rate())
+        self.lan_rate=label(row,'',10,SUB,True,width=18)
+        self.lan_rate.pack(side='left',padx=8)
         row=self.row()
         label(row,'USB 网口',10,SUB,width=15).pack(side='left')
         self.usb_box=choice(row,self.vars['usb'],[],36)
@@ -179,6 +195,17 @@ class Wizard:
         button(row,'查看部署日志',self.display_log).pack(side='left')
         button(row,'制作离线包',self.bundle).pack(side='left',padx=8)
         button(row,'实时内核状态',self.kernel_info).pack(side='left')
+        self.set_link()
+
+    def set_link(self):
+        lan=LINKS[self.link.get()]=='ethernet'
+        self.link_hint.config(text='请选择直连 Cat 的专用网口。采集、挂载和归档均走网线。' if lan else
+                              'RNDIS 需要 USB 3。新板无 IP 时可用临时管理网口自动分配地址。')
+        self.host_entry.config(state='disabled' if lan else 'normal',disabledbackground=BG,
+                               disabledforeground=SUB,textvariable=self.lan_host if lan else self.vars['host'])
+        self.lan_label.config(text='采集网口' if lan else '临时管理网口')
+        self.lan_box.config(textvariable=self.vars['ethernet_interface' if lan else 'direct'])
+        self.usb_box.config(state='disabled' if lan else 'readonly')
         self.probe()
 
     def set_mode(self):
@@ -222,7 +249,9 @@ class Wizard:
         def save():
             try:
                 if pair.get():
-                    joystick.target({k:v.get() for k,v in fields.items()})
+                    opts={k:v.get() for k,v in fields.items()}
+                    opts['connection_profile']=LINKS[self.link.get()]
+                    joystick.target(opts)
             except ValueError as e:
                 messagebox.showwarning('手柄设置',str(e),parent=dialog)
                 return
@@ -242,6 +271,9 @@ class Wizard:
         return bool(saved)
 
     def show_rate(self):
+        if LINKS[self.link.get()]=='ethernet':
+            self.usb_rate.config(text='不用于采集',fg=SUB)
+            return
         serial = self.usbs.get(self.vars['usb'].get())
         speed = self.usb_speeds.get(serial, 0)
         if serial:
@@ -256,38 +288,89 @@ class Wizard:
             text = f'{speed} Mbps' + (' · 达标' if speed >= 5000 else ' · 过低')
         self.usb_rate.config(text=text,fg=GOOD if speed >= 5000 else '#ffbb75')
 
-    def watch_usb(self):
+    def show_lan_rate(self):
+        if LINKS[self.link.get()]!='ethernet':
+            self.lan_rate.config(text='')
+            return
+        dev=self.vars['ethernet_interface'].get()
+        port=self.ports.get(dev,{})
+        speed=port.get('speed_mbps',0)
+        if not dev:
+            text='请选择网口'
+        elif not port:
+            text='未发现该网口'
+        elif not port.get('carrier'):
+            text='网线未接通'
+        elif not speed:
+            text='速率未知'
+        else:
+            text=f'{speed} Mbps' + (' · 达标' if speed==1000 else ' · 不符')
+        self.lan_rate.config(text=text,fg=GOOD if port.get('carrier') and speed==1000 else '#ffbb75')
+
+    def watch_links(self):
         try:
             if self.step == 0 and not self.busy:
                 self.probe(automatic=True)
         finally:
-            self.root.after(1200,self.watch_usb)
+            self.root.after(1200,self.watch_links)
 
     def probe(self, *, automatic=False):
         try:
             # Only sysfs reads during hotplug. CAN discovery calls udevadm.
             found=devices.scan(include_can=False)
             rows=found['rndis']
-            ports=[p['name'] for p in found.get('ethernet',[]) if p['carrier']]
+            ports={p['name']:dict(p) for p in found.get('ethernet',[])}
             if automatic and (rows,ports) == getattr(self,'last_scan',None):
                 return
             self.last_scan=(rows,ports)
-            self.lan_box.config(values=['',*ports])
+            self.ports=ports
+            lan=LINKS[self.link.get()]=='ethernet'
+            self.lan_box.config(values=['',*(name for name,p in ports.items() if lan or p['carrier'])])
+            self.show_lan_rate()
             self.usbs=options_for(rows,'USB')
             self.usb_speeds={r['serial']:r.get('speed_mbps',0) for r in rows}
             self.usb_box.config(values=list(self.usbs))
-            preferred=getattr(self,'usb_hint',self.previous['rndis_serial'])
+            preferred=getattr(self,'usb_hint',self.previous.get('rndis_serial'))
             self.vars['usb'].set(saved_choice(self.usbs,preferred))
             self.show_rate()
             if automatic:
+                return
+            if lan:
+                self.log('已发现 %d 个以太网口。网线须直连 Cat，协商速率应为 1000 Mbps。'%len(ports))
                 return
             self.log('识别到 %d 个 RNDIS 接口。'%len(rows) if rows else
                      '尚未发现 USB。首次开通可选择直连 Cat 的空闲管理网口，或填写已有管理地址。')
         except Exception as error:
             self.usbs={}
+            self.usb_speeds={}
+            self.ports={}
             self.last_scan=None
-            self.usb_rate.config(text='读取失败',fg='#ffbb75')
+            self.lan_box.config(values=[''])
+            self.usb_box.config(values=[])
+            self.show_lan_rate()
+            self.show_rate()
             self.log(str(error))
+
+    def connection_options(self):
+        """Use exactly one selected transport for all actions on the connection page."""
+        opts={k:v.get() for k,v in self.vars.items()}
+        opts['connection_profile']=LINKS[self.link.get()]
+        if opts['connection_profile']=='ethernet':
+            self.probe(automatic=True)
+            dev=opts['ethernet_interface']
+            try:
+                if not dev or dev not in self.ports:
+                    raise ValueError('请选择当前可见、直连 Cat 的专用采集网口')
+                devices.lan_binding({'ethernet':{'arm':self.ports[dev]}},'arm')
+            except ValueError as exc:
+                messagebox.showwarning('请核对采集网口',str(exc),parent=self.root)
+                return None
+            opts.update(host='',direct='',usb='')
+        else:
+            opts.update(ethernet_interface='',usb=self.usbs.get(opts['usb'],''))
+            if opts['direct']:
+                opts['host']=''
+        return opts
 
     def log(self,s):
         self.events.put(('log',str(s)))
@@ -411,7 +494,7 @@ class Wizard:
                 initial=next((k for k,v in self.capture_modes.items() if v==prior),initial)
             self.resolution=tk.StringVar(value=initial)
             choice(row,self.resolution,list(self.capture_modes),23).pack(side='left',padx=10)
-            label(row,'预览 1280 × 720    ·    录制使用原始 MJPG 画面',9,SUB).pack(side='left')
+            label(row,'相机输入 MJPEG，三路 1280 × 720、30 fps 支持 Cat 硬编 H.265',9,SUB).pack(side='left')
         container=tk.Frame(self.body,bg=PANEL)
         container.pack(fill='both',expand=True,padx=13,pady=10)
         usable=[d for d in result['cameras'] if not d.get('error') and d['usb_speed_mbps']>=5000]
@@ -483,12 +566,12 @@ class Wizard:
     def bundle(self):
         if self.busy:
             return
+        options=self.connection_options()
+        if options is None:
+            return
         target=filedialog.askdirectory(title='选空目录保存两端离线包',parent=self.root)
         if not target:
             return
-        options={k:v.get() for k,v in self.vars.items()}
-        if options['direct']:
-            options['host']=''
         def make():
             job=session.Session(options,self.log,self.confirm)
             try:
@@ -512,18 +595,19 @@ class Wizard:
         if not rollback and not self.rebind.get() and self.base.get() and self.pair.get() and not self.pair_confirmed:
             if not self.ipc_settings():
                 return
-        opts={k:v.get() for k,v in self.vars.items()}
-        if opts['direct']:
-            opts['host']=''
+        opts=self.connection_options()
+        if opts is None:
+            return
         opts['base']=self.previous['base'] if self.rebind.get() else self.base.get()
         opts['pair_joystick']=self.base.get() and self.pair.get()
         opts['supplement']=supplement
-        opts['usb']=self.usbs.get(opts['usb'],'')
         opts['rebind']=self.rebind.get()
         if not rollback and self.mode.get()==MODES[0] and opts['offline_dir'] and opts['vendor']:
             messagebox.showerror('目录冲突','使用离线包时，厂商 deb 应已包含在包内，请清空厂商目录。')
             return
         detail='继续将允许调整专用网口及服务，可能中断阻尼保持。安装过程不会启动跟随或回位。'
+        if opts['connection_profile']=='ethernet':
+            detail+='\n已选千兆网线 '+opts['ethernet_interface']+'。请确认该口直连 Cat。'
         if not rollback and not opts['rebind']:
             detail+='\n将以 ARM 为时间参考，在空闲时校准 Cat。必要时为 ARM 准备系统启动参数，不会自动重启。'
             if supplement:
@@ -627,7 +711,9 @@ class Wizard:
                     pass
         self.page(2,('增补配置' if extra else '03    双端部署')+('已完成，有待确认项' if warnings else '已完成'),'完成','查看日志')
         self.status.set('未启动机械臂')
-        items=[] if extra else ['USB RNDIS 与 CAN 身份','相机预览、视角和 SSHFS 数据目录']
+        link=('千兆网线 '+self.job.options['ethernet_interface']+' · 1000 Mbps'
+              if self.job.options.get('connection_profile')=='ethernet' else 'USB RNDIS')
+        items=[link] if extra else [link+' 与 CAN 身份','相机预览、视角和 SSHFS 数据目录']
         for text in items+self.job.results:
             label(self.body,'✓   '+text,10,GOOD,True).pack(fill='x',padx=24,pady=3)
         label(self.body,'备份编号  '+self.job.tag,10,SUB).pack(fill='x',padx=24,pady=6)

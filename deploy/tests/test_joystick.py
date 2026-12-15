@@ -37,6 +37,7 @@ class NetworkTests(Fixture):
             item.start()
             self.addCleanup(item.stop)
         self.direct = dict(dev='eth0', prefsrc='192.168.99.238')
+        self.capture = dict(dev='eth0', prefsrc='192.168.1.3')
         self.route = {}
         self.default = self.address = ''
         self.old = '11000000-aaaa-bbbb-cccc-111111111111'
@@ -46,6 +47,8 @@ class NetworkTests(Fixture):
     def ip(self, *args, **kwargs):
         self.calls.append(args)
         if args[:5] == ('ip', '-j', '-4', 'route', 'get'):
+            if args[-1] == '192.168.1.1':
+                return json.dumps([self.capture])
             if args[-1] == '192.168.1.2':
                 return json.dumps([dict(dev='eth0', prefsrc='192.168.1.3')])
             self.assertEqual(args[-1], joystick.DEFAULT_HOST)
@@ -94,6 +97,55 @@ class NetworkTests(Fixture):
         self.assertFalse(self.profile.exists())
         self.assertFalse(any(cmd[0] == 'nmcli' for cmd in self.calls))
         self.assertNotIn('ipc_network', self.journal.meta)
+
+    def test_ethernet_keeps_capture_and_management_out_of_ipc_selection(self):
+        self.route = self.direct
+        for opts in [dict(management='192.168.1.2'),
+                     dict(connection_profile='ethernet', management='192.168.1.1'),
+                     dict(connection_profile='ethernet', ipc_interface='eth0')]:
+            with self.subTest(opts=opts), self.assertRaises(RuntimeError):
+                self.configure(**opts)
+        self.ports[1]['carrier'] = True
+        with self.assertRaises(RuntimeError):
+            self.configure(connection_profile='ethernet', ipc_interface='eth1')
+        with self.assertRaises(RuntimeError):
+            self.configure(management='192.168.99.7', ipc_interface='eth1')
+        self.capture['dev'] = 'eth1'
+        with self.assertRaises(RuntimeError):
+            self.configure(connection_profile='ethernet', management='192.168.1.2')
+        self.assertFalse(self.journal.meta['files'])
+        self.assertFalse(any(cmd[0] == 'nmcli' for cmd in self.calls))
+
+    def test_ethernet_uses_other_port_and_keeps_profile_when_reused(self):
+        self.ports[1]['carrier'] = True
+        self.direct['dev'] = 'eth1'
+        cfg = self.configure(connection_profile='ethernet', management='192.168.1.1')
+        self.assertEqual(cfg['connection_profile'], 'ethernet')
+        self.assertEqual(cfg['ipc_interface'], 'eth1')
+        self.assertEqual(joystick.target(cfg), cfg)
+        self.assertIn('interface-name=eth1\n', self.profile.read_text())
+        self.calls.clear()
+        self.assertEqual(self.configure(**cfg), cfg)
+        self.assertFalse(any(cmd[0] == 'nmcli' for cmd in self.calls))
+
+    def test_unknown_capture_route_does_not_modify_ipc_port(self):
+        for route in ({}, dict(self.capture,gateway='192.168.1.2'),
+                      dict(self.capture,prefsrc='192.168.1.7'), dict(self.capture, dev='usb0')):
+            self.capture = route
+            with self.subTest(route=route), self.assertRaisesRegex(RuntimeError, '采集网口'):
+                self.configure(connection_profile='ethernet')
+        self.assertFalse(self.journal.meta['files'])
+        self.assertFalse(any(cmd[0] == 'nmcli' for cmd in self.calls))
+
+    def test_ethernet_rejects_overlapping_subnets_and_unknown_profile(self):
+        self.assertNotIn('connection_profile', joystick.target({}))
+        self.assertEqual(joystick.target({}), joystick.target(dict(connection_profile='usb_rndis')))
+        with self.assertRaises(ValueError):
+            joystick.target(dict(connection_profile='wifi'))
+        for host,cidr in [('192.168.1.80','192.168.1.81/24'), ('192.168.0.80','192.168.0.81/23'),
+                          ('192.168.56.80','192.168.56.81/24')]:
+            with self.subTest(cidr=cidr), self.assertRaises(ValueError):
+                joystick.target(dict(ipc_host=host,ipc_cidr=cidr,connection_profile='ethernet'))
 
     def test_refuse_management_default_configured_down_or_ambiguous_ports(self):
         with self.assertRaises(RuntimeError):
@@ -218,6 +270,29 @@ class PairingTests(Fixture):
             self.install()
         self.assertEqual(victim.read_text(), 'untouched')
         self.assertFalse(self.generated)
+
+    def test_ethernet_switch_updates_jump_host_and_retires_old_relay_restriction(self):
+        root = self.home / joystick.MANAGED
+        auth = self.home / '.ssh/authorized_keys'
+        auth.parent.mkdir(mode=0o700)
+        first = public_key(7) + ' independent operator\n'
+        auth.write_text(first)
+        for profile, local, remote in [('usb_rndis','192.168.56.100','192.168.56.1'),
+                                       ('ethernet','192.168.1.1','192.168.1.3'),
+                                       ('usb_rndis','192.168.56.100','192.168.56.1')]:
+            self.request.update(connection_profile=profile)
+            pubs = self.install()
+            self.authorize(relay=pubs['relay'])
+            self.assertEqual((root/'hosts').read_text().splitlines(),
+                             [remote + ' ' + self.request['cat_key'], '10.42.0.50 ' + self.request['ipc_key']])
+            ssh = (root/'ssh_config').read_text()
+            self.assertIn(f'Host x1w-cat-jump\n    HostName {remote}\n', ssh)
+            self.assertIn(f'    BindAddress {local}\n', ssh)
+            self.assertEqual(json.loads((root/'connection.json').read_text()), joystick.target(self.request))
+            self.assertEqual(auth.read_text(), first + f'restrict,from="{local}",command="/usr/bin/nc '
+                             '-4 -s 10.42.0.60 -w 20 10.42.0.50 22" ' + pubs['relay'] +
+                             ' piper-install-x1w-' + self.request['pair_id'] + '\n')
+        self.assertEqual(self.generated, 2)
 
     def test_cat_relay_only_accepts_arm_and_fixed_destination(self):
         auth = self.home/'.ssh/authorized_keys'

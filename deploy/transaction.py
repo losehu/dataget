@@ -127,9 +127,11 @@ class Journal:
                     and sha(p.read_bytes()) not in (item.get('installed'), item.get('pending'), item.get('digest'))):
                 raise RuntimeError('授权文件已被其他程序更改，请先核对 ' + path)
 
-    def restore(self):
+    def restore(self, *, defer=()):
         self.precheck()
         for path, item in reversed(list(self.meta['files'].items())):
+            if path in defer:
+                continue
             if not any(k in item for k in ('installed', 'pending', 'generated')):
                 continue
             p = Path(path)

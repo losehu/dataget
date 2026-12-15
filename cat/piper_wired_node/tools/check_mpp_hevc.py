@@ -1,4 +1,5 @@
 """Exercise three Cat MPP lanes with synthetic JPEGs, without opening cameras or CAN."""
+import argparse
 from contextlib import closing
 import hashlib
 import io
@@ -8,20 +9,20 @@ import subprocess
 import sys
 import tempfile
 
-from PIL import Image
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import hardware_hevc as hw
-import native_hdf5
 
 
-def check():
+def check(profile='usb_rndis'):
+    from PIL import Image
+    import hardware_hevc as hw
+    import native_hdf5
+
     # Run past the second keyframe to exercise both I- and P-frame handling.
     count = hw.GOP + 3
     cameras = [dict(name='cam%d' % i, pixel_format='MJPG', identity_method='uvc_port')
                for i in range(3)]
     cfg = dict(cameras=cameras, width=1280, height=720, fps=hw.FPS, recording_host='cat',
-               recording_codec='rk3588_mpp', connection_profile='usb_rndis')
+               recording_codec='rk3588_mpp', connection_profile=profile)
     result = {}
     with tempfile.TemporaryDirectory(prefix='piper-hevc-') as tmp:
         path = Path(tmp)/'test.hdf5'
@@ -60,4 +61,6 @@ def check():
 
 
 if __name__ == '__main__':
-    print(json.dumps(check()))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--profile', choices=('usb_rndis', 'ethernet'), default='usb_rndis')
+    print(json.dumps(check(parser.parse_args().profile)))

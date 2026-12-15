@@ -1,4 +1,4 @@
-"""Authenticated USB-only UTC reference. No network/control module imports.
+"""Authenticated UTC reference on a single paired interface. Standalone stdlib tool.
 
 On the Cat only this root-installed, isolated stdlib program runs with
 CAP_SYS_TIME. It never changes the time zone, RTC or monotonic clock.
@@ -6,6 +6,7 @@ CAP_SYS_TIME. It never changes the time zone, RTC or monotonic clock.
 import base64
 from contextlib import ExitStack, contextmanager
 import fcntl
+import hashlib
 import hmac
 import json
 import os
@@ -27,6 +28,7 @@ PROGRAM = '/usr/local/libexec/piper-timesync.py'
 KEY_PATH = '/etc/piper/time.key'
 FEED_LOCK = Path('/dev/shm/piper-base-command.lock')
 ARM, CAT, PORT = '192.168.56.100', '192.168.56.1', 45448
+ETH_ARM, ETH_CAT = '192.168.1.1', '192.168.1.3'
 
 # Exit codes are exposed via systemd, not via a user-writable status file.
 OK, SET, ARM_BUSY, CAT_BUSY, NTP, UNKNOWN, DELAY, OFFLINE, FAILED, INVALID = (0, *range(10, 19))
@@ -37,8 +39,8 @@ MESSAGES = {
     CAT_BUSY: 'LubanCat 有相机连接、未封口录制或归档任务，空闲后重试',
     NTP: '系统 NTP 已同步或其他校时服务正在管理时钟，未覆盖系统时间',
     UNKNOWN: '无法确认系统授时状态，暂缓校时',
-    DELAY: 'USB 往返延迟过高或采样期间时钟变化，暂缓校时',
-    OFFLINE: '未收到已认证的 ARM 时间，请检查 USB RNDIS、配对密钥与授时服务',
+    DELAY: '直连往返延迟过高或采样期间时钟变化，暂缓校时',
+    OFFLINE: '未收到已认证的 ARM 时间，请检查直连网口、配对密钥与授时服务',
     FAILED: 'LubanCat 无法设置系统时钟，请检查校时服务权限',
     INVALID: 'ARM 日期不在 2020 至 2099 年范围内，请核对参考时钟',
 }
@@ -55,10 +57,78 @@ def units(role):
     return [SERVER_UNIT] if role == 'arm' else [TIMER_UNIT]
 
 
-def files(role, plan, *, link=None):
-    """Journal.write(path, data, mode) tuples. No original link key is installed here."""
+def stock_offline_ntp(run):
+    """Identify the unmodified, disconnected Bullseye ntpd. Never change its state."""
+    try:
+        release = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
+                       if '=' in line)
+        if release['ID'].strip('"') != 'debian' or release['VERSION_ID'].strip('"') != '11':
+            return False
+        expected = dict(LoadState='loaded', ActiveState='active', UnitFileState='enabled',
+                        FragmentPath='/lib/systemd/system/ntp.service', DropInPaths='', NeedDaemonReload='no')
+        props = run('systemctl', 'show', 'ntp.service', '--all', '-p', ','.join([*expected, 'MainPID']))
+        state = dict(line.split('=', 1) for line in props.splitlines())
+        pid = state.pop('MainPID')
+        if state != expected or not re.fullmatch('[1-9][0-9]*', pid):
+            return False
+        # Debian's wrapper can override the packaged file with a DHCP-generated
+        # configuration. Only accept the exact default launch, including no -c.
+        argv = Path('/proc', pid, 'cmdline').read_bytes().split(b'\0')
+        if (argv[:5] != [b'/usr/sbin/ntpd', b'-p', b'/var/run/ntpd.pid', b'-g', b'-u']
+                or len(argv) != 7 or argv[6] or not re.fullmatch(rb'[1-9][0-9]*:[1-9][0-9]*', argv[5])):
+            return False
+        if run('dpkg-query', '-W', '-f=${Status}', 'ntp') != 'install ok installed' or run('dpkg', '--verify', 'ntp'):
+            return False
+        rows = [line.split() for line in run('dpkg-query', '-W', '-f=${Conffiles}', 'ntp').splitlines()]
+        config = {}
+        for name in ('/etc/ntp.conf', '/etc/default/ntp'):
+            path = Path(name)
+            if path.is_symlink() or not path.is_file():
+                return False
+            raw = path.read_bytes()
+            # dpkg stores MD5 for conffiles. Use it only to detect local edits.
+            digest = hashlib.md5(raw, usedforsecurity=False).hexdigest()
+            if [row for row in rows if row[:1] == [name]] != [[name, digest]]:
+                return False
+            config[name] = [line.split('#', 1)[0].strip() for line in raw.decode().splitlines()]
+        if list(filter(None, config['/etc/default/ntp'])) != ["NTPD_OPTS='-g'"]:
+            return False
+        sources = [line.split() for line in config['/etc/ntp.conf']
+                   if re.match(r'(?i)^(pool|server|peer|includefile|manycastclient|multicastclient|broadcastclient)\b', line)]
+        if sources != [['pool', f'{i}.debian.pool.ntp.org', 'iburst'] for i in range(4)]:
+            return False
+        for family in ('-4', '-6'):
+            if json.loads(run('ip', '-j', family, 'route', 'show', 'table', 'all', 'default')) != []:
+                return False
+        return run('timedatectl', 'show', '-p', 'NTPSynchronized', '--value') == 'no'
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return False
+
+
+def _endpoint(role, profile, device):
+    """Use the same fixed addresses when rendering systemd and running in isolation."""
     if role not in ('arm', 'cat'):
         raise ValueError('Invalid time sync role')
+    if profile == 'usb_rndis' and device is None:
+        return (ARM, CAT, 'piperusb0') if role == 'arm' else (CAT, ARM, 'usb0')
+    if (profile != 'ethernet' or not isinstance(device, str)
+            or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}', device)
+            or device in ('lo', 'piperusb0', 'usb0')):
+        raise ValueError('Invalid time sync profile or Ethernet interface')
+    return (ETH_ARM, ETH_CAT, device) if role == 'arm' else (ETH_CAT, ETH_ARM, device)
+
+
+def files(role, plan, *, link=None):
+    """Journal.write(path, data, mode) tuples. No original link key is installed here."""
+    profile = plan.get('connection_profile', 'usb_rndis')
+    device = None
+    if profile == 'ethernet':
+        try:
+            device = plan['ethernet'][role]['name']
+        except (KeyError, TypeError) as exc:
+            raise ValueError('Missing time sync Ethernet interface') from exc
+    _, peer, dev = _endpoint(role, profile, device)
+    extra = f' ethernet {dev}' if profile == 'ethernet' else ''
     user, home = plan[role + '_user'], plan[role + '_home']
     if (not re.fullmatch('[a-z_][a-z0-9_-]{0,30}', user) or user == 'root'
             or home != '/home/' + user):
@@ -67,12 +137,13 @@ def files(role, plan, *, link=None):
         link = base64.b64decode(plan['link'], validate=True)
     if not isinstance(link, bytes) or len(link) != 32:
         raise ValueError('Invalid link key')
-    key = hmac.digest(link, b'piper/usb-rndis/utc-time/v1', 'sha256')
+    context = b'piper/ethernet/utc-time/v1' if profile == 'ethernet' else b'piper/usb-rndis/utc-time/v1'
+    key = hmac.digest(link, context, 'sha256')
     result = [(PROGRAM, Path(__file__).read_text(), 0o644), (KEY_PATH, key, 0o600)]
     client = role == 'cat'
     cap = 'CAP_SYS_TIME' if client else ''
     service = f"""[Unit]
-Description=PiPER USB RNDIS UTC {role}
+Description=PiPER UTC {role} ({dev})
 After=NetworkManager.service
 StartLimitIntervalSec=0
 
@@ -81,7 +152,7 @@ Type={'oneshot' if client else 'simple'}
 User={user}
 WorkingDirectory=/
 UMask=0077
-ExecStart=/usr/bin/python3 -I -S -B {PROGRAM} {role} {home}
+ExecStart=/usr/bin/python3 -I -S -B {PROGRAM} {role} {home}{extra}
 LoadCredential=clock.key:{KEY_PATH}
 NoNewPrivileges=yes
 CapabilityBoundingSet={cap}
@@ -93,14 +164,14 @@ ProtectControlGroups=yes
 PrivateTmp=yes
 RestrictAddressFamilies=AF_INET AF_UNIX
 IPAddressDeny=any
-IPAddressAllow={ARM if client else CAT}/32
+IPAddressAllow={peer}/32
 Nice=10
 """
     if client:
         service += ('PrivateDevices=yes\nTimeoutStartSec=12s\nSuccessExitStatus=' +
                     ' '.join(str(v) for v in MESSAGES if v) + '\n')
         result.append(('/etc/systemd/system/' + TIMER_UNIT, f"""[Unit]
-Description=Retry PiPER UTC alignment when USB returns
+Description=Retry PiPER UTC alignment on {dev}
 
 [Timer]
 OnBootSec=15s
@@ -124,7 +195,7 @@ def status(role, run):
         if run('systemctl', 'is-active', units(role)[0], check=False) != 'active':
             return False, '时间服务未启动，请检查 ' + units(role)[0]
         if role == 'arm':
-            return True, 'ARM USB 授时服务已启动'
+            return True, 'ARM 直连授时服务已启动'
         run('systemctl', 'start', CLIENT_UNIT, timeout=16)
         code = int(run('systemctl', 'show', CLIENT_UNIT, '-p', 'ExecMainStatus', '--value'))
         return code in (OK, SET), MESSAGES.get(code, '校时服务返回未知状态 ' + str(code))
@@ -139,17 +210,20 @@ def verify(role, run):
 
 class Link:
     """Require IP_PKTINFO on Linux to bind ingress and egress without CAP_NET_RAW."""
-    def __init__(self, sock, role, key):
+    def __init__(self, sock, role, key, profile='usb_rndis', device=None):
         self.sock, self.key = sock, key
-        if role == 'arm':
-            self.local, self.peer, self.dev = ARM, CAT, 'piperusb0'
-        else:
-            self.local, self.peer, self.dev = CAT, ARM, 'usb0'
+        self.local, self.peer, self.dev = _endpoint(role, profile, device)
+        self.client = role == 'cat'
         self.addr = socket.inet_aton(self.local)
         sock.setsockopt(socket.IPPROTO_IP, PKTINFO, 1)
         sock.bind((self.local, PORT if role == 'arm' else 0))
 
+    def _paired(self, peer):
+        return peer[0] == self.peer and (not self.client or peer[1] == PORT)
+
     def send(self, peer, kind, nonce, challenge=EMPTY, stamp=0):
+        if not self._paired(peer):
+            raise ValueError('Unexpected time sync peer')
         data = PAYLOAD.pack(b'UTC1', kind, nonce, challenge, stamp)
         packet = data + hmac.digest(self.key, data, 'sha256')
         index = socket.if_nametoindex(self.dev)
@@ -164,8 +238,7 @@ class Link:
                 raise TimeoutError
             self.sock.settimeout(left)
             packet, anc, flags, peer = self.sock.recvmsg(PAYLOAD.size + 32, socket.CMSG_SPACE(IFACE.size))
-            if (flags or len(packet) != PAYLOAD.size + 32 or peer[0] != self.peer
-                    or (self.peer == ARM and peer[1] != PORT)):
+            if flags or len(packet) != PAYLOAD.size + 32 or not self._paired(peer):
                 continue
             interface = socket.if_nametoindex(self.dev)
             if not any((proto, tag) == (socket.IPPROTO_IP, PKTINFO) and len(raw) == IFACE.size
@@ -306,11 +379,11 @@ def respond(link, home, pending):
                     break
 
 
-def serve(home, key):
+def serve(home, key, profile='usb_rndis', device=None):
     while True:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                link = Link(sock, 'arm', key)
+                link = Link(sock, 'arm', key, profile, device)
                 pending = {}
                 while True:
                     try:
@@ -318,14 +391,14 @@ def serve(home, key):
                     except (TimeoutError, socket.timeout):
                         continue
         except OSError:
-            # Recreate the binding on late USB enumeration and reconnect.
+            # Recreate the binding when the paired interface comes up.
             time.sleep(4)
 
 
 def sample(link, nonce, challenge=EMPTY):
     start = time.monotonic_ns()
     before = time.time_ns()
-    link.send((ARM, PORT), PROBE if challenge == EMPTY else COMMIT, nonce, challenge)
+    link.send((link.peer, PORT), PROBE if challenge == EMPTY else COMMIT, nonce, challenge)
     _, kind, echo, token, stamp = link.receive(.35)
     stop = time.monotonic_ns()
     rtt = stop - start
@@ -373,27 +446,27 @@ def align(link, home):
                 return FAILED
             if abs(time.time_ns() - target) > TOLERANCE:
                 return FAILED
-            print('UTC correction %.3f ms, USB RTT %.3f ms' % (offset / 1e6, (stop - start) / 1e6))
+            print('UTC correction %.3f ms, RTT %.3f ms' % (offset / 1e6, (stop - start) / 1e6))
             return SET
         finally:
             try:
-                link.send((ARM, PORT), DONE, nonce, token)
+                link.send((link.peer, PORT), DONE, nonce, token)
             except OSError:
                 pass
 
 
 def main():
     role, home = sys.argv[1], Path(sys.argv[2])
+    profile, device = sys.argv[3:] if len(sys.argv) > 3 else ('usb_rndis', None)
+    _endpoint(role, profile, device)
     key = (Path(os.environ['CREDENTIALS_DIRECTORY']) / 'clock.key').read_bytes()
     if len(key) != 32:
         raise ValueError('Invalid clock credential')
     if role == 'arm':
-        serve(home, key)
-    if role != 'cat':
-        raise ValueError('Unknown role')
+        return serve(home, key, profile, device)
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            result = align(Link(sock, 'cat', key), home)
+            result = align(Link(sock, 'cat', key, profile, device), home)
     except OSError:
         result = OFFLINE
     print(MESSAGES[result])

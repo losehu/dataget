@@ -56,7 +56,9 @@ class Cameras:
             stream_cfg=link.cfg
             assert_wired(stream_cfg)
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            if self.cfg.get('record_on_nvidia') and link.cfg.get('connection_profile')=='usb_rndis':
+            compact_preview = (self.cfg.get('record_on_nvidia')
+                               and stream_cfg.get('connection_profile', 'ethernet') in ('usb_rndis', 'ethernet'))
+            if compact_preview:
                 self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,65536)
             self.socket.settimeout(2)
             self.socket.bind((stream_cfg['local_ip'], 0))
@@ -87,7 +89,7 @@ class Cameras:
                                    header.get('usb_path') != camera['usb_path']):
                         raise ValueError('远程 MJPEG 相机采集格式或 USB 端口不符')
                     expected = (width, height, None if native else 95)
-                    if self.cfg.get('record_on_nvidia') and link.cfg.get('connection_profile') == 'usb_rndis':
+                    if compact_preview:
                         expected = (480, height * 480 // width, 75)
                     dimension_ok = (header['width'], header['height'], header.get('jpeg_quality')) == expected
                     if (header['serial'] != camera['serial'] or not dimension_ok or header['format'] != 'JPEG'

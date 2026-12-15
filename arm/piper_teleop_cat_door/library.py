@@ -19,8 +19,8 @@ from transport_profiles import current_profile
 
 NAME = re.compile(r'episode_(\d+)(?:\.(pending|aborted|partial))?\.hdf5')
 RETAINED = ('accepted', 'retained_issues')
-RNDIS_CHUNK = 32 * 1024
-RNDIS_BYTES_PER_SECOND = 12_000_000
+MANIFEST_CHUNK = 32 * 1024
+MANIFEST_BYTES_PER_SECOND = 12_000_000
 REVIEW_OPEN_DELAYS = (.1, .2, .4, .8, 1.)
 SHORT_EOF = re.compile(r'truncated file:\s*eof\s*=\s*(\d+),[^)]*?stored_eof\s*=\s*(\d+)')
 
@@ -36,18 +36,19 @@ def _stamp(path):
 
 
 def _write_payload(temp, path, payload):
-    if (len(payload) <= RNDIS_CHUNK or path.name != 'manifest.json'
-            or not path.absolute().is_relative_to(MOUNT) or current_profile() != 'usb_rndis'):
+    if (len(payload) <= MANIFEST_CHUNK or path.name != 'manifest.json'
+            or not path.absolute().is_relative_to(MOUNT)
+            or current_profile() not in ('usb_rndis', 'ethernet')):
         temp.write(payload)
         temp.flush()
         return
     # The SSHFS mount shares the control link. Space writes from the end of
     # each flush so a blocked write never builds up a catch-up burst.
     view = memoryview(payload)
-    for start in range(0, len(view), RNDIS_CHUNK):
+    for start in range(0, len(view), MANIFEST_CHUNK):
         if start:
-            time.sleep(RNDIS_CHUNK / RNDIS_BYTES_PER_SECOND)
-        temp.write(view[start:start + RNDIS_CHUNK])
+            time.sleep(MANIFEST_CHUNK / MANIFEST_BYTES_PER_SECOND)
+        temp.write(view[start:start + MANIFEST_CHUNK])
         temp.flush()
 
 

@@ -23,6 +23,15 @@ def plan():
                 rndis=dict(name='enx012', serial='NEW_BOARD', speed_mbps=5000))
 
 
+def lan_plan():
+    result = plan()
+    result.pop('rndis')
+    result.update(connection_profile='ethernet', ethernet={
+        'arm': dict(name='enp3s0', mac='02:11:22:33:44:AB', carrier=True, speed_mbps=1000),
+        'cat': dict(name='eth0', mac='02:11:22:33:44:CD', carrier=True, speed_mbps=1000)})
+    return result
+
+
 class DeviceTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -58,6 +67,7 @@ class DeviceTests(unittest.TestCase):
         self.interface('phone', '1', 'rndis_host', 'OTHER')
         (self.net / 'phone/device/../idVendor').write_text('1234')
         self.interface('eth0', '1', 'igc')
+        self.interface('piperusb0', '1', 'gadget')
         (self.interface('wlan0', '1', 'iwlwifi') / 'wireless').mkdir()
         def properties(args, **kwargs):
             self.assertEqual(args[:5], ['udevadm', 'info', '-q', 'property', '-p'])
@@ -128,6 +138,82 @@ class DeviceTests(unittest.TestCase):
             profiles.validate_arm_device(network)
             with self.assertRaises(RuntimeError):
                 profiles.validate_arm_device(dict(network, rndis_serial='WRONG'))
+
+    def test_ethernet_binding_is_explicit_on_both_ends(self):
+        p = lan_plan()
+        old = dict(rndis_serial='OLD', data_local_ip='old', data_peer_ip='old', data_interface='old',
+                   interface='eth1', listen_profiles=[dict(interface='usb0')], ethernet_mac='old')
+        for role, peer in [('arm','cat'),('cat','arm')]:
+            cfg, net = devices.build_configs(role, p, {}, old)
+            self.assertEqual(cfg['connection_profile'], 'ethernet')
+            self.assertEqual(net['connection_profile'], 'ethernet')
+            self.assertEqual(net['interface'], p['ethernet'][role]['name'])
+            self.assertEqual(net['ethernet_interface'], net['interface'])
+            self.assertEqual(net['ethernet_mac'], p['ethernet'][role]['mac'].lower())
+            self.assertEqual(net['peer_ethernet_mac'], p['ethernet'][peer]['mac'].lower())
+            self.assertEqual((net['local_ip'], net['peer_ip']), (devices.LAN_IP[role], devices.LAN_IP[peer]))
+            self.assertFalse({'rndis_serial','data_interface','data_local_ip','data_peer_ip','listen_profiles'} & net.keys())
+            self.assertFalse(any('rndis' in k or 'usb_config' in k or k.endswith('.nmconnection')
+                                 for k in devices.system_files(role, p)))
+            usb = devices.build_configs(role, plan(), {}, net)[1]
+            self.assertNotIn('peer_ethernet_mac', usb)
+            self.assertNotIn('ethernet_mac', usb)
+            self.assertNotIn('ethernet_interface', usb)
+            self.assertEqual(usb['rndis_serial'], 'NEW_BOARD')
+        self.assertEqual(old['interface'], 'eth1')
+        self.assertEqual(p['ethernet']['cat']['mac'], '02:11:22:33:44:CD')
+
+    def test_invalid_lan_plan_never_falls_back(self):
+        for role in ('arm','cat'):
+            for change in [dict(name=name) for name in ('lo','piperusb0','usb0','bad/name','x\nfoo','z'*16)] + [
+                    dict(mac=''), dict(mac='00:00:00:00:00:00'), dict(mac='01:00:00:00:00:01'),
+                    dict(mac='ff:ff:ff:ff:ff:ff'), dict(carrier=False), dict(carrier=1),
+                    dict(speed_mbps=100), dict(speed_mbps='1000'), dict(speed_mbps=0)]:
+                p = lan_plan()
+                p['ethernet'][role].update(change)
+                with self.subTest(role=role, change=change), self.assertRaises(ValueError):
+                    devices.build_configs('arm', p, {}, {})
+        p = lan_plan()
+        p['ethernet']['cat']['mac'] = p['ethernet']['arm']['mac'].lower()
+        with self.assertRaisesRegex(ValueError, '重复'):
+            devices.build_configs('cat', p, {}, {})
+        with self.assertRaises(ValueError):
+            devices.build_configs('arm', dict(plan(), connection_profile='ethernet'), {}, {})
+        with self.assertRaises(ValueError):
+            devices.system_files('arm', dict(plan(), connection_profile='ethernet\nother'))
+
+    def test_runtime_checks_ethernet_identity_speed_and_fixed_endpoints(self):
+        p = lan_plan()
+        for port in p['ethernet'].values():
+            path = self.interface(port['name'], '1', 'igc')
+            (path/'address').write_text(port['mac'])
+            (path/'speed').write_text('1000\n')
+        for role, source in [('arm','arm/piper_teleop_cat_door'), ('cat','cat/piper_wired_node'),
+                             ('cat','arm/piper_teleop_cat_door/cat_side')]:
+            profiles = load_module(devices.ROOT / source / 'transport_profiles.py')
+            net = devices.build_configs(role, p, {}, {})[1]
+            path = self.net / net['interface']
+            with self.subTest(source=source), patch.object(profiles,'Path',return_value=self.net):
+                self.assertEqual(profiles.endpoint_profiles(net), [net])
+                profiles.validate_arm_device(net)
+                with self.assertRaises(RuntimeError):
+                    profiles.endpoint_profiles(dict(net, listen_profiles=[dict(interface='usb0')]))
+                if role == 'arm':
+                    self.assertEqual(profiles.arm_network(net,'ethernet'), net)
+                    with self.assertRaises(RuntimeError):
+                        profiles.arm_network(net,'usb_rndis')
+                for changes in [dict(ethernet_mac='02:00:11:22:33:44'), dict(ethernet_interface='eth1'),
+                                dict(interface='eth1'), dict(peer_ip='192.168.56.1'), dict(local_ip='10.0.0.1')]:
+                    with self.assertRaises(RuntimeError):
+                        profiles.validate_arm_device(dict(net, **changes))
+                (path/'speed').write_text('100')
+                with self.assertRaisesRegex(RuntimeError, '1000 Mbps'):
+                    profiles.validate_arm_device(net)
+                (path/'speed').write_text('1000')
+                (path/'phy80211').mkdir()
+                with self.assertRaisesRegex(RuntimeError, '身份'):
+                    profiles.validate_arm_device(net)
+                (path/'phy80211').rmdir()
 
     def test_legacy_udev_and_no_implicit_ethernet(self):
         profiles = load_module(devices.ROOT / 'arm/piper_teleop_cat_door/transport_profiles.py')

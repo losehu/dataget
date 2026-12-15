@@ -19,13 +19,16 @@ while (($#)); do
             printf '%s\n' 'PiPER 部署助手 · 在 ARM 主机的桌面终端运行' \
                './install.sh                         联网准备，由 ARM 向 Cat 传包' \
                './install.sh --headless --help         SSH 终端安装三路 DCXIN，无需图形桌面' \
+               '  --ethernet enp2s0                    指定 ARM 直连 Cat 的千兆采集网口，支持初装和重装' \
+               '  --direct 网口 或 --host 地址         仅设置 USB RNDIS 的管理连接，和 --ethernet 三选一' \
+               '  未指定链路时使用 USB 3 RNDIS。网线采集时请用空闲专用网口，保留 Wi-Fi 上网。' \
                '  --direct 网口 --prepare-only         仅用于上述 SSH 初装，先装依赖、驱动和程序，暂不配对' \
                './install.sh --offline-dir /目录       使用已有的 arm/ 和 cat/ 离线包' \
                './install.sh --vendor /目录            额外提供与 Cat 系统匹配的厂商 deb' \
                './install.sh --supplement              仅补齐手柄、实时内核和对时' \
                './install.sh --rebind                  仅重新分配相机' \
                './install.sh --preempt-status          仅读取 ARM 内核抢占状态' \
-               './install.sh --discover                仅读取本机 USB 和 CAN 信息' \
+               './install.sh --discover                仅读取本机以太网、USB 和 CAN 信息' \
                './install.sh --self-test               运行模拟测试，无需连接硬件'
             exit 0 ;;
         --rebind|--supplement) gui+=("$1"); shift ;;

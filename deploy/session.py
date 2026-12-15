@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from . import devices, direct, layout, transport, joystick
+from . import devices, direct, layout, transport, joystick, lan
 
 PY = '/usr/bin/python3'
 USB = transport.REMOTE
@@ -27,6 +27,7 @@ def select(rows, serial='', label='设备'):
 
 def previous():
     home = Path.home()
+    network = layout.json_at(home/layout.SHARED/'network.json')
     cfg = layout.json_at(home/layout.DOOR/'config.json')
     cameras = {c['name']:dict(factory_serial=c.get('factory_serial'), rotation=c.get('preview_rotation_cw',0))
                for c in cfg.get('cameras',[])}
@@ -35,7 +36,10 @@ def previous():
                 mode=[cfg.get('width',1280),cfg.get('height',720),cfg.get('fps',30)],
                 arm_serial=cfg.get('adapter_serials',{}).get(cfg.get('leader','')),
                 cat_serial=cfg.get('remote_adapter_serial'),
-                rndis_serial=layout.json_at(home/layout.SHARED/'network.json').get('rndis_serial'))
+                connection_profile=network.get('connection_profile','usb_rndis'),
+                ethernet_interface=network.get('ethernet_interface',''),
+                ethernet_mac=network.get('ethernet_mac',''),peer_ethernet_mac=network.get('peer_ethernet_mac',''),
+                rndis_serial=network.get('rndis_serial'))
 
 
 def rollback_pair(perform, roles, tag, log):
@@ -61,15 +65,24 @@ def rollback_pair(perform, roles, tag, log):
 
 
 class Session:
+    ethernet_interface=''
+    ethernet=None
     def __init__(self, options, log, confirm):
         self.options, self.log, self.confirm = options, log, confirm
         self.user = getpass.getuser()
         self.home = Path.home()
         layout.account(self.user,str(self.home))
         self.direct = options.get('direct','')
+        if devices.profile(options)=='ethernet':
+            self.ethernet_interface=options.get('ethernet_interface','')
+            if not self.ethernet_interface or self.direct or options.get('host') or options.get('usb'):
+                raise ValueError('千兆采集请单独选择直连 Cat 的物理网口')
+            if not shutil.which('ip') or not lan.connected(self.ethernet_interface,direct._run):
+                self.direct=self.ethernet_interface
         if self.direct and options.get('host'):
             raise ValueError('临时管理网口和已有 Cat 地址只能选一项')
-        self.host = None if self.direct else transport.host_ip(options['host'] or USB)
+        self.host = None if self.direct else transport.host_ip(options['host'] or
+                    (devices.LAN_IP['cat'] if self.ethernet_interface else USB))
         self.direct_guard = None
         self.tag = datetime.now().strftime('%Y%m%d-%H%M%S-')+secrets.token_hex(4)
         self.board = self.ipc = self.preview_worker = None
@@ -104,9 +117,14 @@ class Session:
             self.direct_guard=direct.reserve(self.tag)
             endpoint=self.step('arm','direct-up',interface=self.direct)
             self.host=transport.host_ip(endpoint['host'])
+            self.direct_mac=endpoint['mac']
             self.log('找到管理网线对端 '+endpoint['mac']+'，请核对 Cat 的 SSH 指纹')
+        self.login_board()
+
+    def login_board(self, expected=None):
+        confirm=self.confirm if expected is None else lambda *_:True
         self.board = transport.Board(self.host,self.options['cat_user'],
-                                     self.options['cat_password'],self.confirm)
+                                     self.options['cat_password'],confirm,expected=expected)
         self.board.upload()
         identity = json.loads(self.board.py('-c',
             'import json,os,platform,pwd;print(json.dumps([pwd.getpwuid(os.getuid()).pw_dir,platform.machine()]))'))
@@ -188,6 +206,61 @@ class Session:
         self.step('arm','network',rndis=self.rndis)
         self.rndis = select(devices.scan()['rndis'],self.rndis['serial'])
 
+    def lan_ports(self, installed):
+        cat=self.step('cat','lan-inspect',installed=installed)
+        arm=self.step('arm','lan-inspect',installed=installed,interface=self.ethernet_interface,
+                      peer_mac=cat['mac'])
+        if not installed and cat['mac']!=self.direct_mac:
+            raise RuntimeError('网线对端与 DHCP 租约不符')
+        if self.rebind or self.options.get('supplement'):
+            old=self.previous
+            if (not installed or old.get('connection_profile')!='ethernet'
+                    or old.get('ethernet_mac')!=arm['mac'] or old.get('peer_ethernet_mac')!=cat['mac']
+                    or old.get('ethernet_interface')!=arm['name']):
+                raise RuntimeError('千兆采集网卡与原配对不一致，请完整安装')
+        return dict(arm=arm,cat=cat)
+
+    def setup_lan(self):
+        self.log('核对千兆网线两端的地址、网卡身份和路由')
+        if not self.direct:
+            self.ethernet=self.lan_ports(True)
+            return
+        ports=self.lan_ports(False)
+        plan=dict(connection_profile='ethernet',ethernet=ports)
+        for role in ('arm','cat'):
+            self.step(role,'lan-prepare',plan=plan)
+        self.log('已确认直连 '+ports['arm']['name']+' ↔ '+ports['cat']['name']+
+                 '，切换到千兆采集地址，不更改默认网关')
+        key=self.board.host_key
+        self.handoff_key=key
+        self.step('cat','lan-activate')
+        self.board.close()
+        self.board=None
+        self.step('arm','lan-activate')
+        self.step('arm','direct-down')
+        self.direct_guard.close()
+        self.direct_guard=None
+        self.direct=''
+        self.host=devices.LAN_IP['cat']
+        for attempt in range(12):
+            if lan.connected(self.ethernet_interface,direct._run):
+                try:
+                    current=transport.Board.read_key(self.host)
+                except RuntimeError:
+                    pass
+                else:
+                    if current!=key:
+                        raise RuntimeError('千兆直连主机指纹发生变化，未发送凭据')
+                    break
+            time.sleep(.65)
+        else:
+            raise RuntimeError('千兆网线静态地址未生效，未启用采集服务')
+        self.login_board(expected=key)
+        self.handoff_key=None
+        self.ethernet=self.lan_ports(True)
+        if self.ethernet!=ports:
+            raise RuntimeError('千兆采集网卡在安装时发生变化')
+
     def connect(self):
         if self.host==USB and not self.rebind:
             self.setup_usb()
@@ -195,6 +268,9 @@ class Session:
         self.open()
         self.start('arm')
         self.start('cat')
+        if self.ethernet_interface:
+            self.setup_lan()
+            return self.inventory()
         if self.rebind:
             self.rndis = select(devices.scan()['rndis'], self.options.get('usb',''), 'USB 直连')
             if self.board.host_key != transport.Board.read_key(USB):
@@ -314,19 +390,27 @@ class Session:
             current=layout.json_at(self.home/layout.DOOR/'base_velocity.json')
             if not (current.get('source_command') or (current.get('source') or {}).get('host')):
                 raise ValueError('请在手柄设置中填写工控机连接信息')
-        return dict(arm_user=self.user,arm_home=str(self.home),arm_uid=os.getuid(),arm_gid=os.getgid(),
+        plan=dict(arm_user=self.user,arm_home=str(self.home),arm_uid=os.getuid(),arm_gid=os.getgid(),
                     cat_user=self.board.user,cat_home=self.cat_home,host_key=self.board.host_key,
                     pair_id=hashlib.sha256(self.board.host_key.encode()).hexdigest()[:16],
                     base=base,desktop=str(self.desktop),pair_joystick=pairing,rebind=self.rebind)
+        if self.ethernet_interface:
+            if not self.ethernet:
+                raise ValueError('请先核对千兆网卡')
+            plan.update(connection_profile='ethernet',ethernet=self.ethernet)
+        return plan
 
     def supplement(self, base):
         self.open()
-        if self.board.host_key!=transport.Board.read_key(USB):
+        if self.ethernet_interface:
+            self.ethernet=self.lan_ports(not self.direct)
+        elif self.board.host_key!=transport.Board.read_key(USB):
             raise RuntimeError('USB 目标与管理连接的主机指纹不一致')
         plan=self.common_plan(base)
         for role in ('arm','cat'):
             self.start(role)
-        identities=[self.step(role,'existing')['key_digest'] for role in ('arm','cat')]
+        extra={'connection_profile':'ethernet'} if self.ethernet_interface else {}
+        identities=[self.step(role,'existing',**extra)['key_digest'] for role in ('arm','cat')]
         if identities[0]!=identities[1]:
             raise RuntimeError('两端密钥不一致，请先进行完整安装')
         plan.update(supplement=True,key_digest=identities[0],rebind=False)
@@ -337,12 +421,14 @@ class Session:
         plan=self.common_plan(base)
         plan.update(arm_can=select(live['arm'],arm_serial,'主臂 CAN'),
                     cat_can=select(live['cat'],cat_serial,'从臂 CAN'),
-                    rndis=select(live['rndis'],self.rndis['serial'],'USB 直连'),
                     assignments=assignments,cameras=self.cameras,mode=self.previous['mode'])
+        if not self.ethernet_interface:
+            plan['rndis']=select(live['rndis'],self.rndis['serial'],'USB 直连')
         if self.rebind:
             old=self.previous
             if (plan['arm_can']['id_serial']!=old['arm_serial'] or cat_serial!=old['cat_serial']
-                    or (old['rndis_serial'] and plan['rndis']['serial']!=old['rndis_serial'])):
+                    or old.get('connection_profile','usb_rndis')!=devices.profile(plan)
+                    or (not self.ethernet_interface and old['rndis_serial'] and plan['rndis']['serial']!=old['rndis_serial'])):
                 raise ValueError('已配对设备已变更，请用完整部署模式')
         for role in ('arm','cat'):
             layout.configs(role,plan,{})
@@ -366,7 +452,7 @@ class Session:
                 state=result['preempt']
                 self.log(state['message'])
                 (self.results if state['active'] else warnings).append(state['message'])
-        self.log('检查两端新增服务' if supplement else '检查 USB 路由、服务、CAN 身份、挂载和相机预览')
+        self.log('检查两端新增服务' if supplement else '检查直连路由、服务、CAN 身份、挂载和相机预览')
         for result in self.verify(supplement):
             if 'time_message' in result:
                 self.log(result['time_message'])
@@ -392,11 +478,43 @@ class Session:
 
     def cancel(self):
         if self.pending:
+            if getattr(self,'handoff_key',None) and self.board is None:
+                self.resume_handoff()
             self.stop_preview()
             if 'ipc' in self.roles:
                 self.recover_ipc(self.tag,self.roles)
             rollback_pair(self.step,self.roles,self.tag,self.log)
             self.pending=False
+            self.restore_lan(self.roles,self.tag)
+
+    def resume_handoff(self):
+        # The installation lost its first SSH session while changing addresses.
+        # Never send credentials through another route or to another device.
+        for attempt in range(5):
+            for dest,source in ((devices.LAN_IP['cat'],devices.LAN_IP['arm']),
+                                (direct.HOST,direct.LOCAL)):
+                r=lan.route(dest,direct._run)
+                if (r.get('dev')!=self.ethernet_interface or r.get('prefsrc')!=source
+                        or r.get('gateway')):
+                    continue
+                try:
+                    if transport.Board.read_key(dest)!=self.handoff_key:
+                        continue
+                except RuntimeError:
+                    continue
+                self.host=dest
+                self.login_board(expected=self.handoff_key)
+                self.handoff_key=None
+                return
+            time.sleep(1)
+        raise RuntimeError('原 Cat 尚未在指定网口恢复连接，保留两端备份。请恢复网线后用原批次回退')
+
+    def restore_lan(self, roles, tag):
+        if self.ethernet_interface:
+            for role in ('cat','arm'):
+                if role in roles:
+                    if self.step(role,'lan-restore',tag=tag).get('scheduled'):
+                        self.log(role+' 正在恢复安装前的网口设置')
 
     def rollback(self):
         self.open()
@@ -425,6 +543,7 @@ class Session:
             self.open_ipc(info)
             self.recover_ipc(tag,roles,required=dict(local).get(tag)=='installed')
         rollback_pair(self.step,roles,tag,self.log)
+        self.restore_lan(roles,tag)
         return tag
 
     def close(self):

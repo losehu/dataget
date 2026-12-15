@@ -33,7 +33,12 @@ class CatalogTest(unittest.TestCase):
             f.create_dataset('action', shape=(3, 7))
         return SimpleNamespace(path=path, episode_id=idx, frames=3, quality={'issues': list(issues)})
 
-    def test_rndis_snapshot_spaces_chunks_even_after_a_stall(self):
+    def test_direct_link_snapshot_spaces_chunks_even_after_a_stall(self):
+        for profile in ('ethernet', 'usb_rndis'):
+            with self.subTest(profile=profile):
+                self.check_pacing(profile)
+
+    def check_pacing(self, profile):
         payload = b'a' * 32768 + b'b' * 32768 + b'tail'
         now = 0
         writes = []
@@ -49,7 +54,7 @@ class CatalogTest(unittest.TestCase):
         temp = Mock()
         temp.write.side_effect = lambda block: writes.append((now, bytes(block)))
         temp.flush.side_effect = flush
-        with patch.object(library, 'current_profile', return_value='usb_rndis'), \
+        with patch.object(library, 'current_profile', return_value=profile), \
                 patch.object(library, 'time', SimpleNamespace(sleep=advance)):
             library._write_payload(temp, Path(storage.MOUNT) / 'batch/manifest.json', payload)
         self.assertEqual([len(data) for _, data in writes], [32768, 32768, 4])
@@ -61,10 +66,11 @@ class CatalogTest(unittest.TestCase):
         self.assertAlmostEqual(writes[2][0], .2 + 2 * interval)
         self.assertEqual(now, writes[-1][0])
 
-    def test_only_large_rndis_mount_snapshots_are_paced(self):
+    def test_only_large_direct_mount_snapshots_are_paced(self):
         root = Path(storage.MOUNT)
         for path, profile, size in (
-            (root / 'manifest.json', 'ethernet', 65536),
+            (root / 'manifest.json', 'ethernet', 32768),
+            (root / 'manifest.json', 'unknown', 65536),
             (root / 'manifest.json', 'usb_rndis', 32768),
             (root / 'raw/episode_000001.quality.json', 'usb_rndis', 65536),
             (self.path, 'usb_rndis', 65536),

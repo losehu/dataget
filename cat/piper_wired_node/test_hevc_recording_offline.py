@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from camera_roles import validate_recorded_camera_manifest
+import hardware_hevc
 import local_recorder
 import recorder
 
@@ -33,7 +34,11 @@ class CodecSelection(unittest.TestCase):
         for link, mode, local, requested, expected in [
                 ('usb_rndis', cfg, None, 'mjpeg', 'rk3588_mpp'),
                 ('usb_rndis', cfg, 'mjpeg', 'rk3588_mpp', 'mjpeg'),
-                ('ethernet', cfg, 'rk3588_mpp', 'rk3588_mpp', 'mjpeg'),
+                ('ethernet', cfg, None, 'mjpeg', 'rk3588_mpp'),
+                ('ethernet', cfg, 'mjpeg', 'rk3588_mpp', 'mjpeg'),
+                ('ethernet', dict(cfg, cameras=cfg['cameras'][:2]), None, 'rk3588_mpp', 'mjpeg'),
+                ('ethernet', dict(cfg, width=1920, height=1080), None, 'rk3588_mpp', 'mjpeg'),
+                ('unknown', cfg, 'rk3588_mpp', 'rk3588_mpp', 'mjpeg'),
                 ('usb_rndis', dict(cfg, width=1920, height=1080), None, 'rk3588_mpp', 'mjpeg'),
                 ('usb_rndis', dict(cfg, fps=60), None, 'rk3588_mpp', 'mjpeg'),
                 ('usb_rndis', dict(cfg, cameras=cfg['cameras'][:2]), None, 'rk3588_mpp', 'mjpeg'),
@@ -47,7 +52,10 @@ class CodecSelection(unittest.TestCase):
                 client = dict(mode, data_root='/mnt/piper_cat', recording_codec=requested)
                 service = local_recorder.LocalRecorder(SimpleNamespace(cfg=mode), link)
                 service.command(dict(type='START', task='trial', request='a'*32, cfg=client, diagnostic=True))
-                self.assertEqual(build.call_args.args[0]['recording_codec'], expected)
+                selected = build.call_args.args[0]
+                self.assertEqual(selected['recording_codec'], expected)
+                self.assertEqual(selected['connection_profile'], link)
+                self.assertEqual(hardware_hevc.hardware_enabled(selected), expected == 'rk3588_mpp')
                 self.assertEqual(client['recording_codec'], requested)
         with patch.dict(os.environ, PIPER_CAT_CODEC='invalid'), self.assertRaises(ValueError):
             local_recorder.recording_codec(cfg, 'usb_rndis')
