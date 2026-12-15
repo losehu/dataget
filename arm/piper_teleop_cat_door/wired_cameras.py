@@ -17,6 +17,10 @@ CAPTURE_MAX_AGE = .2
 CAPTURE_REFRESH_TIMEOUT = .060
 
 
+class CaptureNotReady(RuntimeError):
+    """No complete fresh camera set yet. Fatal once motion preparation begins."""
+
+
 class Cameras:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -156,6 +160,8 @@ class Cameras:
             now = time.monotonic()
             stamp = status.get('t')
             if status.get('error'):
+                if status['error'] == 'LubanCat 本地相机尚未就绪或采集超时':
+                    raise CaptureNotReady('LubanCat 相机采集端异常：' + status['error'])
                 raise RuntimeError('LubanCat 相机采集端异常：' + str(status['error']))
             if not finite_number(stamp) or now - link.clock.local(stamp) > CAPTURE_MAX_AGE:
                 raise RuntimeError('LubanCat 本地采集状态心跳中断')

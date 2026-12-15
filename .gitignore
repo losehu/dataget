@@ -1,4 +1,5 @@
 arm/piper_teleop_cat_door/robot_model/
 arm/piper_teleop_cat_door/logs/
 arm/piper_teleop_cat_door/operations.jsonl
+arm/piper_teleop_cat_door/leader_mount*.json
 __pycache__/

@@ -12,6 +12,7 @@ import numpy as np
 from collector_support import describe, follow_settings
 from control_timing import ControlTiming, current_cycle, request_realtime
 from wired_client import open_bus, get_link, RemoteBus
+from wired_cameras import CaptureNotReady
 
 from hardware import (arm_locks, bounded_target, check_interfaces, command_target, emergency,
                       transmit, watchdog, FirmwareHeartbeat, FramesUnavailable, restore_leader_drag)
@@ -166,6 +167,32 @@ class TrackingGuard:
             raise RuntimeError('can1 J%d 目标明显超前且 1 秒未有效运动，停止' % (stalled[0]+1))
 
 
+# The optional override is specific to this station and its leader adapter.
+# The V3 installation_pos byte is independent of MOVE J speed and follow preset.
+LEADER_MOUNTS = {'upright': 1, 'left': 2, 'right': 3, 'inverted': 4}
+
+
+def read_leader_mount(root, cfg):
+    path = root / 'leader_mount.json'
+    try:
+        raw = path.read_text()
+    except FileNotFoundError:
+        return 0  # No installation command on an unconfigured station.
+    setup = json.loads(raw)
+    if not isinstance(setup, dict) or set(setup) != {'adapter_serial', 'position'}:
+        raise ValueError('主臂安装配置格式有误，请检查 leader_mount.json')
+    name = setup['position']
+    if not isinstance(name, str) or name not in LEADER_MOUNTS:
+        raise ValueError('主臂安装方向无效，请检查 leader_mount.json')
+    channel = cfg['leader']
+    expected = cfg['adapter_serials'].get(channel)
+    if (not isinstance(expected, str) or not expected or expected != setup['adapter_serial']
+            or channel in ('netcan0', cfg['follower'])
+            or expected == cfg['adapter_serials'].get(cfg['follower'])):
+        raise ValueError('主臂安装方向和当前 USB-CAN 绑定不匹配，请重新核对主臂底座')
+    return LEADER_MOUNTS[name]
+
+
 class Controller:
     def __init__(self, cfg, leader, follower, cameras):
         self.cfg, self.leader, self.follower, self.cameras = dict(cfg), leader, follower, cameras
@@ -174,6 +201,8 @@ class Controller:
         # Choose once, while stopped. The standard preset uses the original
         # position controller; it never instantiates the live MIT gain watcher.
         here = Path(__file__).resolve().parent
+        self.leader_mount = read_leader_mount(here, self.cfg)
+        self.mount_check = None
         mit_file, mit_cfg = follow_settings(cfg, here)
         self.cfg['mit_assist'] = mit_cfg
         self.mit = MitAssist(dict(cfg, mit_assist=mit_cfg)) if mit_cfg.get('enabled') else None
@@ -318,6 +347,8 @@ class Controller:
                 self.stop_context = dict(source=threading.current_thread().name,
                                          mono=time.monotonic(), episode=getattr(ep, 'episode_id', None),
                                          queue_depth=samples.qsize() if samples is not None else None)
+                if getattr(self, 'mount_check', None):
+                    self.stop_context['mount_check'] = self.mount_check.copy()
                 self.error = guard.get(self.watchdog_code.value, reason or '控制器异常退出（未返回原因）')
         self.stop.set()
 
@@ -385,6 +416,63 @@ class Controller:
             except FramesUnavailable:
                 continue
         raise RuntimeError(reader.channel + ' 准备后 3 秒内未收到完整正常的新状态，请检查机械臂')
+
+    def prepare_leader_mount(self, leader_bus, probe):
+        """Apply the V3 installation preset separately, strictly before enabling."""
+        if not self.leader_mount:
+            return
+        self.phase = '设置主臂安装方向，等待关节反馈稳定 · Esc 取消'
+
+        def require_disabled(reader):
+            _, enabled = reader.status()
+            if any(enabled):
+                raise RuntimeError(reader.channel + ' 驱动仍使能，无法安全配置主臂安装方向')
+
+        probe.check()
+        require_disabled(self.follower)
+        require_disabled(self.leader)
+        # V3/V2_piper_set_installation_pos.py uses zero speed. Do not mix
+        # this mode change with a pose target or with the periodic MOVE J.
+        self.send(transmit, leader_bus, 0x151, [1, 1, 0, 0, 0, self.leader_mount, 0, 0])
+        start = time.monotonic()
+        ids = [0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8] + list(range(0x261, 0x267))
+        previous = [start] * len(ids)
+        stable = None
+        stats = self.mount_check = dict(position=self.leader_mount, wait_ms=0, max_gap_ms=0)
+        while time.monotonic() - start < 3:
+            self.pause(.02)
+            probe.check()
+            require_disabled(self.follower)
+            now = time.monotonic()
+            stats['wait_ms'] = round((now-start)*1000)
+            try:
+                require_disabled(self.leader)
+                frames = self.leader.get(ids, max_age=.25)
+            except FramesUnavailable as exc:
+                stats['last_missing'] = str(exc)
+                stable = None
+                continue
+            times = [stamp for _, stamp in frames]
+            oldest = min(times)
+            gaps = [max(now-t, t-prev) for t,prev in zip(times,previous)]
+            previous = times
+            gap = max(gaps)
+            if gap*1000 > stats['max_gap_ms']:
+                stats.update(max_gap_ms=round(gap*1000, 1), slowest_id=hex(ids[gaps.index(gap)]))
+            # Require a continuous half second of new samples on *every* ID.
+            # Never carry a pre-configuration frame into homing.
+            if oldest <= start or gap > .12:
+                stable = None
+                continue
+            if stable is None:
+                stable = max(times)
+            if oldest - stable >= .5:
+                require_capture(self.cameras)
+                probe.check()
+                require_disabled(self.follower)
+                require_disabled(self.leader)
+                return
+        raise RuntimeError(self.leader.channel + ' 设置安装方向后 3 秒内反馈未稳定，未启动回位')
 
     def home_arms(self, bus, leader_bus, probe):
         """Start both trajectories before waiting for either to finish.
@@ -631,9 +719,22 @@ class Controller:
                 return result
         raise RuntimeError('can0 恢复拖动后未取得新的初始姿态数据，已停止；未启动跟随')
 
+    def wait_startup_capture(self):
+        """Only wait for cold cameras before reset, role switch or motor enable."""
+        deadline = time.monotonic() + 1.5
+        while True:
+            try:
+                return require_capture(self.cameras)
+            except CaptureNotReady:
+                if time.monotonic() >= deadline:
+                    raise
+                self.phase = '等待相机采集就绪 · Esc 取消'
+                self.pause(.02)
+
     def prepare(self, bus, probe):
         # The single Start button authorizes preparation, with both arms supported.
-        require_capture(self.cameras)
+        self.wait_startup_capture()
+        self.phase = '检查两端 CAN 是否稳定，请保持支撑…'
         status, _ = self.follower.status(allow_estop=True)
         try:
             self.leader.status(allow_estop=True)
@@ -657,6 +758,7 @@ class Controller:
         # Plan + operator confirmation happen before any command: arms untouched, watchdog not armed.
         self.home_plan = self.plan_follower_home(probe) if self.home_cfg.get('enabled') else None
         status, _ = self.follower.status(allow_estop=True)
+        require_capture(self.cameras)
         self.heartbeat.value = time.monotonic()
         self.armed.set()
         self.phase = '自动准备双臂回位模式，请保持支撑…'
@@ -675,6 +777,7 @@ class Controller:
             self.send(transmit, leader_bus, 0x470, [0xFC, 0, 0, 0, 0, 0, 0, 0])
             self.wait_follower_after_setup(role_at, probe)
             self.wait_arm_after_setup(self.leader, role_at, probe)
+            self.prepare_leader_mount(leader_bus, probe)
             self.home_arms(bus, leader_bus, probe)
             raw, ts = self.restore_leader_after_pose(leader_bus, probe)
         if not -.1 <= raw[6] <= .1:
