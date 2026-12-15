@@ -74,6 +74,8 @@ class App:
         self.jobs = SerialJobs(self.window)
         self.io_action = None
         self.cancel_start = False
+        self.saving_episode = None
+        self.start_after_save = False
         self.pending_error = None
         self.review_queue = []
         self.cfg['follow_preset'] = selected_preset(cfg)
@@ -101,6 +103,7 @@ class App:
         self.task = tk.StringVar(value=cfg.get('default_task', 'Pick up all the objects on the table and place them in the box.'))
         build_collector_layout(self, cfg)
         self.window.bind('<Return>', self.on_enter)
+        self.window.bind('<KP_Enter>', self.on_enter)
         self.window.bind('<BackSpace>', self.on_backspace)
         self.window.bind('<space>', self.on_space)
         self.window.bind('<Escape>', lambda e: self.stop_motion())
@@ -144,6 +147,7 @@ class App:
             self.io_action = None
             self.busy = False
             if error is not None:
+                self._clear_next_recording()
                 self.log('catalog_error', action=name, reason=describe(error))
                 self.status.set(name + '失败：' + describe(error))
                 self.record_status.set('保存失败，请检查数据目录并点“待审”重试' if name == '登记' else name + '失败')
@@ -316,8 +320,7 @@ class App:
 
     def on_backspace(self, event):
         if event.widget is not self.task_entry:
-            if not self.busy or (self.io_action and self.io_action[0] == '预留'):
-                self.discard_episode()
+            self.discard_episode()
             return 'break'
 
     def idle_for_setup(self):
@@ -536,8 +539,27 @@ class App:
                         if self.control.home_cfg.get('enabled') else
                         '自动准备与双臂同时回位中：J1=-90°，其余0°。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。')
 
+    def _clear_next_recording(self):
+        self.saving_episode = None
+        self.start_after_save = False
+
     def start_episode(self):
-        if self.busy or self.diagnostic_seconds:
+        if self.closing or self.diagnostic_seconds:
+            return
+        # Space initiates an asynchronous finish, registration and review.
+        # Only that explicit save can hold a single request for the next take.
+        ep = self.saving_episode
+        if ep is not None and ep is self.episode:
+            if (self.control is not ep.controller or not self.control or not self.control.ready
+                    or self.control.stop.is_set() or ep.error or ep.discard_requested
+                    or self.task.get().strip() != ep.task):
+                self._clear_next_recording()
+                self.status.set('录制条件已变化，保存完成后请重新按回车。')
+            elif not self.start_after_save:
+                self.start_after_save = True
+                self.status.set('下一条已排队，尚未录制。保存通过后开始，Backspace 取消排队。')
+            return
+        if self.busy:
             return
         if self.episode and (not self.episode.done.is_set() or self.last_ep is not self.episode):
             return
@@ -590,12 +612,20 @@ class App:
         self.cancel_start = True
         if self.episode and not self.episode.stop.is_set() and not self.episode.done.is_set():
             self.episode.finish()
+            self.saving_episode = self.episode
+            self.start_after_save = False
             if self.control:
                 self.control.episode = None
             self.record_status.set('正在保存…')
-            self.status.set('结束本条，跟随继续。保存完成后回车开始下一条。')
+            self.status.set('跟随继续。现在按回车可排队录制下一条。')
 
     def discard_episode(self):
+        if self.start_after_save:
+            self.start_after_save = False
+            self.status.set('已取消下一条排队，当前条继续保存。')
+            return
+        if self.busy and not (self.io_action and self.io_action[0] == '预留'):
+            return
         self.cancel_start = True
         if self.episode and not self.episode.stop.is_set() and not self.episode.done.is_set():
             self.episode.discard()
@@ -605,6 +635,7 @@ class App:
             self.status.set('已停止记录，本条不计入保留条数；机械臂继续跟随。')
 
     def stop_motion(self):
+        self._clear_next_recording()
         self.cancel_start = True
         if self.diagnostic_seconds:
             return
@@ -744,6 +775,7 @@ class App:
             self.cameras_ready = False
             self.status.set(str(e))
         if self.control and self.control.error and self.control.error != self.last_ctrl_error:
+            self._clear_next_recording()
             self.last_ctrl_error = self.control.error
             self.status.set('跟随停止：' + self.control.error)
             self.follow_status.set('已停止：' + self.control.error)
@@ -777,6 +809,11 @@ class App:
     def _registered(self, ep, entry):
         self.last_ep = ep
         self.pending_error = None
+        if (ep is not self.saving_episode or ep.error or ep.discard_requested
+                or entry['status'] != 'pending' or entry.get('quality', {}).get('issues')):
+            if self.start_after_save:
+                self.status.set('已取消下一条排队，请先核对上一条。')
+            self._clear_next_recording()
         self._report_episode(ep)
         if entry['status'] != 'pending':
             self.record_status.set('第 %06d 条文件缺失或未封口，已隔离待核' % entry['id'])
@@ -829,12 +866,15 @@ class App:
             self.status.set('审查失败，数据保持待审查：' + describe(e))
         finally:
             if not self.io_action:
+                self._clear_next_recording()
                 self.busy = False
                 self.review_queue.clear()
 
     def _commit_review(self, entry, keep):
         self.record_status.set('正在提交第 %06d 条…' % entry['id'])
         def committed(saved):
+            ep = self.saving_episode if self.start_after_save else None
+            self._clear_next_recording()
             if keep:
                 self.session_saved += 1
             self.record_status.set(('✓ 已保留' if keep else '已丢弃') + '第 %06d 条 · 回车开始下一条' % saved['id'])
@@ -847,11 +887,22 @@ class App:
             self.status.set(report + str(self.library.root / saved.get('file', '')))
             if self.review_queue:
                 self.review(self.review_queue.pop(0))
+            elif ep is not None:
+                if (keep and saved['status'] == 'accepted' and not quality.get('issues')
+                        and ep is self.episode and ep is self.last_ep and saved['id'] == ep.episode_id
+                        and ep.controller is self.control and ep.task == self.task.get().strip()
+                        and not self.closing):
+                    # Use the normal start path, including all live readiness checks.
+                    self.status.set('上一条已保存，正在准备下一条。')
+                    self.start_episode()
+                else:
+                    self.status.set('排队已取消，请检查上一条和录制条件后重新按回车。')
         self._submit_library('审查提交', lambda: self.library.decide(entry, keep), committed)
 
     def review_pending(self):
         if self.busy or not self.library or (self.episode and not self.episode.done.is_set()):
             return
+        self._clear_next_recording()
         if self.pending_error:
             self.pending_error = None   # tick will retry this exact registration
             return
@@ -862,6 +913,7 @@ class App:
             self.status.set('没有待审查的数据')
 
     def close(self):
+        self._clear_next_recording()
         if getattr(self, 'switching_views', False):
             self.close_after_views = True
             self.status.set('正在完成相机视角切换后关闭…')

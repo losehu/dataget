@@ -143,6 +143,7 @@ def build_collector_layout(app, cfg):
     app.task_entry = ttk.Entry(inputs, textvariable=app.task, font=('Sans', 11))
     app.task_entry.pack(side='left', fill='x', expand=True)
     app.task_entry.bind('<Return>', lambda event: window.focus_set())
+    app.task_entry.bind('<KP_Enter>', lambda event: window.focus_set())
     app.task_entry.bind('<Escape>', lambda event: app.stop_motion())
 
     app.media, app.camera_panes, app.arm_view = build_media_layout(window, cfg, ArmView)
@@ -158,7 +159,7 @@ def build_collector_layout(app, cfg):
     for label, function, colour in [
             ('Enter 开始', app.start_episode, '#116546'),
             ('Space 保存', app.end_episode, '#185d87'),
-            ('Backspace 作废', lambda: app.discard_episode() if not app.busy else None, '#5c4654'),
+            ('Backspace 作废', app.discard_episode, '#5c4654'),
             ('Esc 停止', app.stop_motion, '#b7293d')]:
         tk.Button(actions, text=label, command=function, bg=colour, fg=button_text,
                   font=('Sans', 11, 'bold'), padx=12, pady=6).pack(side='left', padx=(0, 6))

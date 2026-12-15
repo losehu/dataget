@@ -1,4 +1,4 @@
-"""ARM offline tests. Mock all hardware. Tk smoke test uses a withdrawn window."""
+"""ARM offline tests. Mock all hardware. Keyboard events use an isolated Xvfb window."""
 import errno
 import json
 import os
@@ -147,6 +147,13 @@ class DoorTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('DISPLAY'), 'Tk needs a display')
     def test_real_tk_slow_catalog_no_motion(self):
+        self._exercise_tk()
+
+    @unittest.skipUnless(os.environ.get('PIPER_TEST_XVFB') == '1', 'requires a private Xvfb display')
+    def test_real_tk_space_enter_no_motion(self):
+        self._exercise_tk(press_keys=True)
+
+    def _exercise_tk(self, press_keys=False):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'config.json'
             cfg = json.loads((ROOT / 'config.json').read_text())
@@ -184,6 +191,11 @@ class DoorTests(unittest.TestCase):
                     self.assertEqual(app.preset_label.get(), PRESETS['standard'])
                     app.task.set('test')
                     lib = app.library
+                    if press_keys:
+                        self._press_save_and_enter(app, until, Path(d))
+                        motion.assert_not_called()
+                        self.assertFalse(errors)
+                        return
                     reserve = lib.reserve
                     thread_ids = []
                     def slow():
@@ -237,7 +249,56 @@ class DoorTests(unittest.TestCase):
                     motion.assert_not_called()
                     self.assertFalse(errors)
                 finally:
+                    # Don't leak a scheduled tick into the next Tk interpreter.
+                    for callback in app.window.tk.call('after', 'info'):
+                        app.window.after_cancel(callback)
                     app.close()
+
+    def _press_save_and_enter(self, app, until, folder):
+        window = app.window
+        window.deiconify()
+        window.update()
+        window.focus_force()
+        until(lambda: window.focus_get() is window)
+
+        def press(key):
+            window.event_generate('<KeyPress-%s>' % key)
+            window.event_generate('<KeyRelease-%s>' % key)
+
+        def fake_episode(config, task, cameras, controller, episode_id):
+            raw = folder / 'raw'
+            raw.mkdir(exist_ok=True)
+            path = raw / ('episode_%06d.pending.hdf5' % episode_id)
+            with h5py.File(path, 'x') as f:
+                f.attrs['complete'] = True
+                f.create_dataset('action', shape=(3, 7))
+            ep = NS(controller=controller, task=task, started=time.monotonic(),
+                    done=threading.Event(), stop=threading.Event(), discard_requested=False,
+                    error=None, frames=3, quality={'issues':[]}, path=str(path), episode_id=episode_id,
+                    thread=Mock())
+            def finish(reason=None):
+                ep.stop.set()
+                window.after(100, ep.done.set)
+            ep.finish = finish
+            return ep
+
+        with patch.object(teleop, 'Episode', side_effect=fake_episode) as create:
+            press('Return')
+            until(lambda: app.episode is not None)
+            press('space')
+            press('Return')
+            press('Return')
+            self.assertEqual(create.call_count, 1)
+            until(lambda: app.session_saved == 1 and create.call_count == 2)
+            self.assertEqual(app.episode.episode_id, 2)
+            press('space')
+            press('KP_Enter')
+            self.assertIn('排队', app.status.get())
+            press('BackSpace')
+            until(lambda: app.session_saved == 2 and not app.busy)
+            self.assertEqual(create.call_count, 2)
+            self.assertEqual([row['status'] for row in app.library.data['episodes']],
+                             ['accepted', 'accepted'])
 
 
 if __name__ == '__main__':
