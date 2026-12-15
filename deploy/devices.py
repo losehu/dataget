@@ -39,11 +39,13 @@ def _properties(path):
     return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
 
 
-def scan():
+def scan(*, include_can=True):
     """Single read-only pass. Never infer adapter identity from a CAN index or a MAC."""
     output = dict(can=[], rndis=[], ethernet=[])
     for net in sorted(NET.iterdir()):
         kind = _read(net / 'type')
+        if kind == '280' and not include_can:
+            continue
         if kind not in ('280', '1') or not (net / 'device').exists():
             continue
         device = (net / 'device').resolve()

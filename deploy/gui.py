@@ -102,6 +102,7 @@ class Wizard:
         self.body=tk.Frame(root,bg=PANEL)
         self.body.pack(expand=True,fill='both',padx=24,pady=6)
         self.show_login()
+        root.after(1200,self.watch_usb)
         root.protocol('WM_DELETE_WINDOW',self.quit)
         root.after(50,self.pump)
 
@@ -155,6 +156,9 @@ class Wizard:
         label(row,'USB 网口',10,SUB,width=15).pack(side='left')
         self.usb_box=choice(row,self.vars['usb'],[],36)
         self.usb_box.pack(side='left',expand=True,fill='x',padx=(0,10))
+        self.usb_rate=label(row,'',10,SUB,True,width=19)
+        self.usb_rate.pack(side='left')
+        self.usb_box.bind('<<ComboboxSelected>>',lambda e:self.show_rate())
         self.refresh=button(row,'重新搜索',self.probe)
         self.refresh.pack(side='right')
         for title,key in [('离线包目录','offline_dir'),('厂商 deb 目录','vendor')]:
@@ -237,19 +241,52 @@ class Wizard:
         self.root.wait_window(dialog)
         return bool(saved)
 
-    def probe(self):
+    def show_rate(self):
+        serial = self.usbs.get(self.vars['usb'].get())
+        speed = self.usb_speeds.get(serial, 0)
+        if serial:
+            self.usb_hint = serial
+        if not self.usbs:
+            text = '未连接 RNDIS'
+        elif not serial:
+            text = '请选择 RNDIS'
+        elif not speed:
+            text = '速率未知'
+        else:
+            text = f'{speed} Mbps' + (' · 达标' if speed >= 5000 else ' · 过低')
+        self.usb_rate.config(text=text,fg=GOOD if speed >= 5000 else '#ffbb75')
+
+    def watch_usb(self):
         try:
-            found=devices.scan()
+            if self.step == 0 and not self.busy:
+                self.probe(automatic=True)
+        finally:
+            self.root.after(1200,self.watch_usb)
+
+    def probe(self, *, automatic=False):
+        try:
+            # Only sysfs reads during hotplug. CAN discovery calls udevadm.
+            found=devices.scan(include_can=False)
             rows=found['rndis']
             ports=[p['name'] for p in found.get('ethernet',[]) if p['carrier']]
+            if automatic and (rows,ports) == getattr(self,'last_scan',None):
+                return
+            self.last_scan=(rows,ports)
             self.lan_box.config(values=['',*ports])
             self.usbs=options_for(rows,'USB')
+            self.usb_speeds={r['serial']:r.get('speed_mbps',0) for r in rows}
             self.usb_box.config(values=list(self.usbs))
-            self.vars['usb'].set(saved_choice(self.usbs,self.previous['rndis_serial']))
+            preferred=getattr(self,'usb_hint',self.previous['rndis_serial'])
+            self.vars['usb'].set(saved_choice(self.usbs,preferred))
+            self.show_rate()
+            if automatic:
+                return
             self.log('识别到 %d 个 RNDIS 接口。'%len(rows) if rows else
                      '尚未发现 USB。首次开通可选择直连 Cat 的空闲管理网口，或填写已有管理地址。')
         except Exception as error:
             self.usbs={}
+            self.last_scan=None
+            self.usb_rate.config(text='读取失败',fg='#ffbb75')
             self.log(str(error))
 
     def log(self,s):

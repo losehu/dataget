@@ -165,6 +165,29 @@ class Sessions(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('PIPER_TEST_TK')=='1','Run with PIPER_TEST_TK=1 inside an X session')
 class Views(unittest.TestCase):
+    def test_usb_hotplug_reports_speed_and_preserves_explicit_identity(self):
+        from deploy import gui
+        import tkinter as tk
+        root=tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        row=pair()['rndis']
+        saved=dict(assignments={},base=False,rndis_serial=None)
+        with patch.object(gui.devices,'scan',return_value={'rndis':[]}) as scan, \
+                patch.object(session,'previous',return_value=saved):
+            w=gui.Wizard(root,argparse.Namespace(offline_dir='',vendor='',rebind=False))
+            self.assertIn('未连接',w.usb_rate['text'])
+            scan.return_value={'rndis':[dict(row,speed_mbps=480)]}
+            w.probe(automatic=True)
+            self.assertIn('480 Mbps · 过低',w.usb_rate['text'])
+            scan.return_value={'rndis':[dict(row,serial='OTHER')]}
+            w.probe(automatic=True)
+            self.assertEqual(w.vars['usb'].get(),'')
+            scan.return_value={'rndis':[row]}
+            w.probe(automatic=True)
+            self.assertIn('5000 Mbps · 达标',w.usb_rate['text'])
+            scan.assert_called_with(include_can=False)
+
     def test_three_live_views_and_rebinding(self):
         from deploy import gui
         import tkinter as tk
