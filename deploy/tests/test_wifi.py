@@ -23,6 +23,8 @@ class Wireless(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
         self.replace(devices, 'NET', self.root/'net')
         self.replace(devices, 'NM', str(self.root/'nm'))
+        self.replace(wifi, 'MACHINE_ID', self.root/'machine-id')
+        self.replace(wifi.ap80, 'UNIT', self.root/'piper-host-ap.service')
         self.replace(wifi, 'DISPATCHER', str(self.root/'nm/92-piper-wifi'))
         self.arm = dict(ARM)
         self.cat = dict(CAT)
@@ -113,6 +115,30 @@ class Wireless(unittest.TestCase):
         self.assertEqual(results[CAT['name']]['mac'], CAT['mac'])
         self.assertTrue(results[ARM['name']]['ap'])
         self.assertFalse(results[CAT['name']]['ap'])
+
+    def test_hotspot_name_follows_host_across_radios_and_modes(self):
+        wifi.MACHINE_ID.write_text('0123456789ABCDEF' * 2 + '\n')
+        first = wifi.build(ARM, CAT)
+        self.assertEqual(first['ssid'], 'PiPER-717b1f74c483')
+        other = dict(UPLINK, ap=True, mac='02:11:22:33:44:77')
+        again = wifi.build(other, CAT, mode='concurrent')
+        self.assertEqual(first['ssid'], again['ssid'])
+        self.assertNotEqual(first['psk'], again['psk'])
+        wifi.MACHINE_ID.write_text('c' * 32)
+        self.assertNotEqual(first['ssid'], wifi.build(ARM, CAT)['ssid'])
+
+    def test_hotspot_name_falls_back_to_radio_without_valid_machine_id(self):
+        self.assertEqual(self.plan['wifi']['ssid'], 'PiPER-d77b2ee862b1')
+        for invalid in (b'', b'uninitialized\n', b'0' * 32, b'F' * 31, b'\xff'):
+            with self.subTest(invalid=invalid):
+                wifi.MACHINE_ID.write_bytes(invalid)
+                self.assertEqual(wifi.default_ssid(ARM), self.plan['wifi']['ssid'])
+        self.assertNotEqual(wifi.default_ssid(ARM), wifi.default_ssid(dict(ARM, mac=CAT['mac'])))
+
+    def test_custom_and_existing_ssids_bypass_default(self):
+        self.replace(wifi, 'default_ssid', side_effect=AssertionError)
+        self.assertEqual(wifi.build(ARM, CAT, ssid='PiPER-lab')['ssid'], 'PiPER-lab')
+        self.assertEqual(wifi.build(UPLINK, CAT, mode='lan', psk=SECRET)['ssid'], UPLINK['ssid'])
 
     def test_dedicated_ap_has_matching_secret_and_static_ip(self):
         opts = self.plan['wifi']

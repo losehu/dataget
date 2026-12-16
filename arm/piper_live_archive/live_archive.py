@@ -43,9 +43,11 @@ VIDEO_SCRIPT = Path(__file__).with_name('video_archive.py')
 STATE = HOME / '.cache' / 'piper-live-archive'
 KEY = HOME / '.config' / 'piper-live-archive' / 'id_ed25519'
 KNOWN = HOME / '.config' / 'piper-live-archive' / 'known_hosts'
+NETWORK = HOME / 'piper_teleop_cat/network.json'
 MOUNT = '/mnt/piper_cat'
 WIFI_PEER = '192.168.57.2'
 WIFI_RATE_MB_S = 3.0
+AP80_RATE_MB_S = 10.0
 LOCAL_FOR_PEER = {'192.168.1.3': '192.168.1.1', '192.168.56.1': '192.168.56.100',
                   WIFI_PEER: '192.168.57.1'}
 FINAL = ('accepted', 'retained_issues', 'discarded')
@@ -112,6 +114,20 @@ def mounted_peer():
         if kind == 'fuse.sshfs' and source.startswith('cat@'):
             return source.split('@', 1)[1].split(':', 1)[0]
     return None
+
+
+def wifi_rate_mb_s():
+    """Read once per file. A stale WiFi mount can outlive a profile change."""
+    try:
+        cfg = json.loads(NETWORK.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return WIFI_RATE_MB_S
+    if (isinstance(cfg, dict) and cfg.get('wifi_ap80') is True
+            and isinstance(cfg.get('paired_profiles'), list) and 'wifi' in cfg['paired_profiles']
+            and cfg.get('connection_profile') == 'wifi'
+            and cfg.get('local_ip') == LOCAL_FOR_PEER[WIFI_PEER] and cfg.get('peer_ip') == WIFI_PEER):
+        return AP80_RATE_MB_S
+    return WIFI_RATE_MB_S
 
 
 class MountChanged(ConnectionError):
@@ -423,7 +439,7 @@ class Archiver:
         # those bytes through the hash without overwriting an existing copy.
         rate, rate_rec = self.o.rate_mb_s, self.o.rate_recording_mb_s
         if remote.peer == WIFI_PEER:
-            rate = min(rate, WIFI_RATE_MB_S)
+            rate = min(rate, wifi_rate_mb_s())
             rate_rec = min(rate_rec, WIFI_RATE_MB_S)
         with (tmp.open('xb') if expected is None else contextlib.nullcontext()) as f:
             remote.call(op='send', rel=rel, sig=s, rate=rate * 1e6,
@@ -847,7 +863,7 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         print('live archive already running', file=sys.stderr)
-        return 3                      # the UI uses this to stop respawning
+        return 3                      # the UI waits for the owner to release the lock
     if not KEY.exists() or not KNOWN.exists():
         write_json(STATE / 'status.json', dict(state='not_installed', updated=time.time(), pid=os.getpid(),
                                                error='未安装归档钥匙（见 README 边录边传）'))

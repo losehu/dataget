@@ -32,6 +32,7 @@ import time
 
 # The override exists only for the throw-away test key's forced command (README).
 ROOT = Path(os.environ.get('PIPER_ARCHIVE_ROOT', '/home/cat/Piper网线遥操数据'))
+NETWORK = Path.home() / 'piper_wired_node/network.json'
 FOLDERS = ('raw', 'discarded')
 WATCH = ('raw', 'diagnostics')          # recorder writes *.partial.hdf5 here
 FINAL = ('accepted', 'retained_issues', 'discarded')
@@ -40,6 +41,7 @@ CPUS = {0, 1}
 CHUNK = 256 * 1024                      # one eMMC request of <=512 KB at a time
 WIFI_CHUNK = 32 * 1024
 WIFI_RATE = 3_000_000
+AP80_RATE = 10_000_000
 VERSION = 1
 
 out = sys.stdout.buffer
@@ -248,6 +250,18 @@ def op_snapshot(req):
                 recording=recording(), free=free_bytes(), total=os.statvfs(ROOT).f_blocks * os.statvfs(ROOT).f_frsize)
 
 
+def wifi_rate():
+    """Use the local pairing, never a client flag. Cat's primary profile can stay wired."""
+    try:
+        cfg = json.loads(NETWORK.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return WIFI_RATE
+    if (isinstance(cfg, dict) and cfg.get('wifi_ap80') is True
+            and isinstance(cfg.get('paired_profiles'), list) and 'wifi' in cfg['paired_profiles']):
+        return AP80_RATE
+    return WIFI_RATE
+
+
 class Pacer:
     """Byte budget at `rate` B/s, held while recording and for quiet_s afterwards."""
 
@@ -260,7 +274,7 @@ class Pacer:
         if self.wifi:
             if not math.isfinite(self.rate) or not math.isfinite(self.rate_rec):
                 raise ValueError('Invalid transfer rate')
-            self.rate = min(self.rate, WIFI_RATE)
+            self.rate = min(self.rate, wifi_rate())
             self.rate_rec = min(self.rate_rec, WIFI_RATE)
         self.quiet = float(req.get('quiet_s', 5))
         self.quiet_until = 0.0

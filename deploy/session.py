@@ -25,6 +25,17 @@ def select(rows, serial='', label='设备'):
     return candidates[0]
 
 
+def dedicated_ap80(options):
+    return options.get('wifi_mode') == 'ap' and options.get('wifi_ap80', True) is True
+
+
+def retain_wifi(plan, paired):
+    if all('wifi' in v for v in paired.values()):
+        plan['retained_wifi'] = {role:v['wifi'] for role,v in paired.items()}
+        plan['retained_wifi_ap80'] = all(paired[role].get('wifi_ap80') is True
+                                         for role in ('arm', 'cat'))
+
+
 def previous():
     home = Path.home()
     network = layout.json_at(home/layout.SHARED/'network.json')
@@ -325,7 +336,7 @@ class Session:
             self.log('读取 ARM 和 Cat 的软件包版本，准备 Cat 依赖')
             self.cat_bundle(temp)
             self.log('正在下载 ARM 系统依赖和 Python wheel')
-            bundle(plan('arm'),temp)
+            bundle(plan('arm', wifi_ap80=dedicated_ap80(self.options)),temp)
             for role in ('arm','cat'):
                 (temp/role).rename(target/role)
         return '\n'.join(role+'  '+digest(target/role/'manifest.json') for role in ('arm','cat'))
@@ -412,8 +423,7 @@ class Session:
         extra={'connection_profile':'ethernet'} if self.ethernet_interface else {}
         paired={role:self.step(role,'existing',**extra) for role in ('arm','cat')}
         identities=[v['key_digest'] for v in paired.values()]
-        if all('wifi' in v for v in paired.values()):
-            plan['retained_wifi'] = {role:v['wifi'] for role,v in paired.items()}
+        retain_wifi(plan, paired)
         if identities[0]!=identities[1]:
             raise RuntimeError('两端密钥不一致，请先进行完整安装')
         plan.update(supplement=True,key_digest=identities[0],rebind=False)
@@ -440,8 +450,8 @@ class Session:
         paired = {role:self.step(role,'existing',connection_profile=devices.profile(plan))
                   for role in ('arm','cat')}
         digests = [v['key_digest'] for v in paired.values()]
-        if not self.options.get('wifi_mode') and all('wifi' in v for v in paired.values()):
-            plan['retained_wifi'] = {role:v['wifi'] for role,v in paired.items()}
+        if not self.options.get('wifi_mode'):
+            retain_wifi(plan, paired)
         if digests[0] != digests[1]:
             raise RuntimeError('已有两端配对不一致，取消扩展')
         plan.update(extend_links=True, key_digest=digests[0])
@@ -473,6 +483,9 @@ class Session:
             if self.options.get('wifi_mode') or self.options.get('add_usb'):
                 from . import extra_links
                 self.results=[]
+                if dedicated_ap80(self.options):
+                    self.log('检查 ARM 的 80 MHz 热点工具 hostapd 和 iw')
+                    self.step('arm', 'wifi-deps', offline_dir=self.options.get('offline_dir') or '')
                 extra_links.configure(self,plan)
             self.log('配置配对密钥、数据挂载与归档权限')
             plan.update(self.step('arm','keys',plan=plan))

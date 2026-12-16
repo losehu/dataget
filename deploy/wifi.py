@@ -9,10 +9,11 @@ import secrets
 import subprocess
 import uuid
 
-from . import devices, wifi_ap
+from . import ap80, devices, wifi_ap
 
 IP = {'arm': '192.168.57.1', 'cat': '192.168.57.2'}
 NET = ipaddress.ip_network('192.168.57.0/24')
+MACHINE_ID = Path('/etc/machine-id')
 DISPATCHER = '/etc/NetworkManager/dispatcher.d/92-piper-wifi'
 NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}')
 MAC = re.compile(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}')
@@ -82,8 +83,14 @@ def scan(role):
             mac = _permanent(dev, fields.get('GENERAL.DBUS-PATH', ''), mac)
         if not _mac(mac):
             continue
+        dedicated = (role == 'arm' and state == '10'
+                     and ap80.owned(dev, mac, _uid('arm', mac)))
+        if dedicated:
+            # hostapd owns this interface, so NM no longer supplies its UUID.
+            # Only a verified installer unit can make it a pairing candidate.
+            active, uid = True, _uid('arm', mac)
         ssid = bssid = ''
-        if active:
+        if active and not dedicated:
             # Read only the SSID, explicitly never use --show-secrets.
             ssid = _read('nmcli', '-e', 'no', '-g', '802-11-wireless.ssid',
                          'connection', 'show', 'uuid', uid)
@@ -94,7 +101,8 @@ def scan(role):
                     bssid = row[2:19].lower()
         phy = (net/'phy80211').resolve() if (net/'phy80211').exists() else (net/'device').resolve()
         ports.append(dict(name=dev, mac=mac, connected=active, managed=state == '30' or active,
-                          ap=fields.get('WIFI-PROPERTIES.AP', '').lower() == 'yes',
+                          ap=dedicated or fields.get('WIFI-PROPERTIES.AP', '').lower() == 'yes',
+                          host_ap80=dedicated,
                           uuid=uid if active else '', ssid=ssid, bssid=bssid, phy=phy.name))
     for port in ports:
         if any(p is not port and (p['mac'] == port['mac'] or p['phy'] == port['phy']) for p in ports):
@@ -135,6 +143,18 @@ def _ssid(value):
     return value
 
 
+def default_ssid(arm):
+    """Use a stable host-specific SSID without broadcasting the underlying ID."""
+    try:
+        identity = MACHINE_ID.read_text(encoding='ascii').strip().lower()
+    except (OSError, UnicodeError):
+        identity = ''
+    if not re.fullmatch(r'[0-9a-f]{32}', identity) or identity == '0' * 32:
+        identity = arm['mac'].lower()
+    digest = hashlib.sha256(('piper:wifi:ssid:v1:' + identity).encode('ascii')).hexdigest()
+    return 'PiPER-' + digest[:12]
+
+
 def build(arm, cat, *, mode='ap', ssid='', psk=''):
     """Build one private pairing. Keep the resulting Wi-Fi key out of logs and network.json."""
     opts = dict(arm=arm, cat=cat, mode=mode)
@@ -148,7 +168,7 @@ def build(arm, cat, *, mode='ap', ssid='', psk=''):
         ssid = arm['ssid']
         bssid = arm.get('bssid') or ''
     else:
-        ssid = ssid or ('PiPER-' + secrets.token_hex(5))
+        ssid = ssid or default_ssid(arm)
         psk = psk or secrets.token_urlsafe(24)
         bssid = binding({'wifi':opts}, 'arm')['mac']
     _ssid(ssid)
@@ -176,6 +196,9 @@ def _keyfile(role, opts, port):
     radio = 'mode=ap\nband=bg\nchannel=6' if role == 'arm' else 'mode=infrastructure'
     identity = 'mac-address=' + mac + '\ncloned-mac-address=permanent'
     autoconnect = 'true'
+    if role == 'arm' and ap80.enabled(opts):
+        radio = 'mode=ap\nband=a\nchannel=149'
+        autoconnect = 'false'
     if role == 'arm' and opts['mode'] == 'concurrent':
         ch = int(opts['_channel'])
         radio = 'mode=ap\nband=' + ('bg' if ch < 15 else 'a') + '\nchannel=' + str(ch)
@@ -252,6 +275,8 @@ def files(role, plan):
         if role == 'arm' and opts['mode'] == 'concurrent':
             yield from wifi_ap.files(opts['arm'], _uid(role,port['mac']), opts['_channel'])
         yield str(_path(role)), _keyfile(role, opts, port), 0o600
+        if role == 'arm' and ap80.enabled(opts):
+            yield from ap80.files(port, _uid(role, port['mac']))
 
 
 def _addresses(run, dev):
@@ -373,8 +398,14 @@ def preflight(role, plan, run):
     previous = live['uuid'] if live['connected'] else ''
     owned = path.exists() and (shared or previous == uid)
     present = _occupied(run, role, dev, shared, owned, retiring)
-    return dict(name=dev, mac=mac, uuid=uid, shared=shared, previous=previous,
-                present=present, retiring=retiring)
+    state = dict(name=dev, mac=mac, uuid=uid, shared=shared, previous=previous,
+                 present=present, retiring=retiring)
+    if role == 'arm' and ap80.enabled(opts):
+        ap80.preflight(port, uid, run)
+        state.update(ap80=True, previous_ap80=bool(live.get('host_ap80')))
+    elif role == 'arm' and (live.get('host_ap80') or ap80.UNIT.exists()):
+        raise RuntimeError('已有独立 80 MHz 热点，请先回退后再更换模式')
+    return state
 
 
 def _active(dev, run):
@@ -392,13 +423,17 @@ def verify(role, plan, run):
                 or devices._read(devices.NET/parent['name']/'address').lower()!=parent['mac']):
             raise RuntimeError('主机上网连接发生了变化')
     uid = port['uuid'] if shared else _uid(role, port['mac'])
-    if _active(dev, run) != uid or devices._read(devices.NET/dev/'address').lower() != port['mac']:
+    dedicated = ap80.enabled(plan['wifi'])
+    if ((not (role == 'arm' and dedicated) and _active(dev, run) != uid)
+            or devices._read(devices.NET/dev/'address').lower() != port['mac']):
         raise RuntimeError('无线设备或已连接的网络与配对不一致')
     peer = IP['cat' if role == 'arm' else 'arm']
     route = json.loads(run('ip', '-j', '-4', 'route', 'get', peer))
     if (len(route) != 1 or route[0].get('dev') != dev or route[0].get('gateway')
             or route[0].get('prefsrc') != IP[role]):
         raise RuntimeError('未建立正确的 WiFi 采集路由')
+    if dedicated:
+        port['verified_ap80'] = ap80.verify(role, port, run)
     return port
 
 
@@ -412,6 +447,8 @@ def activate(role, plan, run, *, wait=True, journal=None):
             _occupied(run, role, dev, False, False)
     if state.get('parent'):
         wifi_ap.start(state['parent'],uid,state['channel'],run)
+    elif state.get('ap80'):
+        ap80.activate(run)
     elif state['shared']:
         if not state['present']:
             run('ip', '-4', 'address', 'add', IP[role] + '/24', 'dev', dev)
@@ -452,8 +489,10 @@ def restore(role, state, run):
     """After the journal restored files, reactivate only a previous PiPER-owned profile."""
     if state['shared']:
         return
+    if state.get('ap80'):
+        ap80.release(state, run)
     run('nmcli', 'connection', 'reload')
-    if (state['previous'] == state['uuid'] and _path(role).exists()
+    if (not state.get('previous_ap80') and state['previous'] == state['uuid'] and _path(role).exists()
             and _active(state['name'], run) in ('', '--')):
         run('nmcli', '-w', '0', 'connection', 'up', 'uuid', state['uuid'], 'ifname', state['name'])
     old = state.get('retiring')

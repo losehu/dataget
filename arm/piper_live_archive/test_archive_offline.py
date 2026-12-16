@@ -24,6 +24,8 @@ class ArchiveTests(unittest.TestCase):
         self.patch(server, 'ROOT', self.root)
         self.patch(server, '_catalog_cache', None)
         self.patch(client, 'STATE', self.root)
+        self.patch(client, 'NETWORK', self.root / 'arm-network.json')
+        self.patch(server, 'NETWORK', self.root / 'cat-network.json')
         self.entry = dict(id=1, status='accepted', file='raw/episode_000001.hdf5')
         self.file = self.root / self.entry['file']
         self.file.parent.mkdir()
@@ -85,16 +87,31 @@ class ArchiveTests(unittest.TestCase):
         self.assertFalse(list(archive.dest.rglob('episode*')))
         self.assertEqual(self.file.read_bytes(), b'original')
 
+    def ap80_pair(self):
+        base = dict(wifi_ap80=True, paired_profiles=['ethernet', 'wifi'])
+        client.NETWORK.write_text(json.dumps(dict(base, connection_profile='wifi',
+                                                  local_ip='192.168.57.1', peer_ip='192.168.57.2')))
+        server.NETWORK.write_text(json.dumps(dict(base, connection_profile='ethernet',
+                                                  local_ip='192.168.1.3', peer_ip='192.168.1.1')))
+
     def test_wifi_limits_transfer_but_preserves_pauses_and_lower_limits(self):
         payload = self.file.read_bytes()
         digest = hashlib.sha256(payload).hexdigest()
-        for index, (peer, rate, recording, expected) in enumerate((
-                ('192.168.57.2', 12, 0, (3, 0)),
-                ('192.168.57.2', 12, 9, (3, 3)),
-                ('192.168.57.2', 2, 1, (2, 1)),
-                ('192.168.1.3', 12, 9, (12, 9)),
-                ('192.168.56.1', 12, 0, (12, 0)))):
-            with self.subTest(peer=peer, rate=rate, recording=recording):
+        for index, (peer, fast, rate, recording, expected) in enumerate((
+                ('192.168.57.2', False, 12, 0, (3, 0)),
+                ('192.168.57.2', False, 12, 9, (3, 3)),
+                ('192.168.57.2', False, 2, 1, (2, 1)),
+                ('192.168.57.2', True, 12, 0, (10, 0)),
+                ('192.168.57.2', True, 12, 9, (10, 3)),
+                ('192.168.57.2', True, 6, 1, (6, 1)),
+                ('192.168.1.3', True, 12, 9, (12, 9)),
+                ('192.168.56.1', True, 12, 0, (12, 0)))):
+            with self.subTest(peer=peer, fast=fast, rate=rate, recording=recording):
+                if fast:
+                    self.ap80_pair()
+                else:
+                    client.NETWORK.unlink(missing_ok=True)
+                    server.NETWORK.unlink(missing_ok=True)
                 archive = client.Archiver(Mock(archive_root=self.root/str(index), rate_mb_s=rate,
                                                rate_recording_mb_s=recording, quiet_s=5))
                 self.addCleanup(archive.log.close)
@@ -109,6 +126,43 @@ class ArchiveTests(unittest.TestCase):
                 with patch.dict(server.os.environ, SSH_CONNECTION=connection):
                     pacer = server.Pacer(dict(rate=rate*1e6, rate_recording=recording*1e6))
                 self.assertEqual((pacer.rate,pacer.rate_rec), tuple(v*1e6 for v in expected))
+
+    def test_unverified_ap80_uses_ordinary_wifi_limits(self):
+        for data in (b'{}', b'[]', b'{', b'\xff', b'{"wifi_ap80":true,"paired_profiles":"wifi"}',
+                     b'{"wifi_ap80":true,"paired_profiles":["ethernet"]}',
+                     b'{"wifi_ap80":true}'):
+            with self.subTest(data=data):
+                client.NETWORK.write_bytes(data)
+                server.NETWORK.write_bytes(data)
+                self.assertEqual(client.wifi_rate_mb_s(), 3)
+                self.assertEqual(server.wifi_rate(), 3_000_000)
+        for marker in (None, False, 1, 'true'):
+            with self.subTest(marker=marker):
+                self.ap80_pair()
+                for path in (client.NETWORK, server.NETWORK):
+                    cfg = json.loads(path.read_text())
+                    cfg['wifi_ap80'] = marker
+                    path.write_text(json.dumps(cfg))
+                self.assertEqual(client.wifi_rate_mb_s(), 3)
+                self.assertEqual(server.wifi_rate(), 3_000_000)
+
+    def test_ap80_rechecks_both_pairings_on_each_file(self):
+        self.ap80_pair()
+        cfg = json.loads(client.NETWORK.read_text())
+        self.assertEqual(client.wifi_rate_mb_s(), 10)
+        for change in (dict(connection_profile='ethernet'), dict(local_ip='192.168.1.1'),
+                       dict(peer_ip='192.168.1.3')):
+            client.NETWORK.write_text(json.dumps(dict(cfg, **change)))
+            self.assertEqual(client.wifi_rate_mb_s(), 3)
+        self.ap80_pair()
+        with patch.dict(server.os.environ, SSH_CONNECTION='192.168.57.1 34567 192.168.57.2 22'):
+            req = dict(rate=client.wifi_rate_mb_s()*1e6, wifi_ap80=True)
+            self.assertEqual(server.Pacer(req).rate, 10_000_000)
+            server.NETWORK.unlink()
+            self.assertEqual(server.Pacer(req).rate, 3_000_000)
+            self.ap80_pair()
+            client.NETWORK.unlink()
+            self.assertEqual(server.Pacer(dict(rate=client.wifi_rate_mb_s()*1e6)).rate, 3_000_000)
 
     def test_conflict_kept_in_place(self):
         (self.file.parent / 'episode_000001.aborted.hdf5').touch()

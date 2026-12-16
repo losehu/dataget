@@ -51,6 +51,78 @@ class Dependencies(unittest.TestCase):
         self.assertFalse(hevc.intersection(cat))
         self.assertFalse(hevc.intersection(arm))
         self.assertNotIn('linux-headers-' + CAT['kernel'], deps.packages(DCXIN))
+        self.assertNotIn('hostapd', arm)
+        self.assertNotIn('hostapd', cat)
+
+    def test_ap80_tools_only_missing_on_arm(self):
+        with patch.object(deps.os, 'access', return_value=True):
+            deps.ensure_ap80('')
+            deps.ensure_ap80('/unused/old/bundle')
+        self.run.assert_not_called()
+        with patch.object(deps.os, 'access', side_effect=[False, True, True, True]), \
+                patch.object(deps, 'machine', return_value=ARM) as machine:
+            deps.ensure_ap80('')
+        machine.assert_called_once_with('arm')
+        refresh, install = self.run.call_args_list
+        self.assertEqual(refresh.args, ('apt-get', 'update'))
+        self.assertEqual(install.args[-2:], ('install', 'hostapd'))
+        self.assertIn('--no-upgrade', install.args)
+        self.assertTrue(refresh.kwargs['capture'] and install.kwargs['capture'])
+        with self.assertRaises(ValueError):
+            deps.plan('cat', wifi_ap80=True)
+
+    def test_ap80_bundle_for_extension_only_and_regular_bootstrap(self):
+        self.mock(deps.shutil, 'which').return_value = '/usr/bin/python3.10'
+        def apt(*cmd, **kwargs):
+            if 'hostapd' in cmd and '--print-uris' in cmd:
+                self.assertIn('iw', cmd)
+                return "'https://mirror.invalid/hostapd.deb' hostapd_1_amd64.deb 3 MD5Sum:no"
+            if cmd[0] == 'apt-cache':
+                return 'Package: hostapd\nArchitecture: amd64\nVersion: 1\nSHA256: ' + 'a' * 64
+            if cmd[0] == 'dpkg-deb':
+                return 'hostapd'
+            return ''
+
+        self.run.side_effect = apt
+        with patch.object(deps, 'machine', return_value=ARM), patch.object(deps, 'assets'), \
+                patch.object(deps, 'fetch_deb', side_effect=lambda row, path: path.write_bytes(b'deb')):
+            plan = self.tmp/'target.json'
+            deps.main(['plan','--role','arm','--wifi-ap80','--output',str(plan)])
+            spec = json.loads(plan.read_text())
+            self.assertEqual(spec['downloads'], [])
+            self.assertEqual(spec['ap80'][0]['sha256'], 'a'*64)
+            deps.main(['bundle','--role','arm','--plan',str(plan),'--offline-dir',str(self.tmp)])
+            payload = self.tmp/'arm/ap80/hostapd_1_amd64.deb'
+            self.assertTrue(payload.is_file())
+            self.run.reset_mock()
+            with patch.object(deps.os, 'geteuid', return_value=0):
+                deps.main(['bootstrap','--role','arm','--offline-dir',str(self.tmp),'--offline'])
+            self.assertFalse(any('hostapd' in str(c.args) for c in self.run.call_args_list))
+            self.run.reset_mock()
+            with patch.object(deps.os, 'access', side_effect=[False, True, True, True]):
+                deps.ensure_ap80(self.tmp)
+            apt_cmd = self.run.call_args.args
+            self.assertIn('Dir::Etc::sourcelist=/dev/null', apt_cmd)
+            self.assertIn(payload.resolve(), apt_cmd)
+            self.assertFalse(any('update' in c.args for c in self.run.call_args_list))
+            self.run.reset_mock()
+            payload.write_bytes(b'changed')
+            with patch.object(deps.os, 'access', return_value=False), self.assertRaisesRegex(ValueError,'changed'):
+                deps.ensure_ap80(self.tmp)
+            self.run.assert_not_called()
+
+    def test_old_arm_bundle_only_needs_refresh_for_missing_ap80_tools(self):
+        self.mock(deps.shutil, 'which').return_value = '/usr/bin/python3.10'
+        with patch.object(deps, 'machine', return_value=ARM), patch.object(deps, 'assets'):
+            self.run.return_value = ''
+            spec = deps.plan('arm')
+            self.assertNotIn('ap80', spec)
+            deps.bundle(spec, self.tmp)
+            self.assertEqual(deps.verify_bundle(self.tmp/'arm',ARM), spec['packages'])
+            self.run.reset_mock()
+            with patch.object(deps.os, 'access', return_value=False), self.assertRaisesRegex(RuntimeError, '80 MHz'):
+                deps.ensure_ap80(self.tmp)
+            self.run.assert_not_called()
 
     def test_bullseye_plan_and_bundle_use_cat_runtime_without_ubuntu_binaries(self):
         self.run.side_effect = lambda *cmd, **kw: 'arm64' if cmd[0] == 'dpkg' else ''

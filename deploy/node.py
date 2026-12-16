@@ -660,6 +660,10 @@ def execute(req):
         raise RuntimeError('此部署批次已结束')
     if action.startswith('wifi-') or action=='extend-links':
         from . import extra_links, wifi
+        if action=='wifi-deps' and role=='arm':
+            from . import deps
+            deps.ensure_ap80(req.get('offline_dir') or '')
+            return dict(ready=True)
         if action=='wifi-scan':
             return extra_links.radio_scan(role)
         if action=='wifi-driver' and role=='cat':
@@ -671,8 +675,8 @@ def execute(req):
             state.meta['role']=role
             return extra_links.setup(state,role,plan,run,active=req.get('active',False))
         if action=='wifi-check':
-            wifi.verify(role,plan,run)
-            return dict(ready=True)
+            checked = wifi.verify(role,plan,run)
+            return dict(ready=True, verified_ap80=checked.get('verified_ap80') is True)
         if action=='extend-links':
             return extra_links.update(state,role,plan,home,owner,run)
     if action=='lan-prepare':
@@ -691,6 +695,7 @@ def execute(req):
         net=layout.json_at(home/(layout.SHARED if role=='arm' else layout.NODE)/'network.json')
         if 'wifi' in net.get('paired_profiles',[]):
             result['wifi']=dict(name=net['wifi_interface'],mac=net['wifi_mac'])
+            result['wifi_ap80']=net.get('wifi_ap80') is True
         return result
     if action=='joystick-network' and role=='cat':
         if not os.access('/usr/bin/nc',os.X_OK):

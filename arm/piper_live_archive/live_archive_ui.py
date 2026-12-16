@@ -7,6 +7,7 @@ teleop.py calls exactly three functions (inserted by patch_live_archive.py):
 The archiver never touches the collector's data path; if it dies or is not installed the
 collector is unaffected and the bar just says so.
 """
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,8 @@ import tkinter as tk
 
 ARCHIVER = Path.home() / 'piper_live_archive' / 'live_archive.py'
 STATUS = Path.home() / '.cache' / 'piper-live-archive' / 'status.json'
+LOCK_RETRY = 1.0
+RESTART_INTERVAL = 20.0
 BG = '#101827'
 LABELS = {'starting': '启动中', 'waiting': '空闲（无可传条目）', 'waiting_storage': '等待 LubanCat 挂载',
           'transferring': '传输中', 'paused_recording': '录制中已暂停', 'paused_quiet': '录制刚结束，等待中',
@@ -87,36 +90,64 @@ def start(app):
         if not cfg.get('enabled') or app.library is None:
             return
         bar = ArchiveBar(app.window)
-        app.live_archive = dict(bar=bar, proc=None, next_start=0, shown=None, settings=path, note=None)
-        _notice(app.live_archive, '启动中', NORMAL)
-        _spawn(app)
+        state = dict(bar=bar, proc=None, shown=None, settings=path, note=None, closed=threading.Event())
+        app.live_archive = state
+        _notice(state, '启动中', NORMAL)
+        state['worker'] = threading.Thread(target=_supervise, args=(state,),
+                                           name='live-archive-supervisor', daemon=True)
+        state['worker'].start()
     except Exception as error:                      # noqa: BLE001 - collector must still start
         print('live archive UI disabled:', error)
         app.live_archive = None
 
 
-def _spawn(app):
-    """Fork off the UI thread: App.tick must stay quick, it feeds the control watchdog."""
-    state = app.live_archive
-    state['next_start'] = time.monotonic() + 20
-    state['proc'] = None
-    if not ARCHIVER.exists():
-        state['note'] = ('边录边传：未安装 ' + str(ARCHIVER), '#ffdc8c')
-        state['next_start'] = time.monotonic() + 3600
-        return
-    threading.Thread(target=_spawn_worker, args=(state,), name='live-archive-spawn',
-                     daemon=True).start()
-
-
-def _spawn_worker(state):
+def _archive_busy():
+    """Probe the prior session without taking over its lock or changing its files."""
     try:
-        state['proc'] = subprocess.Popen(
-            [str(ARCHIVER), '--settings', str(state['settings']), '--parent-pid', str(os.getpid())],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True)
-        state['note'] = None
-    except OSError as error:
-        state['note'] = ('边录边传无法启动：%s' % error, '#ff7777')
+        with STATUS.with_name('lock').open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        pass
+    except BlockingIOError:
+        return True
+    return False
+
+
+def _supervise(state):
+    """Keep process launches, lock probes and waits off the Tk heartbeat thread."""
+    closed = state['closed']
+    while not closed.is_set():
+        started = time.monotonic()
+        try:
+            if not ARCHIVER.exists():
+                state['note'] = ('边录边传：未安装 ' + str(ARCHIVER), CAUTION)
+                closed.wait(3600)
+                continue
+            if _archive_busy():
+                # Keep displaying the previous archiver's progress while it drains.
+                state['note'] = None
+                closed.wait(LOCK_RETRY)
+                continue
+            if closed.is_set():
+                return
+            proc = subprocess.Popen(
+                [str(ARCHIVER), '--settings', str(state['settings']), '--parent-pid', str(os.getpid())],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+            state['proc'] = proc
+            state['note'] = None
+            while proc.poll() is None:
+                if closed.wait(.5):
+                    return
+            if proc.returncode == 3:
+                # Another process won the race between the probe and the child's exclusive lock.
+                closed.wait(LOCK_RETRY)
+                continue
+        except OSError as error:
+            state['note'] = ('边录边传无法启动：%s' % error, ERROR)
+        finally:
+            state['proc'] = None
+        closed.wait(max(0, started + RESTART_INTERVAL - time.monotonic()))
 
 
 def tick(app):
@@ -135,18 +166,9 @@ def _tick(app):
     state = getattr(app, 'live_archive', None)
     if not state:
         return
-    proc = state['proc']
-    if time.monotonic() > state['next_start'] and (proc is None or proc.poll() is not None):
-        if proc is not None and proc.returncode == 3:
-            # Another archiver owns the lock - usually the previous collector session still
-            # draining its backlog. Back off, but keep retrying: when that one finishes, this
-            # window must take over, or nothing archives for the rest of the session.
-            state['proc'] = None
-            state['next_start'] = time.monotonic() + 60
-        else:
-            _spawn(app)                  # it exits by itself once the collector is gone
-    if state['note']:
-        _notice(state, *state['note'])
+    note = state['note']
+    if note:
+        _notice(state, *note)
         return
     try:
         status = json.loads(STATUS.read_text())
@@ -218,4 +240,5 @@ def close(app):
     """Leave the archiver running: it drains the backlog after the collector exits."""
     state = getattr(app, 'live_archive', None)
     if state:
+        state['closed'].set()
         state['proc'] = None

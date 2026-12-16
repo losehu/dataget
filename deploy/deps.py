@@ -43,6 +43,7 @@ COMMON = 'ca-certificates network-manager iproute2 usbutils openssh-client kmod 
 ARM = ('dnsmasq-base ethtool iw iputils-ping libglib2.0-bin xdg-user-dirs '
        'sshfs fuse3 libusb-1.0-0 libgl1 python3-pip python3-tk python3-pil '
        'python3-pil.imagetk')
+AP80 = ('hostapd', 'iw')
 BUILD_PYTHON = ('build-essential tk-dev libbz2-dev liblzma-dev libffi-dev libssl-dev '
                 'libsqlite3-dev libreadline-dev zlib1g-dev libgdbm-dev uuid-dev xz-utils')
 CAT = ('openssh-server netcat-openbsd usb-modeswitch python3-numpy python3-pil python3-msgpack libhdf5-103-1 '
@@ -286,7 +287,9 @@ def apt_downloads(output, vendor_files=(), *, options=(), index=None, mirror=Non
     return list(wanted.values())
 
 
-def plan(role, vendor=None, *, apt_index=None):
+def plan(role, vendor=None, *, apt_index=None, wifi_ap80=False):
+    if wifi_ap80 and role != 'arm':
+        raise ValueError('Only the ARM host runs the 80 MHz hotspot')
     target = machine(role)
     names, files = packages(target), debs(vendor)
     with tempfile.TemporaryDirectory() as cache:
@@ -301,8 +304,15 @@ def plan(role, vendor=None, *, apt_index=None):
                      '-o', 'Dir::Cache::archives=' + cache, 'install', *apt_targets(names, files),
                      capture=True)
         downloads = apt_downloads(output, files, options=options, index=apt_index, mirror=mirror)
-    return dict(target=target, packages=names, downloads=downloads,
-                vendor={p.name: digest(p) for p in files})
+        spec = dict(target=target, packages=names, downloads=downloads,
+                    vendor={p.name: digest(p) for p in files})
+        if wifi_ap80:
+            # Extension-only installs skip the base dependency stage, so resolve
+            # the AP tools independently against the original ARM inventory.
+            output = run(*APT, '--print-uris', '--download-only', '-o', 'Debug::NoLocking=1',
+                         '-o', 'Dir::Cache::archives=' + cache, 'install', *AP80, capture=True)
+            spec['ap80'] = apt_downloads(output)
+    return spec
 
 
 def upstream():
@@ -360,6 +370,14 @@ def inventory(folder):
             if p.is_file() and p != folder / 'manifest.json'}
 
 
+def _download_debs(rows, archives):
+    for row in rows:
+        if (Path(row['name']).name != row['name'] or not row['name'].endswith('.deb')
+                or not re.fullmatch('[0-9a-f]{64}', row['sha256'])):
+            raise ValueError('Invalid apt download plan')
+        fetch_deb(row, archives / row['name'])
+
+
 def bundle(spec, offline_dir, vendor=None):
     role = spec['target']['role']
     dest = offline_dir / role
@@ -375,11 +393,14 @@ def bundle(spec, offline_dir, vendor=None):
             raise ValueError('Vendor packages do not match the target plan')
         for p in provided:
             shutil.copyfile(p, archives / p.name)
-        for row in spec['downloads']:
-            if (Path(row['name']).name != row['name'] or not row['name'].endswith('.deb')
-                    or not re.fullmatch('[0-9a-f]{64}', row['sha256'])):
-                raise ValueError('Invalid apt download plan')
-            fetch_deb(row, archives / row['name'])
+        _download_debs(spec['downloads'], archives)
+        if 'ap80' in spec:
+            if role != 'arm':
+                raise ValueError('Invalid hotspot bundle target')
+            # The ordinary installer installs every deb under debs/. Keep
+            # optional packages separate but covered by the same file hashes.
+            (folder / 'ap80').mkdir()
+            _download_debs(spec['ap80'], folder / 'ap80')
         assets(dict(spec['target'], packages=spec['packages']), folder)
         manifest = dict(target=spec['target'], packages=spec['packages'], files=inventory(folder),
                         requirements=digest(REQUIREMENTS) if role == 'arm' else None)
@@ -408,7 +429,7 @@ def verify_bundle(folder, target, expected=None):
     return meta['packages']
 
 
-def install_packages(names, files, offline):
+def install_packages(names, files, offline, **kwargs):
     args = APT.copy()
     if offline:
         # The plan was resolved without upgrading requested packages. Its
@@ -420,7 +441,33 @@ def install_packages(names, files, offline):
         # but must not try network mirrors, even if a dependency is missing.
         args += ['-o', 'Dir::Etc::sourcelist=/dev/null', '-o', 'Dir::Etc::sourceparts=-',
                  '-o', 'Dir::Cache::pkgcache=', '-o', 'Dir::Cache::srcpkgcache=']
-    run(*args, 'install', *apt_targets(names, files))
+    run(*args, 'install', *apt_targets(names, files), **kwargs)
+
+
+def ensure_ap80(offline_dir):
+    """Install only absent AP tools, before releasing the host's Wi-Fi uplink."""
+    def missing():
+        return [name for name in AP80 if not os.access('/usr/sbin/' + name, os.X_OK)]
+
+    names = missing()
+    if not names:
+        return
+    target = machine('arm')
+    files = []
+    if offline_dir:
+        folder = absolute(offline_dir) / 'arm'
+        verify_bundle(folder, target)
+        optional = folder / 'ap80'
+        if not optional.is_dir() or not (files := debs(optional)):
+            raise RuntimeError('缺少 ' + '、'.join(names) + '，请勾选 80 MHz 独立热点并重新制作离线包')
+    else:
+        run('apt-get', 'update', capture=True, timeout=900)
+    # This step runs inside deploy.node, whose stdout is a single JSON response.
+    install_packages(names, files, offline=bool(offline_dir), capture=True,
+                     env={'NEEDRESTART_MODE':'l'}, timeout=900)
+    remaining = missing()
+    if remaining:
+        raise RuntimeError('安装后仍缺少热点工具 ' + '、'.join(remaining))
 
 
 def system_files(role, destination):
@@ -698,6 +745,8 @@ def main(argv=None):
         p = actions.add_parser(name)
         p.add_argument('--role', required=True, choices=('arm', 'cat'))
         p.add_argument('--deb-dir', type=absolute)
+        if name in ('plan', 'bundle'):
+            p.add_argument('--wifi-ap80', action='store_true', help='Include the optional ARM 80 MHz hotspot tools')
         if name != 'plan':
             p.add_argument('--offline-dir', type=absolute, required=True)
         if name == 'plan':
@@ -713,13 +762,19 @@ def main(argv=None):
                 p.add_argument('--user', help='Target account (default: arm or cat, by role)')
                 p.add_argument('--home', type=absolute, default=Path('/home/arm'))
     args = parser.parse_args(argv)
+    if getattr(args, 'wifi_ap80', False) and args.role != 'arm':
+        parser.error('--wifi-ap80 requires --role arm')
     if args.action == 'plan':
-        args.output.write_text(json.dumps(plan(args.role, args.deb_dir, apt_index=args.apt_index), indent=2))
+        args.output.write_text(json.dumps(plan(args.role, args.deb_dir, apt_index=args.apt_index,
+                                               wifi_ap80=args.wifi_ap80), indent=2))
         print('plan SHA256:', digest(args.output))
     elif args.action == 'bundle':
-        spec = json.loads(args.plan.read_text()) if args.plan else plan(args.role, args.deb_dir)
+        spec = (json.loads(args.plan.read_text()) if args.plan else
+                plan(args.role, args.deb_dir, wifi_ap80=args.wifi_ap80))
         if spec['target']['role'] != args.role:
             parser.error('Wrong role in target plan')
+        if args.wifi_ap80 and 'ap80' not in spec:
+            parser.error('Recreate the ARM plan with --wifi-ap80')
         bundle(spec, args.offline_dir, args.deb_dir)
     else:
         if args.manifest_sha256 and not args.offline:

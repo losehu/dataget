@@ -4,12 +4,15 @@
 Run from the app directory it was installed into, or from this one:
     python3 test_live_archive_ui.py
 """
+import fcntl
 import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import types
+from unittest.mock import patch
 
 sys.modules.setdefault('tkinter', types.SimpleNamespace())
 import live_archive_ui as ui                      # noqa: E402
@@ -55,6 +58,81 @@ def check(name, condition, detail=''):
     return bool(condition)
 
 
+def eventually(test, timeout=2.5):
+    deadline = time.monotonic() + timeout
+    while not test():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.01)
+    return True
+
+
+def handoff(tmp):
+    ok = True
+    app = App(tmp)
+    probes = []
+    busy = ui._archive_busy
+
+    def probe():
+        held = busy()
+        probes.append((threading.current_thread(), held))
+        return held
+
+    with patch.object(ui, 'ARCHIVER', Path(sys.executable)), \
+            patch.object(ui, '_archive_busy', side_effect=probe), \
+            patch.object(ui.subprocess, 'Popen', return_value=Done(None)) as launch:
+        status(state='transferring', moved=1)
+        with ui.STATUS.with_name('lock').open('a') as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ui.start(app)
+            ok &= check('worker sees prior session', eventually(lambda: len(probes) >= 2))
+            ui.tick(app)
+            ok &= check('held lock shows previous progress without spawning',
+                        '传输中' in app.live_archive['bar'].text and not launch.called)
+            ok &= check('lock checks stay off Tk thread',
+                        all(t is app.live_archive['worker'] and held for t, held in probes))
+        ok &= check('automatic takeover within 2.5 s of unlock',
+                    eventually(lambda: app.live_archive['proc'] is launch.return_value))
+        ui.close(app)
+        app.live_archive['worker'].join(1)
+        ok &= check('close leaves the running archiver alone', not app.live_archive['worker'].is_alive()
+                    and launch.call_count == 1 and launch.return_value.poll() is None)
+
+    # Simulate a second process acquiring the lock after the initial probe.
+    app = App(tmp)
+    with patch.object(ui, 'ARCHIVER', Path(sys.executable)), \
+            patch.object(ui.subprocess, 'Popen', side_effect=[Done(3), Done(None)]) as launch:
+        ui.start(app)
+        ok &= check('exit code 3 retries promptly', eventually(lambda: launch.call_count == 2))
+        ui.close(app)
+        app.live_archive['worker'].join(1)
+
+    app = App(tmp)
+    with patch.object(ui, 'ARCHIVER', Path(sys.executable)), \
+            patch.object(ui, 'RESTART_INTERVAL', .25), \
+            patch.object(ui.subprocess, 'Popen', side_effect=[Done(1), Done(None)]) as launch:
+        start = time.monotonic()
+        ui.start(app)
+        ok &= check('other failures keep restart backoff',
+                    eventually(lambda: launch.call_count == 2) and time.monotonic() - start >= .25)
+        ui.close(app)
+        app.live_archive['worker'].join(1)
+
+    app = App(tmp)
+    with patch.object(ui, 'ARCHIVER', Path(sys.executable)), \
+            patch.object(ui.subprocess, 'Popen') as launch, \
+            patch.object(ui, '_archive_busy', wraps=busy) as probe_lock:
+        with ui.STATUS.with_name('lock').open('a') as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ui.start(app)
+            ok &= check('new window begins waiting', eventually(lambda: probe_lock.called))
+            ui.close(app)
+            app.live_archive['worker'].join(1)
+        ok &= check('closed waiting window never starts a replacement',
+                    not app.live_archive['worker'].is_alive() and not launch.called)
+    return ok
+
+
 def main():
     ok = True
     ui.ArchiveBar = Bar
@@ -74,6 +152,7 @@ def main():
         app = App(tmp, enabled=True)
         ui.start(app)
         ok &= check('enabled -> bar created', app.live_archive is not None)
+        ok &= check('worker finds missing archiver', eventually(lambda: app.live_archive['note']))
         ui.tick(app)
         ok &= check('missing archiver reported', '未安装' in (app.live_archive['bar'].text or ''),
                     app.live_archive['bar'].text)
@@ -142,35 +221,12 @@ def main():
         ui.tick(app)
         ok &= check('unreadable status keeps last text', app.live_archive['bar'].text == before)
 
-        ui.close(app)
-        ok &= check('close leaves the archiver running', app.live_archive['proc'] is None)
-
-        # a second instance (exit code 3 = another archiver holds the lock) is left alone
-        app2 = App(tmp, enabled=True)
-        ui.ARCHIVER = Path(sys.executable)
-        ui.start(app2)
-        time.sleep(.5)
-        app2.live_archive.update(proc=Done(3), next_start=0, note=None)
-        status(state='transferring', moved=1)
-        ui.tick(app2)
-        ok &= check('exit code 3 -> no respawn', app2.live_archive['proc'] is None)
-        ok &= check('exit code 3 -> backs off ~60 s', app2.live_archive['next_start'] > time.monotonic() + 30)
-        # ... but once the lock frees up, this window must take over
-        app2.live_archive['next_start'] = 0
-        ui.tick(app2)
-        time.sleep(.5)
-        ok &= check('after the backoff it retries', app2.live_archive['proc'] is not None)
-
-        app2.live_archive.update(proc=Done(1), next_start=0)
-        ui.tick(app2)
-        time.sleep(.5)
-        ok &= check('other exit codes -> respawn', app2.live_archive['proc'] is not None)
-
         # a status file that is valid JSON but not an object must not wedge the bar
         ui.STATUS.write_text('[1, 2]')
-        app2.live_archive['note'] = None
-        ui.tick(app2)
-        ok &= check('non-object status ignored', True)
+        ui.tick(app)
+        ok &= check('non-object status ignored', app.live_archive['bar'].text == before)
+        ui.close(app)
+        ok &= handoff(tmp)
 
         broken = App(tmp, enabled=True)
         ui.start(broken)
@@ -183,6 +239,7 @@ def main():
         except Exception:
             raised = True
         ok &= check('tick never raises into App.tick', not raised)
+        ui.close(broken)
     print('ALL PASS' if ok else 'FAILURES')
     return 0 if ok else 1
 

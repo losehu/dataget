@@ -127,6 +127,7 @@ def paired_network(role, plan, base):
     """Include only the chosen physical bindings, never the wireless PSK or SSID."""
     names = enabled_links(plan)
     net = dict(base)
+    net.pop('wifi_ap80', None)
     if len(names) == 1:
         return net
     if net.get('connection_profile') != names[0] or 'listen_profiles' in net:
@@ -137,6 +138,11 @@ def paired_network(role, plan, base):
         if plan.get('retained_wifi') and (net.get('wifi_interface'),net.get('wifi_mac')) != (port['name'],port['mac']):
             raise RuntimeError('原 WiFi 网卡身份发生变化')
         net.update(wifi_interface=port['name'], wifi_mac=port['mac'])
+        opts = plan.get('wifi') or {}
+        if ((opts.get('mode') == 'ap' and opts.get('ap80') is True
+             and opts.get('verified_ap80') is True)
+                or (not opts and plan.get('retained_wifi') and plan.get('retained_wifi_ap80') is True)):
+            net['wifi_ap80'] = True
     if 'usb_rndis' in names:
         net['rndis_serial'] = _rndis_serial(plan['rndis'])
     return net

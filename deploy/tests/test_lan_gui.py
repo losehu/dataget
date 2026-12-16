@@ -117,6 +117,23 @@ class EthernetWizardTests(unittest.TestCase):
             self.check_lan(factory.call_args.args[0])
             self.assertEqual(factory.call_count, len(self.gui.MODES)+2)
 
+    def test_wide_hotspot_offline_and_install_use_same_option(self):
+        w = self.wizard(connection_profile='ethernet', ethernet_interface='enp8s0')
+        w.work = lambda title, fn, done: fn()
+        w.mode.set(self.gui.MODES[3])
+        w.set_mode()
+        with patch.object(session,'Session') as factory, \
+                patch.object(self.gui.messagebox,'askokcancel',return_value=True), \
+                patch.object(self.gui.filedialog,'askdirectory',return_value='/mock/empty'):
+            for name in self.gui.WIRELESS:
+                w.wifi_mode.set(name)
+                w.bundle()
+                opts=factory.call_args.args[0]
+                self.assertEqual(opts['wifi_ap80'],name==self.gui.AP80)
+                if opts['wifi_mode']=='ap':
+                    w.login()
+                    self.assertEqual(factory.call_args.args[0]['wifi_ap80'],opts['wifi_ap80'])
+
     def test_finished_shows_the_chosen_port(self):
         w = self.wizard(connection_profile='ethernet', ethernet_interface='enp8s0')
         w.job = Mock(options=w.connection_options(), results=[], rebind=True, tag='example')

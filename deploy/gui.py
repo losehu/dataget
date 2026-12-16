@@ -20,7 +20,9 @@ BG, PANEL, FIELD = '#0d1726', '#182739', '#24384d'
 TEXT, SUB, GOOD, BLUE = '#f1f6fa', '#abc0d4', '#60e6be', '#3065dc'
 FONT = 'Noto Sans CJK SC'
 MODES = ('完整安装', '仅补齐手柄、实时内核和对时', '仅重新分配相机', '仅升级采集并添加链路')
-WIRELESS = {'不添加 WiFi':'', '使用主机当前 WiFi':'lan', '主机开热点 · 独立网卡':'ap',
+AP80 = '主机开热点 · 5 GHz / 80 MHz'
+WIRELESS = {'不添加 WiFi':'', '使用主机当前 WiFi':'lan', AP80:'ap',
+            '主机开热点 · 2.4 GHz 兼容':'ap',
             '主机开热点 · 同卡并发':'concurrent'}
 LINKS = {'USB RNDIS':'usb_rndis', '千兆网线':'ethernet'}
 VIEWS = ('腕部相机','左上视角','右上视角')
@@ -240,9 +242,9 @@ class Wizard:
         values={k:tk.StringVar(value=v.get()) for k,v in self.wifi_fields.items()}
         r=row()
         label(r,'无线方式',color=SUB,width=18).pack(side='left')
-        dropdown=choice(r,mode,list(WIRELESS),26)
+        dropdown=choice(r,mode,list(WIRELESS),32)
         dropdown.pack(side='left')
-        label(row(),'使用当前 WiFi 时，Cat 连接同一网络。独立热点使用空闲的 AP 网卡。\n同卡并发需要驱动和信道支持，可能影响无线远程连接。\n网卡名留空会自动选择唯一可用设备。热点名称和密码留空会随机生成。',
+        label(row(),'独立热点使用空闲网卡。80 MHz 使用 149 信道，归档上限 10 MB/s。\n不支持时可选 2.4 GHz。单卡并发需要驱动和信道支持。\n留空时自动选唯一网卡，按主机生成固定热点名，随机生成热点密码。',
               9,SUB,justify='left').pack(anchor='w')
         entries={}
         for k,title in [('wifi_arm','主机无线网卡'),('wifi_cat','Cat 无线网卡'),('wifi_ssid','自建热点名称'),('wifi_password','WiFi 密码')]:
@@ -630,12 +632,17 @@ class Wizard:
             self.log(exc)
 
 
+    def wireless_options(self):
+        mode = self.wifi_mode.get()
+        return dict(wifi_mode=WIRELESS[mode], wifi_ap80=mode == AP80)
+
     def bundle(self):
         if self.busy:
             return
         options=self.connection_options()
         if options is None:
             return
+        options.update(self.wireless_options())
         target=filedialog.askdirectory(title='选空目录保存两端离线包',parent=self.root)
         if not target:
             return
@@ -672,7 +679,7 @@ class Wizard:
         opts['rebind']=self.rebind.get()
         if not rollback and not self.rebind.get() and not supplement:
             opts.update({k:v.get() for k,v in self.wifi_fields.items()})
-            opts.update(wifi_mode=WIRELESS[self.wifi_mode.get()],wifi_reuse=self.wifi_reuse.get(),
+            opts.update(self.wireless_options(),wifi_reuse=self.wifi_reuse.get(),
                         add_usb=self.add_usb.get() and opts['connection_profile']=='ethernet')
             if extend and not (opts['wifi_mode'] or opts['add_usb']):
                 self.link_settings()

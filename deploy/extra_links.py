@@ -65,15 +65,23 @@ def configure(session, plan):
     else:
         plan['wifi'] = wifi.build(arm, cat, mode=mode, ssid=opts.get('wifi_ssid',''),
                                   psk=opts.get('wifi_password',''))
+    if mode == 'ap' and opts.get('wifi_ap80', True) is True:
+        plan['wifi']['ap80'] = True
+        session.log('使用独立热点 '+plan['wifi']['ssid']+'，5 GHz 149 信道，80 MHz')
     for role in ('arm', 'cat'):
         session.step(role, 'wifi-up', plan={'wifi':plan['wifi']}, active=bool(active))
     # Both system keyfiles have been written. Do not forward the PSK to any
     # later stages (for example to the optional IPC).
     plan['wifi'].pop('psk', None)
-    for role in ('arm', 'cat'):
-        session.step(role, 'wifi-check', plan={'wifi':plan['wifi']})
+    checks = [session.step(role, 'wifi-check', plan={'wifi':plan['wifi']}) for role in ('arm','cat')]
     if transport.Board.read_key(wifi.IP['cat']) != session.board.host_key:
         raise RuntimeError('无线侧不是已配对的 Cat，已取消安装')
+    if plan['wifi'].get('ap80'):
+        if all(result.get('verified_ap80') is True for result in checks):
+            plan['wifi']['verified_ap80'] = True
+            session.results.append('两端确认 80 MHz，非录制时归档最高 10 MB/s')
+        else:
+            session.results.append('主机已开 80 MHz 热点，Cat 未确认 80 MHz，保留 3 MB/s 上限')
     session.results.append('WiFi 直连路由及 Cat 主机指纹')
 
 
@@ -113,6 +121,9 @@ def setup(journal, role, plan, run, *, active=False):
         return dict(ready=True)
     journal.meta['wifi'] = state
     journal.save()
+    if state.get('ap80'):
+        from . import node, ap80
+        node.backup_units(journal,[ap80.SERVICE])
     for path, content, mode in wifi.files(role, plan):
         journal.write(path, content, mode, (0,0))
     wifi.activate(role, plan, run, journal=journal)

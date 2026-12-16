@@ -117,6 +117,31 @@ class Sessions(unittest.TestCase):
                          [('cat','apply'),('arm','apply'),('cat','verify'),('arm','verify'),
                           ('cat','commit'),('arm','commit')])
 
+    def test_only_ap80_installs_host_dependencies_before_network_change(self):
+        for opts, expected in ((dict(wifi_mode='ap'), True),
+                               (dict(wifi_mode='ap', wifi_ap80=False), False),
+                               (dict(wifi_mode='lan'), False), (dict(wifi_mode='concurrent'), False),
+                               (dict(add_usb=True), False), ({}, False)):
+            with self.subTest(opts=opts), patch('deploy.extra_links.configure') as configure:
+                s = self.make()
+                s.options = dict(opts, offline_dir='/offline')
+                step = call('arm', 'wifi-deps', offline_dir='/offline')
+                configure.side_effect = lambda *_: self.assertEqual(step in s.step.call_args_list, expected)
+                s.install(dict(pair(), extend_links=True))
+                self.assertEqual(s.step.call_args_list.count(step), int(expected))
+
+    def test_retaining_wifi_requires_both_ap80_flags(self):
+        for first, second, expected in ((True, True, True), (False, True, False),
+                                        (True, None, False), (True, 1, False)):
+            with self.subTest(first=first, second=second):
+                plan = {}
+                paired = {'arm':dict(wifi='host', wifi_ap80=first), 'cat':dict(wifi='board')}
+                if second is not None:
+                    paired['cat']['wifi_ap80'] = second
+                session.retain_wifi(plan, paired)
+                self.assertEqual(plan['retained_wifi'], {'arm':'host', 'cat':'board'})
+                self.assertIs(plan['retained_wifi_ap80'], expected)
+
     def test_failed_verification_cannot_commit(self):
         s=self.make()
         s.roles=['arm','cat']
