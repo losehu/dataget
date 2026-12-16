@@ -780,6 +780,9 @@ class Episode:
                           duplicate_samples=getattr(self.controller, 'duplicates', 0),
                           dropped_control_samples=self.dropped_samples,
                           quality_only=self.quality_only)
+            pairing = getattr(self.controller, 'pairing', None)
+            if isinstance(pairing, dict):
+                report['action_pairing'] = pairing.copy()
             if self.quality_only:
                 report['fatal_error'] = None
             if self.dropped_samples:

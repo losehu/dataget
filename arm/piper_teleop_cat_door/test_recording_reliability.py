@@ -72,6 +72,110 @@ class RecordingTests(unittest.TestCase):
             sam.add(sample(1.5))
         self.assertEqual(sam.live, 1)
 
+    def test_pairing_only_waits_for_open_wifi_interval(self):
+        for profile, diagnostic, age, bracket in [
+                ('ethernet', False, .03, False), ('usb_rndis', False, .03, False),
+                ('wifi', True, .03, False), ('wifi', False, .019, False),
+                ('wifi', False, .301, False), ('wifi', False, .03, True)]:
+            with self.subTest(profile=profile, diagnostic=diagnostic, age=age, bracket=bracket):
+                ctrl = local.Samples(diagnostic, profile=profile, cfg=self.cfg)
+                ctrl.episode = SimpleNamespace(started=0., append_raw=Mock(), stop=threading.Event())
+                ctrl.add(sample(1. - age - .002))
+                if bracket:
+                    ctrl.add(sample(1.001))
+                with patch.object(ctrl.arrived, 'wait_for') as wait:
+                    self.assertAlmostEqual(ctrl.sample_before(1.)['t_send'], 1. - age)
+                    wait.assert_not_called()
+                with self.assertRaises(cat.QualityAbort):
+                    ctrl.sample_before(.1)
+
+    def test_wifi_pairing_deadline_and_finish(self):
+        ctrl = local.Samples(profile='wifi', cfg=self.cfg)
+        stop = threading.Event()
+        ctrl.episode = SimpleNamespace(started=0., append_raw=Mock(), stop=stop,
+                                       finish=lambda *a, **kw: stop.set())
+        ctrl.add(sample(.968))
+        with patch.object(ctrl.arrived, 'wait_for', return_value=False) as wait:
+            self.assertAlmostEqual(ctrl.sample_before(1.)['t_send'], .97)
+            self.assertEqual(wait.call_args.kwargs['timeout'], .025)
+        self.assertEqual(ctrl.pairing['timeouts'], 1)
+        self.assertEqual(ctrl.pairing['recovered_frames'], 0)
+        self.assertAlmostEqual(local.Samples(profile='wifi', cfg=dict(self.cfg, fps=60)).wait_s, 1/60)
+
+        service = local.LocalRecorder(None, 'wifi')
+        service.samples, service.episode, service.request = ctrl, ctrl.episode, 'id'
+        ctrl.wait_s = 2.  # Allow a slow scheduler. FINISH must wake the writer early.
+        waiting = threading.Event()
+        original_wait = ctrl.arrived.wait
+
+        def wait_for_data(timeout):
+            waiting.set()
+            return original_wait(timeout)
+
+        with patch.object(ctrl.arrived, 'wait', wait_for_data):
+            writer = threading.Thread(target=ctrl.sample_before, args=(1.,))
+            writer.start()
+            self.assertTrue(waiting.wait(1))
+            service.command({'type': 'FINISH', 'request': 'id'})
+            writer.join(1)
+            self.assertFalse(writer.is_alive())
+        self.assertEqual(ctrl.pairing['timeouts'], 1)
+
+    def test_wifi_late_whole_sample_preserves_real_gap_and_stale_base(self):
+        cfg = dict(self.cfg, connection_profile='wifi', camera_backend='synthetic')
+        ctrl = local.Samples(profile='wifi', cfg=cfg)
+        ctrl.request_stop = Mock()
+        ctrl.wait_s = 1.  # Avoid scheduling races on busy test hosts.
+        waiting = threading.Event()
+        original_wait = ctrl.arrived.wait
+
+        def wait_for_data(timeout):
+            waiting.set()
+            return original_wait(timeout)
+
+        def command(sent, value, base_age=.01):
+            row = sample(sent - .002)
+            return dict(row, action=np.full(7, value), base_cmd=np.full(3, value / 10),
+                        base_cmd_t=row['t'] - base_age)
+
+        cams = SimpleNamespace(counter_snapshot=lambda: {}, latest=lambda: {}, lock=threading.Lock(),
+                               buffers={c['name']: [] for c in cfg['cameras']})
+        with patch.object(ctrl.arrived, 'wait', wait_for_data):
+            with cams.lock:
+                ep = cat.Episode(cfg, 'late', cams, ctrl, episode_id=3)
+                ctrl.episode = ep
+                first, second = ep.started + .05, ep.started + .05 + 1/30
+                ctrl.add(command(first - .030, 1))
+                for i, stamp in enumerate((first, second)):
+                    frame = dict(t=stamp, arrival_t=stamp+.01, number=i, clock_valid=True,
+                                 device_ms=stamp*1000, domain='test', jpeg=b'offline')
+                    for frames in cams.buffers.values():
+                        frames.append(frame)
+            self.assertTrue(waiting.wait(2))
+            ctrl.add(command(first - .005, 2, base_age=.339))
+            ctrl.add(command(second - .025, 3))
+            ctrl.add(command(second + .003, 4))
+            deadline = time.monotonic() + 2
+            while ep.frames < 2 and not ep.done.is_set() and time.monotonic() < deadline:
+                time.sleep(.002)
+            ep.finish()
+            self.assertTrue(ep.done.wait(2))
+        self.assertIsNone(ep.error)
+        stats = ep.quality['action_pairing']
+        self.assertEqual(stats['recovered_frames'], 1)
+        self.assertEqual(stats['timeouts'], 0)
+        self.assertEqual(ep.quality['base_command_frames_stale'], 1)
+        self.assertTrue(any('图像-动作时间差有 1 帧' in s for s in ep.quality['issues']))
+        self.assertTrue(any('底盘手柄指令超龄 1 帧' in s for s in ep.quality['issues']))
+        with h5py.File(ep.path) as f:
+            np.testing.assert_allclose(f['action'][:, 0], [2, 3])
+            np.testing.assert_allclose(f['base/command'][:, 0], [.2, .3])
+            np.testing.assert_allclose(f['timing/control_sample_age'][:], [.005, .025])
+            np.testing.assert_allclose(f['timing/control_monotonic'][:] -
+                                       f['timing/base_command_monotonic'][:], [.339, .01])
+            self.assertEqual(json.loads(f.attrs['quality_json'])['action_pairing'], stats)
+        ctrl.request_stop.assert_not_called()
+
     def test_fps_and_age(self):
         for mod in (arm, cat):
             self.assertEqual(mod.classify_control_sample_age(.05, 0.), 'ok')

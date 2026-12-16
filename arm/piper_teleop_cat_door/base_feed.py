@@ -18,6 +18,7 @@ UserCommandData），不是底盘实测速度，也不是 m/s：
 """
 import argparse
 import collections
+import datetime
 import errno
 import fcntl
 import json
@@ -184,6 +185,125 @@ class ClockMap:
         return source_t + self.offset
 
 
+class FeedTiming:
+    """Diagnostics only. Never enqueue joystick values, command lines or SSH errors."""
+
+    MAX_BYTES = 2 * 1024 * 1024
+
+    def __init__(self, status_path, expected_hz, max_age):
+        self.path = status_path.with_name('base-timing.jsonl')
+        try:
+            max_age = float(max_age)
+        except (ValueError, TypeError, OverflowError):
+            max_age = .3
+        self.max_age = max_age if math.isfinite(max_age) and max_age > 0 else .3
+        # Three expected periods (60 ms at 50 Hz) is a diagnostic threshold only.
+        self.warn = min(self.max_age, 3 / expected_hz) if expected_hz > 0 else .06
+        # Single producer (pump) and consumer (writer). Never wait for disk space.
+        self.pending = collections.deque(maxlen=256)
+        self.produced = self.consumed = 0
+        self.last = None
+        self.reconnecting_since = None
+        self.stale = False
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, name='base-feed-timing', daemon=True)
+
+    def push(self, event, received, source=None, mapped=None):
+        self.produced += 1
+        self.pending.append((self.produced, event, received, source, mapped))
+
+    def flush(self, now):
+        # Limit each kind to its worst occurrence per half-second, keeping paired
+        # measurements from the SAME sample. The feed may resume between polls.
+        peaks = {}
+
+        def note(event, stamp, severity=0., **values):
+            previous = peaks.get(event)
+            count = previous['count'] + 1 if previous else 1
+            if previous and previous['severity'] >= severity:
+                previous['count'] = count
+            else:
+                peaks[event] = dict(event=event, monotonic=stamp, count=count,
+                                    severity=severity, **values)
+
+        def check_age(stamp):
+            if self.last and not self.stale:
+                received, _, mapped = self.last
+                if stamp - mapped > self.max_age:
+                    note('stale', stamp, stamp - mapped, age_ms=round((stamp - mapped)*1000, 2),
+                         last_arrival=received, last_mapped=mapped, limit_ms=self.max_age*1000)
+                    self.stale = True
+
+        for _ in range(len(self.pending)):
+            seq, event, received, source, mapped = self.pending.popleft()
+            if seq != self.consumed + 1:
+                # A blocked writer lost timing points. Don't attribute their
+                # absence to an interruption in the joystick stream.
+                self.last = self.reconnecting_since = None
+                self.stale = False
+                note('diagnostic_overflow', received, dropped=seq - self.consumed - 1)
+            self.consumed = seq
+            check_age(received)
+            if event != 'sample':
+                if event == 'reconnect' and self.reconnecting_since is None:
+                    self.reconnecting_since = received
+                if event == 'reconnect' and self.last:
+                    note(event, received, last_arrival=self.last[0], last_mapped=self.last[2],
+                         age_ms=round((received - self.last[2])*1000, 2))
+                else:
+                    note(event, received)
+                if event in ('reconnect', 'clock_reset'):
+                    self.last = None
+                    self.stale = False
+                continue
+            if self.reconnecting_since is not None:
+                note('reconnected', received, reconnect_ms=round((received - self.reconnecting_since)*1000, 2))
+                self.reconnecting_since = None
+            delay = received - mapped
+            if self.last:
+                arrival_gap = received - self.last[0]
+                source_gap = source - self.last[1]
+                # Delay is relative to the best observed source-to-ARM offset,
+                # not an absolute one-way network measurement.
+                timing = dict(source_gap_ms=round(source_gap*1000, 2),
+                              arrival_gap_ms=round(arrival_gap*1000, 2),
+                              latency_ms=round(delay*1000, 2), source_monotonic=source,
+                              mapped_monotonic=mapped)
+                for kind, seconds in (('source_gap', source_gap), ('arrival_gap', arrival_gap),
+                                      ('latency', delay)):
+                    if seconds >= self.warn:
+                        note(kind, received, seconds, **timing)
+            self.last = received, source, mapped
+            if delay <= self.max_age:
+                self.stale = False
+            check_age(received)
+        check_age(now)
+        if not peaks:
+            return
+        clock = time.time() - time.monotonic()
+        for row in sorted(peaks.values(), key=lambda item: item['monotonic']):
+            row.pop('severity')
+            wall = datetime.datetime.fromtimestamp(row['monotonic'] + clock).astimezone()
+            row.update(time=wall.isoformat(timespec='milliseconds'), pid=os.getpid())
+            line = (json.dumps(row, allow_nan=False) + '\n').encode()
+            if self.path.exists() and self.path.stat().st_size + len(line) > self.MAX_BYTES:
+                self.path.replace(self.path.with_suffix('.jsonl.1'))
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'ab') as output:
+                output.write(line)
+
+    def run(self):
+        # A blocked SSH readline must not hide an ongoing outage.
+        while True:
+            stopping = self.stop.wait(.5)
+            try:
+                self.flush(time.monotonic())
+            except Exception:  # best effort, including disk full or inaccessible logs
+                pass
+            if stopping:
+                return
+
+
 class Reader:
     """采集进程这一侧：一次非阻塞读 + 新鲜度判断。永不抛错。"""
 
@@ -280,6 +400,7 @@ class Feed:
         self.status_path.parent.mkdir(parents=True, exist_ok=True)
         self.clock = ClockMap(float(cfg.get('clock_window_s') or 20.))
         self.expected_hz = float(cfg.get('expected_hz') or 50.)
+        self.timing = FeedTiming(self.status_path, self.expected_hz, cfg.get('max_age_s', .3))
         self.deadline = None if duration is None else time.monotonic() + duration
         self.stop = threading.Event()
         self.arrivals = collections.deque()
@@ -289,32 +410,33 @@ class Feed:
         self.state, self.error = 'starting', None
 
     # -- 解析 ---------------------------------------------------------------
+    def reject(self, reason, local_t):
+        self.rejected += 1
+        self.timing.push(reason, local_t)
+
     def accept(self, line, local_t):
         parts = line.strip().split(',')
         if len(parts) != 4:
-            self.rejected += 1
-            return None
+            return self.reject('invalid_format', local_t)
         try:
             source_t, x, y, yaw = (float(p) for p in parts)
         except ValueError:
-            self.rejected += 1
-            return None
+            return self.reject('invalid_format', local_t)
         if not all(math.isfinite(v) for v in (source_t, x, y, yaw)) or source_t <= 0:
-            self.rejected += 1
-            return None
+            return self.reject('invalid_value', local_t)
         if max(abs(x), abs(y), abs(yaw)) > LIMIT:
-            self.rejected += 1
-            return None
+            return self.reject('invalid_value', local_t)
         if self.last_source_t is not None and source_t <= self.last_source_t:
             if source_t < self.last_source_t - 1:
                 self.clock.reset()                # 源端重启：旧偏移作废
                 self.last_source_t = None
+                self.timing.push('clock_reset', local_t)
             else:
-                self.rejected += 1
-                return None
+                return self.reject('out_of_order', local_t)
         self.last_source_t = source_t
         mapped = self.clock.update(source_t, local_t)
         self.shm.publish(source_t, mapped, x, y, yaw)
+        self.timing.push('sample', local_t, source_t, mapped)
         self.lines += 1
         self.arrivals.append(local_t)
         while self.arrivals and local_t - self.arrivals[0] > 2:
@@ -352,6 +474,18 @@ class Feed:
 
     # -- 主循环 -------------------------------------------------------------
     def run(self):
+        try:
+            self.timing.thread.start()
+        except RuntimeError:
+            pass
+        try:
+            self._run()
+        finally:
+            self.timing.stop.set()
+            if self.timing.thread.is_alive():
+                self.timing.thread.join(.2)
+
+    def _run(self):
         backoff = 1.
         while not self.stop.is_set() and not self.expired():
             started = time.monotonic()
@@ -369,6 +503,7 @@ class Feed:
                 break
             backoff = 1. if time.monotonic() - started > 30 else min(backoff * 2, 30.)
             self.restarts += 1
+            self.timing.push('reconnect', time.monotonic())
             self.stop.wait(backoff * (.75 + .5 * random.random()))
         self.state = 'stopped'
         self.write_status()

@@ -9,10 +9,12 @@ import time
 
 import numpy as np
 from camera_roles import camera_manifest
+from link_timing import timing as link_timing
 from local_capture import local_event
 from recorder import Episode, QualityAbort
 
 DATA=Path('/home/cat/Piper网线遥操数据')
+PAIR_WAIT_S = .025
 
 
 def recording_codec(cfg, profile):
@@ -30,10 +32,19 @@ def recording_codec(cfg, profile):
 
 
 class Samples:
-    def __init__(self,diagnostic=False):
+    def __init__(self, diagnostic=False, *, profile=None, cfg=None):
         self.history=deque(maxlen=1000);self.lock=threading.Lock();self.episode=None
         self.live=0;self.live_from=None;self.duplicates=0
         self.diagnostic=diagnostic
+        self.arrived = threading.Condition(self.lock)
+        self.pairing = None
+        if profile == 'wifi' and not diagnostic:
+            cfg = cfg or {}
+            self.limit_s = cfg.get('max_image_action_skew_ms', 20) / 1000
+            self.hard_age = link_timing(profile)['control_sample_hard_age']
+            self.wait_s = min(PAIR_WAIT_S, 1. / cfg.get('fps', 30))
+            self.pairing = dict(waited_frames=0, recovered_frames=0, timeouts=0, max_wait_ms=0.)
+
     def add(self,sample):
         result=dict(sample)
         for name in ['state','action','leader','leader_raw','base_cmd','state_times','leader_times']:
@@ -58,6 +69,8 @@ class Samples:
                         break
                 raise ValueError('Control samples must remain ordered')
             self.history.append(result)
+            if self.pairing is not None:
+                self.arrived.notify_all()
             if self.episode is not None:
                 self.live+=1
                 # 第一条活样本的发出时刻。录制刚开始的那几帧图像可能拍在它之前，
@@ -65,11 +78,44 @@ class Samples:
                 if self.live_from is None:self.live_from=result['t_send']
             episode=self.episode
         if episode and result['t']>=episode.started:episode.append_raw(result)
-    def sample_before(self,stamp):
-        with self.lock:
-            sample=next((s for s in reversed(self.history) if s['t_send']<=stamp),None)
-        if sample is None:raise QualityAbort('缺少图像之前的真实控制样本')
-        return sample
+    def sample_before(self, stamp):
+        # Only the recorder thread waits. The receiver can continue adding
+        # samples. Neither the camera nor the control loop waits on this frame.
+        with self.arrived:
+            sample = next((s for s in reversed(self.history) if s['t_send'] <= stamp), None)
+            if sample is None:
+                raise QualityAbort('缺少图像之前的真实控制样本')
+            stats = self.pairing
+            if (stats is None or self.live_from is None or self.episode.stop.is_set()
+                    or not self.limit_s < stamp - sample['t_send'] <= self.hard_age
+                    or self.history[-1]['t_send'] >= stamp):
+                return sample
+
+            # A packet past the anchor closes this interval. Do not extend
+            # the deadline on each arrival or borrow a future command.
+            start = time.monotonic()
+            ready = self.arrived.wait_for(
+                lambda: self.history[-1]['t_send'] >= stamp or self.episode.stop.is_set(),
+                timeout=self.wait_s)
+            stats['waited_frames'] += 1
+            stats['timeouts'] += int(not ready)
+            stats['max_wait_ms'] = max(stats['max_wait_ms'], (time.monotonic() - start) * 1000)
+            # Keep every field from one real control cycle, including the
+            # original joystick timestamp. A genuine gap remains a QC issue.
+            for candidate in reversed(self.history):
+                if candidate is sample:
+                    break
+                if sample['t_send'] < candidate['t_send'] <= stamp:
+                    sample = candidate
+                    break
+            if stamp - sample['t_send'] <= self.limit_s:
+                stats['recovered_frames'] += 1
+            return sample
+
+    def wake_writer(self):
+        with self.arrived:
+            self.arrived.notify_all()
+
     def request_stop(self,reason):
         """Forward fatal recorder failures to the local control service."""
         if self.diagnostic:return
@@ -108,7 +154,7 @@ class LocalRecorder:
                 if 'requested_wall' in message:
                     cfg.update(record_requested_wall=message['requested_wall'],
                                record_requested_monotonic=message['requested_nvidia_monotonic'])
-                samples=Samples(diagnostic)
+                samples=Samples(diagnostic, profile=self.profile, cfg=cfg)
                 for sample in message.get('history',[]):samples.add(sample)
                 controller=samples if message.get('has_controller') else None
                 if not diagnostic and controller is None:raise ValueError('Training data requires control samples')
@@ -145,6 +191,8 @@ class LocalRecorder:
                                         quality_only=message.get('quality_only') is True)
                 elif kind=='DISCARD':self.episode.discard()
                 else:raise ValueError('Unknown recording command')
+                if self.episode.stop.is_set():
+                    self.samples.wake_writer()
             else:raise ValueError('Unknown recording request')
     def fail(self,error):
         # Actual camera and disk failures are handled by Episode and capture
@@ -152,6 +200,8 @@ class LocalRecorder:
         self.error = str(error) or type(error).__name__
         if self.episode and not self.episode.done.is_set():
             self.episode.finish(self.error, quality_only=True)
+            if self.samples is not None:
+                self.samples.wake_writer()
     def status(self):
         with self.lock:
             episode=self.episode
