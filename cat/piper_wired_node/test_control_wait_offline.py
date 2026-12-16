@@ -1,4 +1,5 @@
 """Deterministic control and watchdog timing tests. No network or CAN devices."""
+import struct
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -63,6 +64,34 @@ class ControlWaitTest(unittest.TestCase):
 
     def command(self):
         return node.apply_command(None, self.state, node.FollowClockRecovery(), 'op', self.message)
+
+    def test_gripper_limit_is_local_and_legacy_default_is_preserved(self):
+        path = Mock()
+        path.read_text.side_effect = [FileNotFoundError(), '{}', '{"gripper_effort":5000}',
+                                      '{"gripper_effort":5001}', '{"gripper_effort":true}']
+        self.assertEqual(node.configured_gripper_limit(path), 500)
+        self.assertEqual(node.configured_gripper_limit(path), 500)
+        self.assertEqual(node.configured_gripper_limit(path), 5000)
+        with self.assertRaises(ValueError):
+            node.configured_gripper_limit(path)
+        with self.assertRaises(ValueError):
+            node.configured_gripper_limit(path)
+
+    def test_sender_cannot_override_gripper_limit(self):
+        data = struct.pack('>iHBB', 54000, 5000, 1, 0)
+        self.message.update(frames=[(0x159, data.hex())], gripper_limit=5000)
+        with patch.object(node, 'send_can') as send:
+            with self.assertRaisesRegex(ValueError, '0x159'):
+                self.command()
+            send.assert_not_called()
+            node.apply_command(None, self.state, node.FollowClockRecovery(), 'op',
+                               self.message, gripper_limit=5000)
+            send.assert_called_once_with(None, [(0x159, data)])
+            self.message['frames'] = [(0x159, struct.pack('>iHBB', 54000, 5001, 1, 0).hex())]
+            with self.assertRaisesRegex(ValueError, '0x159'):
+                node.apply_command(None, self.state, node.FollowClockRecovery(), 'op',
+                                   self.message, gripper_limit=5000)
+            self.assertEqual(send.call_count, 1)
 
     def test_healthy_polls_do_not_acquire_command_lock(self):
         self.assertEqual(self.poll([i * .005 for i in range(18)]), 0)

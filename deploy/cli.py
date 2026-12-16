@@ -29,7 +29,8 @@ def arguments(argv):
     p.add_argument('--fingerprint', required=True, help='已核对的 Cat ED25519 SSH 指纹 SHA256:…')
     p.add_argument('--camera-ports', required=True, help='腕部、左上、右上的 USB 端口，例如 8-1.2,8-1.3,8-1.4')
     p.add_argument('--safe-to-install', action='store_true', required=True,
-                   help='确认已退出采集和归档，现场无人操作，两臂断电或可靠支撑，允许重启服务')
+                   help='确认采集和归档已退出，现场无人操作，两臂断电或可靠支撑，允许重启服务。'
+                        '夹爪默认指令从 0.5 N·m 提高到 5 N·m，请确认夹具适用')
     args = p.parse_args(argv)
     if args.prepare_only and not (args.direct or (args.host and args.host != session.USB)):
         p.error('预安装需要 --direct 或管理网线的 --host 地址')

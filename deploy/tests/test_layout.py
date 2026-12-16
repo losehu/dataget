@@ -75,6 +75,7 @@ class LayoutTests(unittest.TestCase):
         arm, cat = self.render('arm'), self.render('cat')
         a, c = arm[layout.DOOR + '/config.json'], cat[layout.NODE + '/config.json']
         self.assertEqual((a[1], c[1]), (0o600, 0o600))
+        self.assertEqual((a[0]['gripper_effort'], c[0]['gripper_effort']), (5000, 5000))
         self.assertEqual(a[0]['leader_gripper_closed_raw'], 0)
         self.assertEqual(a[0]['data_root'], '/mnt/piper_cat')
         self.assertEqual(c[0]['data_root'], '/home/cat-lab/' + layout.DATA)
@@ -101,6 +102,19 @@ class LayoutTests(unittest.TestCase):
         self.assertIn('/home/cat-lab/', cat_net[0]['lock_file'])
         self.assertIn('cat-lab@', arm['piper_live_archive/live_archive.py'][0])
         self.assertIn('/home/cat-lab/', cat['piper_archive/archive_serve.py'][0])
+
+    def test_full_install_upgrades_only_the_previous_gripper_default(self):
+        for role in ('arm', 'cat'):
+            original = {'gripper_effort': 500}
+            cfg, _ = layout.configs(role, self.plan, original)
+            self.assertEqual(cfg['gripper_effort'], 5000)
+            self.assertEqual(original['gripper_effort'], 500)
+            for flag in ('rebind', 'supplement'):
+                cfg, _ = layout.configs(role, {**self.plan, flag: True}, original)
+                self.assertEqual(cfg['gripper_effort'], 500)
+            for custom in (0, 320, 1250, 5000):
+                cfg, _ = layout.configs(role, self.plan, {'gripper_effort': custom})
+                self.assertEqual(cfg['gripper_effort'], custom)
 
     def test_update_keeps_tuning_and_replaces_stale_bindings(self):
         door = self.work / 'arm/home' / layout.DOOR
@@ -210,6 +224,7 @@ class LayoutTests(unittest.TestCase):
             out = self.render(role)
             cfg = out[layout.APP[role]+'/config.json'][0]
             self.assertEqual(cfg['connection_profile'], 'ethernet')
+            self.assertEqual(cfg['gripper_effort'], 5000)
             net = out[folder+'/network.json'][0]
             self.assertEqual((net['local_ip'], net['peer_ip'], net['interface']), (endpoint,peer,iface))
             self.assertNotIn('listen_profiles', net)

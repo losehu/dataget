@@ -612,6 +612,8 @@ class Wizard:
             detail+='\n将以 ARM 为时间参考，在空闲时校准 Cat。必要时为 ARM 准备系统启动参数，不会自动重启。'
             if supplement:
                 detail+='\n增补模式不重装相机、CAN 和采集程序。'
+            else:
+                detail+='\n夹爪默认指令为 5 N·m，原默认值 0.5 N·m 将升级到 5 N·m。请确认夹具适用、夹爪区域无人。'
             if self.previous['base'] and not opts['base']:
                 detail+='\n本次未勾选手柄采集，现有手柄采集将关闭。'
         if not messagebox.askokcancel('部署前确认',

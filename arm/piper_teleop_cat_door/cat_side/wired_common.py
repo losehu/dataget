@@ -15,6 +15,8 @@ CAN_FRAME = struct.Struct('=IB3x8s')
 STOP_FRAME = (0x150, b'\x01' + bytes(7))
 MIT_MODE_BYTES = bytes([1, 6, 0, 0xAD, 0, 0, 0, 0])  # CAN ctrl, MOVE M (V3: 0x06), MIT
 MIT_IDS = list(range(0x15A, 0x160))
+LEGACY_GRIPPER_LIMIT = 500
+GRIPPER_PROTOCOL_MAX = 5000  # PiPER V3, units of 0.001 N·m
 
 
 def mit_frame_ok(data):
@@ -147,7 +149,13 @@ def damping_stop(sock):
     send_can(sock, [STOP_FRAME] * 3)
 
 
-def validate_frames(frames):
+def checked_gripper_effort(value):
+    if type(value) is not int or not 0 <= value <= GRIPPER_PROTOCOL_MAX:
+        raise ValueError('夹爪扭矩指令必须为 0 到 5000 的整数，单位为 0.001 N·m')
+    return value
+
+
+def validate_frames(frames, *, gripper_limit=LEGACY_GRIPPER_LIMIT):
     if not 1 <= len(frames) <= 7:   # 7 = six JointMitCtrl + gripper
         raise ValueError('Invalid batch length')
     decoded = []
@@ -169,7 +177,8 @@ def validate_frames(frames):
             valid = all(abs(v) <= 360000 for v in struct.unpack('>ii', data))
         elif cid == 0x159:
             width, effort, enabled, zero = struct.unpack('>iHBB', data)
-            valid = 0 <= width <= 100000 and 0 <= effort <= 500 and enabled == 1 and zero == 0
+            valid = (0 <= width <= 100000 and 0 <= effort <= checked_gripper_effort(gripper_limit)
+                     and enabled == 1 and zero == 0)
         elif cid == 0x470:
             valid = data == b'\xfc' + bytes(7)
         elif cid == 0x471:

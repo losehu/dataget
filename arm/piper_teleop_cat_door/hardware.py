@@ -14,6 +14,7 @@ import time
 import can
 import numpy as np
 from wired_client import open_bus, get_link, RemoteBus
+from wired_common import LEGACY_GRIPPER_LIMIT, checked_gripper_effort
 from can_diagnostics import decode_can_error, describe_can_error
 
 
@@ -32,6 +33,14 @@ def camera_timestamp(global_ms, arrival_mono, wall_time, domain):
     return stamp, -.01 <= arrival_mono - stamp <= .2
 
 
+def check_gripper_effort(cfg, remote):
+    effort = checked_gripper_effort(cfg['gripper_effort'])
+    limit = checked_gripper_effort(remote.get('gripper_limit', LEGACY_GRIPPER_LIMIT))
+    if effort > limit:
+        raise RuntimeError(f'夹爪扭矩指令 {effort / 1000:g} N·m 超出 LubanCat 上限 '
+                           f'{limit / 1000:g} N·m，请检查两端的 gripper_effort 配置')
+
+
 def check_interfaces(cfg):
     for channel in (cfg['leader'],):
         props = subprocess.check_output(['udevadm', 'info', '-q', 'property', '-p',
@@ -46,6 +55,7 @@ def check_interfaces(cfg):
     remote = get_link().require_ready()
     if (remote['serial'] != cfg['remote_adapter_serial'] or remote['bitrate'] != 1000000):
         raise RuntimeError('LubanCat 从臂 USB-CAN 身份不匹配，拒绝控制')
+    check_gripper_effort(cfg, remote)
 
 
 @contextlib.contextmanager

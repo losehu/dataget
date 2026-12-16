@@ -14,6 +14,7 @@ import time
 import uuid
 
 from wired_common import (CAN_FRAME, age_rejection, assert_wired, can_socket, config, damping_stop,
+                          LEGACY_GRIPPER_LIMIT, checked_gripper_effort,
                           RAW_CLOCK, raw_time, clock_pair,
                           decode, encode, key_bytes, send_can, udp_receive,
                           udp_send, udp_socket, valid_age, validate_frames,
@@ -91,9 +92,9 @@ def pong_fields(message):
                 raw_t0=message['raw_sent'], raw_t1=received_raw, raw_t2=sent_raw)
 
 
-def apply_command(bus, state, recovery, operation, message):
+def apply_command(bus, state, recovery, operation, message, *, gripper_limit=LEGACY_GRIPPER_LIMIT):
     """Apply one authenticated, sequenced command under the watchdog lock."""
-    frames = validate_frames(message['frames'])
+    frames = validate_frames(message['frames'], gripper_limit=gripper_limit)
     readonly = all(cid == 0x4AF for cid, _ in frames)
     ids = [cid for cid, _ in frames]
     mit_target = message.get('follow') is True and ids[:6] == MIT_IDS
@@ -276,12 +277,23 @@ def timing_log_fields(message, checked_at, received_at=None, lock_started=None, 
     return fields
 
 
+def configured_gripper_limit(path=Path(__file__).resolve().with_name('config.json')):
+    # Only local configuration can raise the limit. Never trust the command sender.
+    try:
+        settings = json.loads(path.read_text())
+    except FileNotFoundError:
+        return LEGACY_GRIPPER_LIMIT
+    return checked_gripper_effort(settings.get('gripper_effort', LEGACY_GRIPPER_LIMIT))
+
+
 def main():
     cfg = config()
+    gripper_limit = configured_gripper_limit()
     profiles = endpoint_profiles(cfg)
     if len(profiles) == 1:
         assert_wired(cfg)
     metadata = interface_metadata(cfg)
+    metadata['gripper_limit'] = gripper_limit
     lockfile = open(cfg['lock_file'], 'a')
     fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
     bus = can_socket(cfg['can_channel'])
@@ -490,7 +502,8 @@ def main():
                                 renew_lease(state, clock_recovery, at, message)
                         elif kind == 'CMD':
                             try:
-                                reply, rejection, resumed = apply_command(bus, state, clock_recovery, operation, message)
+                                reply, rejection, resumed = apply_command(
+                                    bus, state, clock_recovery, operation, message, gripper_limit=gripper_limit)
                             except RejectedCommandTime as error:
                                 time_failure = (error.checked_at, str(error), received_at, error.lock_started, error.age_at)
                                 raise

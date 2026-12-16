@@ -49,6 +49,13 @@ def uses_mjpeg(cameras):
 def configs(role, plan, existing):
     default = ROOT / role / APP[role]
     cfg = json_at(default/'config.json')
+    # A full installation upgrades the old factory value on both endpoints.
+    # Keep explicit tuning and do not change torque during a camera-only rebind.
+    previous = existing.get('gripper_effort')
+    if (not plan.get('rebind') and not plan.get('supplement')
+            and type(previous) is int and previous == 500):
+        existing = existing.copy()
+        del existing['gripper_effort']
     cfg.update(existing)
     cfg['cameras'] = build_cameras(plan['cameras'], plan['assignments'])
     if role == 'arm' and not existing:
