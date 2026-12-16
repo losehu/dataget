@@ -779,14 +779,17 @@ class App:
         else:
             self.counter.set('LubanCat 数据目录未就绪' if self.transport_failed else '只读试录 · 不计入正式数据集 · 不控制机械臂')
         try:
-            frames = self.cameras.latest()
+            frames = self.cameras.previews()
+            for name, pane in self.camera_panes.items():
+                pane.update_preview(frames.get(name))
+            if len(frames) != len(self.cfg['cameras']):
+                missing = [c['name'] for c in self.cfg['cameras'] if c['name'] not in frames]
+                raise RuntimeError('等待相机预览 ' + '、'.join(missing))
             if not self.cameras_ready:
                 self.cameras_ready = True
                 fmt = 'MJPEG' if self.cfg['cameras'][0].get('pixel_format') == 'MJPG' else 'RGB'
                 self.status.set('%d 路相机在线，%d×%d %s / %d FPS。采集要求每台均为 USB 3，红色名称表示连接未达标。' %
                                 (len(self.cfg['cameras']), self.cfg['width'], self.cfg['height'], fmt, self.cfg['fps']))
-            for name, pane in self.camera_panes.items():
-                pane.update_preview(frames[name])
             if self.diagnostic_seconds and self.episode is None:
                 if self.control is None:
                     self.control = PassiveSampler(self.cfg, self.leader, self.follower)

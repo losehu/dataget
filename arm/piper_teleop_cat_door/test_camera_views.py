@@ -93,6 +93,13 @@ class ViewTests(unittest.TestCase):
         panes = {c['name']: CameraPane(root, c) for c in self.cfg['cameras']}
         for name, pane in panes.items():
             pane.update_preview(images[name])
+        panes['cam0'].update_preview(None)
+        self.assertIsNone(panes['cam0'].image)
+        self.assertIn('等待预览', panes['cam0'].title.cget('text'))
+        self.assertIsNotNone(panes['cam2'].image)
+        panes['cam0'].update_preview(images['cam0'])
+        self.assertIsNotNone(panes['cam0'].image)
+        self.assertNotIn('等待预览', panes['cam0'].title.cget('text'))
         app = SimpleNamespace(window=root, cfg=self.cfg, config_path=self.path, busy=False,
                               idle_for_setup=lambda:True, cameras=self.stream, camera_panes=panes,
                               jobs=SimpleNamespace(submit=lambda fn, done:done(fn(), None)),

@@ -59,7 +59,13 @@ def preview_image(frame, profile):
     # original JPEG byte-for-byte for the writer.
     from PIL import Image
     size = (480, height * 480 // width)
-    with Image.open(io.BytesIO(raw)) as source:
+    try:
+        source = Image.open(io.BytesIO(raw))
+    except Image.DecompressionBombError as error:
+        raise ValueError('Invalid preview JPEG dimensions') from error
+    with source:
+        if source.format != 'JPEG' or source.size != (width, height):
+            raise ValueError('Invalid preview JPEG format or dimensions')
         source.draft('RGB', size)
         preview = source.resize(size, getattr(Image,'Resampling',Image).BILINEAR)
         output = io.BytesIO()
@@ -172,7 +178,7 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg):
         worker=threading.Thread(target=function,daemon=True);worker.start();threads.append(worker)
     names = [camera['name'] for camera in cameras_cfg['cameras']]
     max_skew = cameras_cfg.get('max_camera_skew_ms', 25) / 1000
-    previous={};deadline=time.monotonic()
+    previous={};preview_drops={};deadline=time.monotonic()
     try:
         while not stopped.is_set() and not shutdown.is_set():
             # Ten display updates per second; capture and disk writing stay at 30.
@@ -189,7 +195,16 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg):
             for camera, frame in zip(cameras_cfg['cameras'], frames):
                 name=camera['name']
                 previous[name]=frame['number']
-                raw,width,height,quality=preview_image(frame,profile)
+                # Only this disposable thumbnail can be skipped. Never catch a
+                # socket failure here: the receiver may have a partial packet.
+                try:
+                    raw,width,height,quality=preview_image(frame,profile)
+                except (OSError, ValueError, SyntaxError, struct.error, OverflowError, IndexError) as error:
+                    count=preview_drops[name]=preview_drops.get(name,0)+1
+                    if count == 1 or count % 30 == 0:
+                        print('Dropped preview JPEG camera=%s frame=%d total=%d error=%s: %s' %
+                              (name,frame['number'],count,type(error).__name__,str(error)[:160]),flush=True)
+                    continue
                 header=dict(name=name,serial=camera['serial'],factory_serial=camera.get('factory_serial',''),
                     t=frame['t'],number=frame['number'],flags=frame['flags'],size=len(raw),
                     width=width,height=height,format='JPEG',jpeg_quality=quality,preview_only=True,

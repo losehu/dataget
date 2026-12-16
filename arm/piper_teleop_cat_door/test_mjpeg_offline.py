@@ -89,48 +89,98 @@ class MjpegTests(unittest.TestCase):
                 self.assertEqual(frame['jpeg'], original)
                 self.assertEqual((frame['width'], frame['height']), (width, height))
 
-    def test_arm_accepts_compact_preview_and_checks_capture_dimensions(self):
+    def _preview_jpeg(self):
         try:
             from PIL import Image
+        except ImportError:
+            self.skipTest('needs Pillow')
+        image = io.BytesIO()
+        Image.new('RGB', (480, 270), 'green').save(image, format='JPEG', quality=75)
+        return image.getvalue()
+
+    def _receive_preview(self, frames, *, profile='ethernet', capture_width=1280, bad_signature=None):
+        try:
             import wired_cameras as receiver
         except ImportError:
             self.skipTest('needs preview dependencies')
-        image = io.BytesIO()
-        Image.new('RGB', (480, 270), 'green').save(image, format='JPEG', quality=75)
-        raw = image.getvalue()
-        cfg = dict(self.native, record_on_nvidia=True)
-        cam = cfg['cameras'][0]
-        link = Mock(key=b'k'*32, cfg=dict(connection_profile='ethernet',
+        cfg = dict(self.native, record_on_nvidia=True, cameras=[camera(i) for i in range(3)])
+        link = Mock(key=b'k'*32, cfg=dict(connection_profile=profile,
                     local_ip='192.168.1.1', peer_ip='192.168.1.3', video_port=45441))
         link.clock.uncertainty = .001
         link.clock.local.side_effect = lambda t: t
+        stream = bytearray(b'n'*32)
+        for i, (index, number, raw) in enumerate(frames):
+            cam = cfg['cameras'][index]
+            body = json.dumps(dict(name=cam['name'], serial=cam['serial'], factory_serial=cam['factory_serial'],
+                usb_path=cam['usb_path'], usb_speed_mbps=5000, preview_only=True, capture_pixel_format='MJPG',
+                capture_width=capture_width, capture_height=720, capture_fps=30, width=480, height=270,
+                format='JPEG', jpeg_quality=75, size=len(raw), flags=0x2000, number=number, t=time.monotonic())).encode()
+            stream.extend(len(body).to_bytes(4,'big') + body + raw + hmac.digest(link.key,body+raw,'sha256'))
+            if i == bad_signature:
+                stream[-1] ^= 1
+        data = io.BytesIO(stream)
+        with patch.object(receiver, 'assert_wired'), patch.object(receiver, 'get_link', return_value=link), \
+                patch.object(threading.Thread, 'start'), patch.object(socket, 'socket') as make:
+            viewer = receiver.Cameras(cfg)
+            def receive(size):
+                block = data.read(size)
+                if data.tell() == len(stream):
+                    viewer.closed.set()
+                return block
+            make.return_value.recv.side_effect = receive
+            viewer.run()
+            self.assertEqual(viewer.network_slack, .15 if profile == 'wifi' else 0.)
+            make.return_value.setsockopt.assert_called_with(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            return viewer
+
+    def test_arm_accepts_compact_preview_and_checks_capture_dimensions(self):
+        raw = self._preview_jpeg()
         for profile, width in (('ethernet', 1280), ('ethernet', 480), ('wifi', 1280), ('wifi', 480)):
-            link.cfg['connection_profile'] = profile
-            with self.subTest(profile=profile, capture_width=width), patch.object(receiver, 'assert_wired'), \
-                    patch.object(receiver, 'get_link', return_value=link), \
-                    patch.object(threading.Thread, 'start'), patch.object(socket, 'socket') as make:
-                viewer = receiver.Cameras(cfg)
-                body = json.dumps(dict(name=cam['name'], serial=cam['serial'], factory_serial=cam['factory_serial'],
-                    usb_path=cam['usb_path'], usb_speed_mbps=5000, preview_only=True, capture_pixel_format='MJPG',
-                    capture_width=width, capture_height=720, capture_fps=30, width=480, height=270,
-                    format='JPEG', jpeg_quality=75, size=len(raw), flags=0x2000, number=1, t=time.monotonic())).encode()
-                packet = b'n'*32 + len(body).to_bytes(4,'big') + body + raw + hmac.digest(link.key,body+raw,'sha256')
-                data = io.BytesIO(packet)
-                def receive(size):
-                    block = data.read(size)
-                    if data.tell() == len(packet):
-                        viewer.closed.set()
-                    return block
-                make.return_value.recv.side_effect = receive
-                viewer.run()
-                self.assertEqual(viewer.network_slack, .15 if profile == 'wifi' else 0.)
-                make.return_value.setsockopt.assert_called_with(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            with self.subTest(profile=profile, capture_width=width):
+                viewer = self._receive_preview([(0, 1, raw)], profile=profile, capture_width=width)
                 if width == 1280:
                     self.assertFalse(viewer.errors)
-                    self.assertEqual(viewer.buffers[cam['name']][0]['jpeg'], raw)
+                    self.assertEqual(viewer.buffers['cam0'][0]['jpeg'], raw)
                 else:
                     self.assertIn('原始采集模式不符', viewer.errors['wired'])
-                    self.assertFalse(viewer.buffers[cam['name']])
+                    self.assertFalse(viewer.buffers['cam0'])
+
+    def test_arm_discards_only_bad_signed_preview_frames(self):
+        try:
+            import cv2
+            import numpy as np
+            from jpeg_frame import jpeg_dimensions
+        except ImportError:
+            self.skipTest('needs preview dependencies')
+        raw = self._preview_jpeg()
+        # An invalid Huffman table selector leaves the earlier SOF and segment lengths intact.
+        selector = raw.index(b'\xff\xc4') + 4
+        bad_dht = raw[:selector] + b'\xff' + raw[selector+1:]
+        self.assertEqual(jpeg_dimensions(bad_dht), (480, 270))
+        self.assertIsNone(cv2.imdecode(np.frombuffer(bad_dht, np.uint8), cv2.IMREAD_COLOR))
+        for reason, bad in (('marker', b'\x00' + raw[1:]), ('DHT', bad_dht)):
+            with self.subTest(reason=reason):
+                viewer = self._receive_preview([(0, 1, raw), (0, 2, bad), (1, 2, raw),
+                                                (2, 2, raw), (0, 3, raw)])
+                self.assertFalse(viewer.errors)
+                self.assertEqual({name: [f['number'] for f in frames] for name, frames in viewer.buffers.items()},
+                                 {'cam0': [1, 3], 'cam1': [2], 'cam2': [2]})
+
+    def test_arm_rejects_bad_signature_even_on_corrupt_preview(self):
+        raw = self._preview_jpeg()
+        viewer = self._receive_preview([(0, 1, raw), (0, 2, b'\x00' + raw[1:]), (1, 2, raw)],
+                                       bad_signature=1)
+        self.assertIn('视频帧校验失败', viewer.errors['wired'])
+        self.assertFalse(viewer.buffers['cam1'])
+
+    def test_stale_preview_does_not_hide_healthy_cameras_or_satisfy_capture(self):
+        raw = self._preview_jpeg()
+        with patch.object(time, 'monotonic', return_value=10.):
+            viewer = self._receive_preview([(0, 1, raw), (1, 2, raw), (2, 2, raw)])
+            viewer.buffers['cam0'][-1]['arrival_t'] = 9.5
+            self.assertEqual(set(viewer.previews()), {'cam1', 'cam2'})
+            with self.assertRaises(RuntimeError):
+                viewer.latest()
 
     def test_only_network_delay_gets_wifi_slack(self):
         import wired_cameras as receiver

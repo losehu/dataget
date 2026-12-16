@@ -265,7 +265,9 @@ def _jpeg_frames(buffer, max_size=640 * 480 * 4):
         frame = bytes(buffer[end+1:stop])
         del buffer[:stop]
         if not (frame.startswith(b'\xff\xd8') and frame.endswith(b'\xff\xd9')):
-            raise ValueError('无效的预览 JPEG')
+            # Frame boundaries are known. Do not stop the other camera workers
+            # or refresh this camera's five-second timeout with a broken frame.
+            continue
         yield frame
 
 

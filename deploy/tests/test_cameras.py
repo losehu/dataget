@@ -203,7 +203,8 @@ class CameraTests(unittest.TestCase):
         packet = ('%d 1.00 21 8192\n' % len(frame)).encode() + frame
         buffer = bytearray(packet[:-1])
         self.assertEqual(list(cameras._jpeg_frames(buffer)), [])
-        buffer.extend(packet[-1:] + packet)
+        broken = packet[:-2] + b'XX'
+        buffer.extend(packet[-1:] + broken + packet)
         self.assertEqual(list(cameras._jpeg_frames(buffer)), [frame, frame])
         with self.assertRaises(ValueError):
             list(cameras._jpeg_frames(bytearray(b'9999999 0 0 0\n')))
@@ -212,7 +213,7 @@ class CameraTests(unittest.TestCase):
             receive, send = os.pipe()
             child = Mock(stdout=os.fdopen(receive, 'rb', buffering=0))
             child.poll.return_value = None
-            os.write(send, packet)
+            os.write(send, broken + packet)
             child.terminate.side_effect = lambda: os.close(send)
             children.append(child)
             return child

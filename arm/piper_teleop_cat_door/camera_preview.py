@@ -65,6 +65,12 @@ class CameraPane(tk.Frame):
         self.resize_job = self.after(60, self.paint)
 
     def update_preview(self, frame):
+        if frame is None:
+            if self.shown_usb is not None:
+                self.canvas.itemconfigure(self.image_id, image='')
+                self.image = self.photo = self.shown_frame = self.shown_usb = None
+                self.title.configure(text=self.title_text+'  ·  等待预览', fg='#ffbf66')
+            return
         self.update_usb(frame.get('usb_speed_mbps'))
         if frame is not self.shown_frame:
             self.update_frame(frame['rgb'])

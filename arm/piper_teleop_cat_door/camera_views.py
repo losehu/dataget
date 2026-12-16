@@ -121,7 +121,8 @@ class ViewDialog:
 
     def refresh(self):
         try:
-            frames = self.app.cameras.latest()
+            cameras = self.app.cameras
+            frames = getattr(cameras, 'previews', cameras.latest)()
         except RuntimeError:
             frames = {}
         for cam, canvas, _, rot in self.rows:

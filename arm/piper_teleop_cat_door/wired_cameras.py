@@ -7,6 +7,8 @@ import struct
 import threading
 import time
 
+import cv2
+
 from wired_client import get_link
 from camera_modes import mode_request
 from jpeg_frame import EncodedFrame, jpeg_dimensions
@@ -122,8 +124,6 @@ class Cameras:
                 stamp = link.clock.local(header['t'])
                 valid = (link.healthy() and (header['flags'] & 0xE000) == 0x2000
                          and earliest <= arrival-stamp <= oldest)
-                if jpeg_dimensions(raw) != (header['width'], header['height']):
-                    raise ValueError('JPEG 尺寸不符')
                 item = EncodedFrame({'t': stamp, 'arrival_t': arrival, 'clock_valid': valid,
                         'device_ms': header['t']*1000, 'domain': 'v4l2.kernel_monotonic.'+link.cfg.get('connection_profile','ethernet')+'_mapped',
                         'number': header['number'], 'width':header['width'],'height':header['height'],
@@ -132,6 +132,24 @@ class Cameras:
                 item.update({key: header.get(key) for key in
                              ('usb_speed_mbps', 'usb_path', 'usb_serial', 'factory_serial', 'capture_pixel_format')})
                 name = header['name']
+                # This packet is complete and authenticated. Decode a compact
+                # preview once, before publishing it to any of the UI panes.
+                # Full-resolution recording buffers stay encoded and strict.
+                try:
+                    if jpeg_dimensions(raw) != (header['width'], header['height']):
+                        raise ValueError('JPEG 尺寸不符')
+                    if compact_preview:
+                        item = dict(item, rgb=item['rgb'])
+                except (ValueError, cv2.error) as error:
+                    if not compact_preview:
+                        raise
+                    with self.lock:
+                        counter = self.counters[name]
+                        drops = counter['preview_drops'] = counter.get('preview_drops', 0) + 1
+                    if drops == 1 or drops % 30 == 0:
+                        print('丢弃损坏的预览 JPEG  相机=%s 帧=%d 累计=%d  %s' %
+                              (name, header['number'], drops, str(error)[:160]), flush=True)
+                    continue
                 with self.lock:
                     self.buffers[name].append(item)
                     count = self.counters[name]
@@ -144,13 +162,20 @@ class Cameras:
             if not self.closed.is_set():
                 self.errors['wired'] = str(error)
 
-    def latest(self):
+    def previews(self):
+        """A stale thumbnail must not freeze other panes or count as live video."""
+        return self.latest(preview_only=True)
+
+    def latest(self, *, preview_only=False):
         if self.errors:
             raise RuntimeError(self.link_label + '摄像头: ' + str(self.errors))
         with self.lock:
             result = {name: values[-1] for name, values in self.buffers.items() if values}
         limit = CAPTURE_MAX_AGE + self.network_slack
-        if len(result) != len(self.cfg['cameras']) or any(time.monotonic()-f['arrival_t'] > limit for f in result.values()):
+        now = time.monotonic()
+        if preview_only and self.cfg.get('record_on_nvidia'):
+            result = {name: f for name, f in result.items() if now - f['arrival_t'] <= limit}
+        elif len(result) != len(self.cfg['cameras']) or any(now-f['arrival_t'] > limit for f in result.values()):
             raise RuntimeError('等待 %d 台远程相机 / %s视频超时' % (len(self.cfg['cameras']), self.link_label))
         if any(not f['clock_valid'] for f in result.values()):
             raise RuntimeError(self.link_label + '时钟不稳定或帧时间戳异常，禁止采集')
