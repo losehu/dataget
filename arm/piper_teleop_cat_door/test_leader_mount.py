@@ -127,7 +127,8 @@ class MountSequenceTests(TestCase):
         c.stop, c.armed, c.heartbeat = threading.Event(), threading.Event(), Mock()
         c.home_cfg, c.cfg = {}, dict(leader='can0')
         c.follower.lock, c.follower.frames = threading.Lock(), {}
-        c.wait_follower_after_setup = Mock()
+        c.follower.max_age = .15
+        c.follower.get.side_effect = lambda ids, **kw: [(bytes(8), self.now)] * len(ids)
         c.home_arms = Mock()
         c.restore_leader_after_pose = Mock()
         self.withheld = lambda i, t: i == 0x266 and t > .08
@@ -175,3 +176,155 @@ class MountSequenceTests(TestCase):
                 self.c.wait_startup_capture()
         self.assertLess(self.now-10, 1.6)
         self.c.send.assert_not_called()
+
+
+class BeforeMountTests(TestCase):
+    """Exercise the real preparation sequence with a simulated clock and two in-memory readers."""
+    def setUp(self):
+        self.now = 10.
+        clock = patch('time.monotonic', side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.ids = [0x2a1, 0x2a5, 0x2a6, 0x2a7, 0x2a8] + list(range(0x261, 0x267))
+        self.probe = Mock()
+        c = self.c = object.__new__(control.Controller)
+        c.stop, c.armed, c.heartbeat = threading.Event(), threading.Event(), Mock()
+        c.home_cfg, c.cfg = {}, dict(leader='can0')
+        c.leader_mount, c.mount_check = 3, None
+        c.leader, c.follower = self.reader('can0'), self.reader('netcan0')
+        c.cameras, c.send = Mock(), Mock()
+        c.home_arms = Mock(side_effect=InterruptedError('reached home'))
+        self.on_update = lambda: None
+        c.pause = self.advance
+
+    def reader(self, channel):
+        reader = object.__new__(CanReader)
+        reader.channel, reader.error, reader.lock = channel, None, threading.Lock()
+        reader.frames = {i:(bytes(8), self.now) for i in self.ids}
+        return reader
+
+    def advance(self, seconds):
+        self.now += seconds
+        for reader in (self.c.follower, self.c.leader):
+            for i in self.ids:
+                reader.frames[i] = (bytes(8), self.now)
+        self.on_update()
+
+    def prepare(self):
+        with patch.object(control, 'open_bus'):
+            self.c.prepare('remote', self.probe)
+
+    def sent(self):
+        return [(args.args[1]=='remote', args.args[2]) for args in self.c.send.call_args_list]
+
+    def test_waits_until_both_disabled_and_does_not_repeat_commands(self):
+        c = self.c
+        c.follower.frames[0x2a1] = (bytes([0,1])+bytes(6), self.now)
+        def update():
+            if self.now < 10.2:
+                c.follower.frames[0x263] = (bytes(5)+b'\x40\0\0', self.now)
+            if 10.1 < self.now < 10.38:
+                c.leader.frames[0x265] = (bytes(5)+b'\x40\0\0', self.now)
+                self.assertNotIn((False,0x151),self.sent())
+        self.on_update = update
+        with self.assertRaisesRegex(InterruptedError,'reached home'):
+            self.prepare()
+        self.assertEqual(self.sent(), [(False,0x150),(True,0x150),(True,0x470),(False,0x470),(False,0x151)])
+        self.assertTrue(c.mount_check['follower_reset_sent'])
+        self.assertEqual(c.mount_check['netcan0_enabled_seen'],[3])
+        self.assertEqual(c.mount_check['can0_enabled_seen'],[5])
+        self.assertGreaterEqual(c.mount_check['disabled_wait_ms'],350)
+        c.home_arms.assert_called_once()
+
+    def test_still_enabled_times_out_without_mount_or_home(self):
+        c = self.c
+        self.on_update = lambda: c.follower.frames.update({0x262:(bytes(5)+b'\x40\0\0', self.now)})
+        with self.assertRaisesRegex(RuntimeError,'netcan0.*仍使能.*J2'):
+            self.prepare()
+        self.assertEqual(self.sent(), [(False,0x150),(True,0x470),(False,0x470)])
+        self.assertFalse(c.mount_check['follower_reset_sent'])
+        self.assertEqual(c.mount_check['disabled_wait_ms'],3000)
+        self.assertEqual(c.mount_check['netcan0_enabled_seen'],[2])
+        c.home_arms.assert_not_called()
+
+    def test_no_installation_keeps_original_start_sequence(self):
+        c = self.c
+        c.leader_mount = 0
+        self.on_update = lambda: c.follower.frames.update({0x262:(bytes(5)+b'\x40\0\0',self.now)})
+        with self.assertRaisesRegex(InterruptedError,'reached home'):
+            self.prepare()
+        self.assertEqual(self.sent(),[(False,0x150),(True,0x470),(False,0x470)])
+        self.assertIsNone(c.mount_check)
+        self.assertLess(self.now-10,.1)
+
+    def test_cancel_and_heartbeat_fail_before_mount(self):
+        c = self.c
+        def cancelled(seconds):
+            if self.now-10 > .08:
+                raise RuntimeError('启动已中止')
+            self.advance(seconds)
+        self.on_update = lambda: c.follower.frames.update({0x262:(bytes(5)+b'\x40\0\0',self.now)})
+        c.pause = cancelled
+        with self.assertRaisesRegex(RuntimeError,'启动已中止'):
+            self.prepare()
+        self.assertEqual(len(self.sent()),3)
+        c.pause, c.send = self.advance, Mock()
+        self.probe.check.side_effect = [None,None,None,RuntimeError('lost heartbeat')]
+        with self.assertRaisesRegex(RuntimeError,'lost heartbeat'):
+            self.prepare()
+        self.assertEqual(len(self.sent()),3)
+        c.home_arms.assert_not_called()
+
+    def test_reenabled_during_mount_still_stops(self):
+        def update():
+            if (False,0x151) in self.sent():
+                self.c.follower.frames[0x266] = (bytes(5)+b'\x40\0\0',self.now)
+        self.on_update = update
+        with self.assertRaisesRegex(RuntimeError,'netcan0.*仍使能.*J6'):
+            self.prepare()
+        self.assertEqual(self.sent().count((False,0x151)),1)
+        self.c.home_arms.assert_not_called()
+
+    def test_reports_queued_during_reset_or_role_ack_cannot_pass(self):
+        for command in (0x150,0x470):
+            with self.subTest(command=command):
+                c = self.c
+                c.send.reset_mock()
+                self.on_update = lambda: None
+                self.advance(0)
+                c.follower.frames[0x2a1] = (bytes([0,1])+bytes(6),self.now)
+                cutoff = None
+                def ack(fn,bus,cid,payload):
+                    nonlocal cutoff
+                    if bus=='remote' and cid==command:
+                        self.now += .05
+                        cutoff = self.now
+                c.send.side_effect = ack
+                def update():
+                    if cutoff:
+                        # Fresh per max_age, but just before or equal to ACK.
+                        c.follower.frames[0x266] = (bytes(8),cutoff)
+                self.on_update = update
+                with self.assertRaisesRegex(RuntimeError,'0x266'):
+                    self.prepare()
+                self.assertEqual(len(self.sent()), 2 if command==0x150 else 4)
+                c.home_arms.assert_not_called()
+
+    def test_fault_or_estop_while_other_arm_waits_fails_immediately(self):
+        for cid, data in [(0x261,bytes(5)+b'\x01\0\0'),(0x2a1,bytes([0,1])+bytes(6))]:
+            with self.subTest(cid=cid):
+                c = self.c
+                c.send.reset_mock()
+                self.on_update = lambda: None
+                self.advance(0)
+                start = self.now
+                def update():
+                    c.follower.frames[0x262] = (bytes(5)+b'\x40\0\0',self.now)
+                    if self.now-start > .13:
+                        c.leader.frames[cid] = (data,self.now)
+                self.on_update = update
+                with self.assertRaisesRegex(RuntimeError,'can0 保护/故障'):
+                    self.prepare()
+                self.assertLess(self.now-start,.17)
+                self.assertEqual(len(self.sent()),3)
+                c.home_arms.assert_not_called()

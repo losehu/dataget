@@ -396,30 +396,47 @@ class Controller:
             self.heartbeat.value = time.monotonic()
             self.stop.wait(min(.02, max(0, end-time.monotonic())))
 
-    def wait_follower_after_setup(self, after, probe):
-        return self.wait_arm_after_setup(self.follower, after, probe)
-
-    def wait_arm_after_setup(self, reader, after, probe):
+    def wait_setup_feedback(self, after, probe, *readers, require_disabled=False):
         """Reset/role changes temporarily interrupt the low-rate driver reports.
 
         Require a complete fresh post-command snapshot before proceeding, while
         retaining the same strict freshness limits during normal following.
         """
+        ids = [0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8] + list(range(0x261, 0x267))
         deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            self.pause(.02)
+        normal = set()
+        if require_disabled:
+            self.phase = '等待两臂驱动全部失能，请保持支撑 · Esc 取消'
+        pending = []
+        while (remaining := deadline - time.monotonic()) > 0:
+            self.pause(min(.02, remaining))
             probe.check()
-            try:
-                frames = reader.get([0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8] + list(range(0x261, 0x267)),
-                                    max_age=max(.25, getattr(reader, 'max_age', .15)))
-                if any(t <= after for _, t in frames):
+            if require_disabled:
+                self.mount_check['disabled_wait_ms'] = round((time.monotonic()-after)*1000)
+            pending = []
+            for reader in readers:
+                name = reader.channel
+                try:
+                    # Keep checking both arms, even when the other one is still settling.
+                    # Never treat a new emergency stop after recovery as startup latency.
+                    status, enabled = reader.status(allow_estop=name not in normal)
+                    frames = reader.get(ids, max_age=max(.25, getattr(reader, 'max_age', .15)))
+                except FramesUnavailable as exc:
+                    pending.append(str(exc))
                     continue
-                status, _ = reader.status(allow_estop=True)
-                if status[1] == 0:
-                    return
-            except FramesUnavailable:
-                continue
-        raise RuntimeError(reader.channel + ' 准备后 3 秒内未收到完整正常的新状态，请检查机械臂')
+                if any(not math.isfinite(t) or t <= after for _, t in frames) or status[1] != 0:
+                    pending.append(name + ' 未收到完整正常的新状态')
+                    continue
+                normal.add(name)
+                if require_disabled and any(enabled):
+                    joints = [i for i, on in enumerate(enabled, 1) if on]
+                    key = name + '_enabled_seen'
+                    self.mount_check[key] = sorted(set(self.mount_check.get(key, ())).union(joints))
+                    pending.append(name + ' 驱动仍使能 ' + ','.join('J%d' % i for i in joints))
+            if not pending and time.monotonic() <= deadline:
+                return
+        reason = '；'.join(pending) or '未及时确认两臂状态'
+        raise RuntimeError('准备 3 秒超时，未启动回位：' + reason)
 
     def prepare_leader_mount(self, leader_bus, probe):
         """Apply the V3 installation preset separately, strictly before enabling."""
@@ -430,7 +447,8 @@ class Controller:
         def require_disabled(reader):
             _, enabled = reader.status()
             if any(enabled):
-                raise RuntimeError(reader.channel + ' 驱动仍使能，无法安全配置主臂安装方向')
+                joints = ','.join('J%d' % i for i, on in enumerate(enabled, 1) if on)
+                raise RuntimeError(reader.channel + ' 驱动仍使能 ' + joints + '，无法安全配置主臂安装方向')
 
         probe.check()
         require_disabled(self.follower)
@@ -442,7 +460,8 @@ class Controller:
         ids = [0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8] + list(range(0x261, 0x267))
         previous = [start] * len(ids)
         stable = None
-        stats = self.mount_check = dict(position=self.leader_mount, wait_ms=0, max_gap_ms=0)
+        stats = self.mount_check = dict(getattr(self, 'mount_check', None) or {},
+                                        position=self.leader_mount, wait_ms=0, max_gap_ms=0)
         while time.monotonic() - start < 3:
             self.pause(.02)
             probe.check()
@@ -761,7 +780,12 @@ class Controller:
             raise RuntimeError('启动已中止')
         # Plan + operator confirmation happen before any command: arms untouched, watchdog not armed.
         self.home_plan = self.plan_follower_home(probe) if self.home_cfg.get('enabled') else None
-        status, _ = self.follower.status(allow_estop=True)
+        status, enabled = self.follower.status(allow_estop=True)
+        if self.leader_mount:
+            self.mount_check = dict(position=self.leader_mount, leader_reset_sent=False,
+                                    follower_reset_sent=False, follower_initial_status=status[1],
+                                    follower_initial_enabled=[i for i, on in enumerate(enabled, 1) if on],
+                                    disabled_wait_ms=0)
         require_capture(self.cameras)
         self.heartbeat.value = time.monotonic()
         self.armed.set()
@@ -770,17 +794,25 @@ class Controller:
             self.leader.invalidate_leader()
             # Reset is needed after a previous stop; leader mode hides its status.
             self.send(transmit, leader_bus, 0x150, [2, 0, 0, 0, 0, 0, 0, 0])
-            reset_at = time.monotonic()
+            if self.leader_mount:
+                self.mount_check['leader_reset_sent'] = True
             if status[1] == 1:
                 self.send(transmit, bus, 0x150, [2, 0, 0, 0, 0, 0, 0, 0])
-            self.wait_follower_after_setup(reset_at, probe)
-            role_at = time.monotonic()
+                if self.leader_mount:
+                    self.mount_check['follower_reset_sent'] = True
+            # The remote send waits for an acknowledgement. Reports queued during
+            # that round trip cannot establish the resulting drive state.
+            self.wait_setup_feedback(time.monotonic(), probe, self.follower)
             self.send(transmit, bus, 0x470, [0xFC, 0, 0, 0, 0, 0, 0, 0])
             # The native leader-home request has no custom joint target.
             # Temporarily use ordinary MOVE J on both independent buses.
             self.send(transmit, leader_bus, 0x470, [0xFC, 0, 0, 0, 0, 0, 0, 0])
-            self.wait_follower_after_setup(role_at, probe)
-            self.wait_arm_after_setup(self.leader, role_at, probe)
+            role_at = time.monotonic()
+            if self.leader_mount:
+                self.wait_setup_feedback(role_at, probe, self.follower, self.leader, require_disabled=True)
+            else:
+                self.wait_setup_feedback(role_at, probe, self.follower)
+                self.wait_setup_feedback(role_at, probe, self.leader)
             self.prepare_leader_mount(leader_bus, probe)
             self.home_arms(bus, leader_bus, probe)
             raw, ts = self.restore_leader_after_pose(leader_bus, probe)
