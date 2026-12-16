@@ -44,7 +44,10 @@ STATE = HOME / '.cache' / 'piper-live-archive'
 KEY = HOME / '.config' / 'piper-live-archive' / 'id_ed25519'
 KNOWN = HOME / '.config' / 'piper-live-archive' / 'known_hosts'
 MOUNT = '/mnt/piper_cat'
-LOCAL_FOR_PEER = {'192.168.1.3': '192.168.1.1', '192.168.56.1': '192.168.56.100'}
+WIFI_PEER = '192.168.57.2'
+WIFI_RATE_MB_S = 3.0
+LOCAL_FOR_PEER = {'192.168.1.3': '192.168.1.1', '192.168.56.1': '192.168.56.100',
+                  WIFI_PEER: '192.168.57.1'}
 FINAL = ('accepted', 'retained_issues', 'discarded')
 FOLDERS = ('raw', 'discarded')
 REL = re.compile(r'(raw|discarded)/episode_\d+\.[A-Za-z0-9._-]+$')
@@ -111,8 +114,14 @@ def mounted_peer():
     return None
 
 
+class MountChanged(ConnectionError):
+    """An idle link switch may leave the previous SSH stream alive."""
+
+
 class Remote:
     def __init__(self, peer):
+        self.peer = peer
+        self.next_mount_check = time.monotonic() + 1
         local = LOCAL_FOR_PEER[peer]
         cmd = ['ssh', '-T', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
                '-o', 'UserKnownHostsFile=' + str(KNOWN), '-o', 'StrictHostKeyChecking=yes',
@@ -129,6 +138,9 @@ class Remote:
         self.buf = b''
         try:
             hello = self.read()
+        except MountChanged:
+            self.close()
+            raise
         except (ConnectionError, ValueError) as error:
             self.close()
             raise RuntimeError('LubanCat 归档端无响应：%s；%s' % (error, self.stderr_tail()))
@@ -149,8 +161,17 @@ class Remote:
     def fill(self, timeout):
         """One os.read with a deadline. A wedged LubanCat must not block us forever: sshd
         keeps answering keepalives, so only our own deadline can notice."""
-        if not select.select([self.fd], [], [], timeout)[0]:
-            raise ConnectionError('LubanCat 归档端 %.0f 秒无响应' % timeout)
+        deadline = time.monotonic() + timeout
+        while True:
+            now = time.monotonic()
+            if now >= self.next_mount_check:
+                if mounted_peer() != self.peer:
+                    raise MountChanged('采集连接已切换')
+                self.next_mount_check = now + 1
+            if now >= deadline:
+                raise ConnectionError('LubanCat 归档端 %.0f 秒无响应' % timeout)
+            if select.select([self.fd], [], [], min(1., deadline - now))[0]:
+                break
         block = os.read(self.fd, 1 << 20)
         if not block:
             raise ConnectionError('LubanCat 归档连接断开')
@@ -400,9 +421,13 @@ class Archiver:
         t0, base = time.monotonic(), 0          # speed shown since the last pause
         # Even a retry needs a fresh Cat digest from this SSH session. Stream
         # those bytes through the hash without overwriting an existing copy.
+        rate, rate_rec = self.o.rate_mb_s, self.o.rate_recording_mb_s
+        if remote.peer == WIFI_PEER:
+            rate = min(rate, WIFI_RATE_MB_S)
+            rate_rec = min(rate_rec, WIFI_RATE_MB_S)
         with (tmp.open('xb') if expected is None else contextlib.nullcontext()) as f:
-            remote.call(op='send', rel=rel, sig=s, rate=self.o.rate_mb_s * 1e6,
-                        rate_recording=self.o.rate_recording_mb_s * 1e6, quiet_s=self.o.quiet_s)
+            remote.call(op='send', rel=rel, sig=s, rate=rate * 1e6,
+                        rate_recording=rate_rec * 1e6, quiet_s=self.o.quiet_s)
             while True:
                 head = remote.read()
                 kind = head.get('t')
@@ -710,8 +735,11 @@ class Archiver:
         while not stop:
             try:
                 self.maintain_compressor()
+                peer = mounted_peer()
+                if remote is not None and peer != self.status.get('peer'):
+                    remote.close()
+                    remote = None
                 if remote is None:
-                    peer = mounted_peer()
                     if peer not in LOCAL_FOR_PEER:
                         self.publish(force=True, state='waiting_storage', error='LubanCat 数据目录未挂载')
                         time.sleep(3)
@@ -751,6 +779,13 @@ class Archiver:
                     self.publish(force=True, error='第 %s 条暂缓：%s' % (key, e.args[0].get('error')))
             except KeyboardInterrupt:
                 break
+            except MountChanged:
+                # move_episode has already rolled back an incomplete local
+                # copy, or preserved a verified one if a delete was in flight.
+                if remote:
+                    remote.close()
+                remote = None
+                self.publish(force=True, state='waiting_storage', error=None, current=None)
             except Exception as e:
                 self.note(event='error', error='%s: %s' % (type(e).__name__, e))
                 self.publish(force=True, state='error', error=str(e), current=None)

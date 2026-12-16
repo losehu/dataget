@@ -704,8 +704,14 @@ class App:
                 link = get_link()
                 if not link.healthy():raise RuntimeError(link.route_error or link.error or '连接尚未就绪')
                 rtt = link.rtts[-1] if link.rtts else 0
-                self.network_status.set('%s %s → %s · 往返 %.1f ms · 断连阻尼急停，重连须手动启动' %
-                    (transport_label(link.cfg),link.cfg['local_ip'],link.cfg['peer_ip'],rtt))
+                if link.cfg.get('connection_profile') == 'wifi':
+                    recent = list(link.rtts)[-200:]
+                    peak = max(recent, default=0)
+                    hint = '无线抖动较大，建议停稳后切有线' if peak > link.timing['ack_wait'] * 1000 else '断连阻尼急停，重连须手动启动'
+                    self.network_status.set('WiFi · 往返 %.1f ms · 近期峰值 %.1f ms · %s' % (rtt, peak, hint))
+                else:
+                    self.network_status.set('%s %s → %s · 往返 %.1f ms · 断连阻尼急停，重连须手动启动' %
+                        (transport_label(link.cfg),link.cfg['local_ip'],link.cfg['peer_ip'],rtt))
             except (OSError,RuntimeError) as error:
                 self.network_status.set('%s连接异常：禁止跟随；%s' % (transport_label(),error))
         if self.control:

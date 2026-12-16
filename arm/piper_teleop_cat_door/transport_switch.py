@@ -8,10 +8,8 @@ from transport_profiles import ROOT, PROFILES, arm_network, current_profile, lab
 
 
 def atomic_network(cfg):
-    path=ROOT/'network.json'
-    temp=path.with_suffix('.json.tmp')
-    temp.write_text(json.dumps(cfg,ensure_ascii=False,indent=2)+'\n')
-    temp.replace(path)
+    from collector_support import write_config
+    write_config(ROOT/'network.json', cfg)
 
 
 def mount_profile(name, cfg):

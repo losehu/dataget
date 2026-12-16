@@ -34,7 +34,7 @@ class CatalogTest(unittest.TestCase):
         return SimpleNamespace(path=path, episode_id=idx, frames=3, quality={'issues': list(issues)})
 
     def test_direct_link_snapshot_spaces_chunks_even_after_a_stall(self):
-        for profile in ('ethernet', 'usb_rndis'):
+        for profile in ('ethernet', 'usb_rndis', 'wifi'):
             with self.subTest(profile=profile):
                 self.check_pacing(profile)
 
@@ -60,7 +60,7 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual([len(data) for _, data in writes], [32768, 32768, 4])
         self.assertEqual(b''.join(data for _, data in writes), payload)
         self.assertEqual(temp.flush.call_count, 3)
-        interval = 32768 / 12_000_000
+        interval = 32768 / (3_000_000 if profile == 'wifi' else 12_000_000)
         self.assertEqual(writes[0][0], 0)
         self.assertAlmostEqual(writes[1][0], .2 + interval)
         self.assertAlmostEqual(writes[2][0], .2 + 2 * interval)

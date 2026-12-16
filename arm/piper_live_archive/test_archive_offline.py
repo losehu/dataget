@@ -37,18 +37,78 @@ class ArchiveTests(unittest.TestCase):
 
     def test_archive_ssh_follows_the_single_mounted_link(self):
         rows = []
-        for peer, local in [('192.168.1.3','192.168.1.1'), ('192.168.56.1','192.168.56.100')]:
+        for peer, local in [('192.168.1.3','192.168.1.1'), ('192.168.56.1','192.168.56.100'),
+                            ('192.168.57.2','192.168.57.1')]:
             rows.append(f'29 1 0:1 / {client.MOUNT} rw - fuse.sshfs cat@{peer}:/home/cat/data rw\n')
             with self.subTest(peer=peer), patch.object(Path, 'read_text', return_value=rows[-1]), \
                     patch.object(client.subprocess, 'Popen') as popen, \
                     patch.object(client.Remote, 'read', return_value=dict(t='hello')):
                 remote = client.Remote(client.mounted_peer())
+                self.assertEqual(remote.peer, peer)
                 remote.close()
                 command = popen.call_args.args[0]
                 self.assertIn('BindAddress='+local, command)
                 self.assertEqual(command[-1], 'cat@'+peer)
         with patch.object(Path, 'read_text', return_value=''.join(rows)):
             self.assertIsNone(client.mounted_peer())
+
+    def test_archive_reconnects_when_both_routes_remain_available(self):
+        opts = Mock(archive_root=self.root/'archive', once=False, drain_when_parent_gone=False, poll_s=1)
+        archiver = client.Archiver(opts)
+        self.addCleanup(archiver.log.close)
+        old, new = '192.168.1.3', '192.168.57.2'
+        peers = [Mock(peer=p, hello={}) for p in (old, new)]
+        for remote in peers:
+            remote.rpc.return_value = dict(recording=False, entries={}, groups={}, free=1, total=2)
+        with patch.object(client, 'mounted_peer', side_effect=[old, old, new]), \
+                patch.object(client, 'Remote', side_effect=peers) as connect, \
+                patch.object(client.time, 'sleep', side_effect=[None, KeyboardInterrupt]), \
+                patch.object(archiver, 'maintain_compressor'):
+            self.assertEqual(archiver.run(), 0)
+        self.assertEqual([call.args[0] for call in connect.call_args_list], [old, new])
+        for remote in peers:
+            remote.close.assert_called_once()
+            remote.rpc.assert_called_once_with(op='snapshot')
+
+    def test_stalled_transfer_notices_new_mount_and_preserves_source(self):
+        archive = client.Archiver(Mock(archive_root=self.root/'archive', rate_mb_s=12,
+                                       rate_recording_mb_s=0, quiet_s=5))
+        self.addCleanup(archive.log.close)
+        remote = object.__new__(client.Remote)
+        remote.peer, remote.next_mount_check = '192.168.1.3', 0.
+        remote.buf, remote.call, remote.rpc = b'', Mock(), Mock()
+        files = {self.entry['file']:server.sig(self.file)}
+        with patch.object(client, 'mounted_peer', return_value='192.168.57.2'), \
+                self.assertRaises(client.MountChanged):
+            archive.move_episode(remote, '1', self.entry, files, True)
+        remote.rpc.assert_not_called()
+        self.assertFalse(list(archive.dest.rglob('episode*')))
+        self.assertEqual(self.file.read_bytes(), b'original')
+
+    def test_wifi_limits_transfer_but_preserves_pauses_and_lower_limits(self):
+        payload = self.file.read_bytes()
+        digest = hashlib.sha256(payload).hexdigest()
+        for index, (peer, rate, recording, expected) in enumerate((
+                ('192.168.57.2', 12, 0, (3, 0)),
+                ('192.168.57.2', 12, 9, (3, 3)),
+                ('192.168.57.2', 2, 1, (2, 1)),
+                ('192.168.1.3', 12, 9, (12, 9)),
+                ('192.168.56.1', 12, 0, (12, 0)))):
+            with self.subTest(peer=peer, rate=rate, recording=recording):
+                archive = client.Archiver(Mock(archive_root=self.root/str(index), rate_mb_s=rate,
+                                               rate_recording_mb_s=recording, quiet_s=5))
+                self.addCleanup(archive.log.close)
+                remote = Mock(peer=peer)
+                remote.read.side_effect = [dict(t='d', n=len(payload)),
+                                           dict(t='end', size=len(payload), sha=digest)]
+                remote.read_exact.return_value = payload
+                self.assertEqual(archive.fetch(remote, self.entry['file'], server.sig(self.file)), digest)
+                req = remote.call.call_args.kwargs
+                self.assertEqual((req['rate'],req['rate_recording']), tuple(v*1e6 for v in expected))
+                connection = f'{client.LOCAL_FOR_PEER[peer]} 34567 {peer} 22'
+                with patch.dict(server.os.environ, SSH_CONNECTION=connection):
+                    pacer = server.Pacer(dict(rate=rate*1e6, rate_recording=recording*1e6))
+                self.assertEqual((pacer.rate,pacer.rate_rec), tuple(v*1e6 for v in expected))
 
     def test_conflict_kept_in_place(self):
         (self.file.parent / 'episode_000001.aborted.hdf5').touch()

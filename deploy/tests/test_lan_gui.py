@@ -98,17 +98,24 @@ class EthernetWizardTests(unittest.TestCase):
                 patch.object(self.gui.filedialog, 'askdirectory', return_value='/mock/empty'):
             for mode in self.gui.MODES:
                 w.mode.set(mode)
+                if mode==self.gui.MODES[3]:
+                    w.wifi_mode.set('使用主机当前 WiFi')
+                    w.wifi_reuse.set(True)
                 w.set_mode()
                 w.login()
                 opts = factory.call_args.args[0]
                 self.check_lan(opts)
                 self.assertEqual(opts['rebind'], mode == self.gui.MODES[2])
                 self.assertEqual(opts['supplement'], mode == self.gui.MODES[1])
+                if mode==self.gui.MODES[3]:
+                    self.assertEqual(opts['wifi_mode'], 'lan')
+                    self.assertTrue(opts['wifi_reuse'])
+                    factory.return_value.extend_links.assert_called_once()
             w.login(rollback=True)
             self.check_lan(factory.call_args.args[0])
             w.bundle()
             self.check_lan(factory.call_args.args[0])
-            self.assertEqual(factory.call_count, 5)
+            self.assertEqual(factory.call_count, len(self.gui.MODES)+2)
 
     def test_finished_shows_the_chosen_port(self):
         w = self.wizard(connection_profile='ethernet', ethernet_interface='enp8s0')

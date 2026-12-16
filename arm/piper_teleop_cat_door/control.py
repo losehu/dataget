@@ -13,6 +13,7 @@ from collector_support import describe, follow_settings
 from control_timing import ControlTiming, current_cycle, request_realtime
 from wired_client import open_bus, get_link, RemoteBus
 from wired_cameras import CaptureNotReady
+from link_timing import feedback_max_age
 
 from hardware import (arm_locks, bounded_target, check_interfaces, command_target, emergency,
                       transmit, watchdog, FirmwareHeartbeat, FramesUnavailable, restore_leader_drag)
@@ -59,6 +60,7 @@ class HomingFeedbackGuard:
     """
     def __init__(self, cfg, q, times, started, channel='can1'):
         self.channel = channel
+        self.max_age = feedback_max_age(channel, cfg.get('connection_profile'))
         self.speed_deg_s = np.degrees(joint_speed_limits(cfg))
         if not np.isfinite(q).all() or not np.isfinite(times).all():
             raise RuntimeError(self.channel + ' 回位初始反馈数值或时间戳异常')
@@ -79,7 +81,7 @@ class HomingFeedbackGuard:
         source = np.asarray(times[:3], dtype=float)
         if not np.isfinite(q).all() or not np.isfinite(times).all():
             raise RuntimeError(self.channel + ' 回位反馈数值或时间戳异常')
-        if np.any(now-source > .15) or np.any(source-now > .01):
+        if np.any(now-source > self.max_age) or np.any(source-now > .01):
             raise RuntimeError(self.channel + ' 回位反馈时间戳过期或超前')
         dt = source-self.times
         if np.any(dt < -1e-6):
@@ -119,6 +121,7 @@ class TrackingGuard:
     """
     def __init__(self, cfg):
         self.delay = float(cfg.get('tracking_response_window_s', .12))
+        self.max_age = feedback_max_age(cfg.get('follower'), cfg.get('connection_profile'))
         self.margin = math.radians(cfg['max_tracking_error_deg'])
         if not 0 < self.delay <= .2 or not math.isfinite(self.margin) or self.margin <= 0:
             raise RuntimeError('跟踪保护时间或角度配置无效')
@@ -133,7 +136,7 @@ class TrackingGuard:
     def check(self, command, state, state_times, now):
         if not np.isfinite(state).all() or not np.isfinite(state_times).all():
             raise RuntimeError('从臂反馈数值或时间戳异常')
-        if np.any(now - state_times[:3] > .15) or np.any(state_times[:3] - now > .01):
+        if np.any(now - state_times[:3] > self.max_age) or np.any(state_times[:3] - now > .01):
             raise RuntimeError('从臂反馈时间戳过期或超前')
         if not self.sent:
             raise RuntimeError('缺少实际发送指令历史，停止')
@@ -407,7 +410,8 @@ class Controller:
             self.pause(.02)
             probe.check()
             try:
-                frames = reader.get([0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8] + list(range(0x261, 0x267)), max_age=.25)
+                frames = reader.get([0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8] + list(range(0x261, 0x267)),
+                                    max_age=max(.25, getattr(reader, 'max_age', .15)))
                 if any(t <= after for _, t in frames):
                     continue
                 status, _ = reader.status(allow_estop=True)
@@ -846,11 +850,12 @@ class Controller:
                 mode_at = previous - 1 if self.mit is not None else previous   # MIT: send MOVE M at once
                 partial_since = None
                 timing = ControlTiming(self.cfg['control_hz'])
+                control_gap = get_link().timing['control_gap'] if isinstance(bus, RemoteBus) else .1
                 while not self.stop.is_set():
                     now = time.monotonic()
                     cycle = timing.begin(now, getattr(self.episode, 'episode_id', None))
-                    if now - previous > .1:
-                        raise RuntimeError('控制循环延迟超过 100 ms')
+                    if now - previous > control_gap:
+                        raise RuntimeError('控制循环延迟超过 %.0f ms' % (control_gap*1000))
                     require_capture(self.cameras)
                     cycle.mark('camera_health')
                     status, _ = self.follower.status(require_enabled=True)

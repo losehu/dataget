@@ -82,6 +82,65 @@ class RecordingTests(unittest.TestCase):
                     mod.measured_fps(np.asarray(stamps))
             self.assertAlmostEqual(mod.measured_fps(np.arange(4)/30), 30)
 
+    def test_wifi_keeps_stale_rows_but_does_not_relax_training_limits(self):
+        ctrl = local.Samples()
+        ctrl.request_stop = Mock()
+        cfg = dict(self.cfg, connection_profile='wifi', clock_uncertainty_limit_ms=2.5,
+                   transport='wired_udp_authenticated_v1', camera_backend='synthetic')
+        cams = SimpleNamespace(counter_snapshot=lambda: {}, latest=lambda: {}, lock=threading.Lock(),
+                               buffers={c['name']: [] for c in cfg['cameras']})
+        with cams.lock:
+            ep = cat.Episode(cfg, 'wifi', cams, ctrl, episode_id=1)
+            ctrl.episode = ep
+            ctrl.add(sample(ep.started + .006))
+            for i in range(3):
+                stamp = ep.started + .01 + i/30
+                frame = dict(t=stamp, arrival_t=stamp+.01, number=i, clock_valid=True,
+                             device_ms=stamp*1000, domain='test', jpeg=b'offline')
+                for frames in cams.buffers.values():
+                    frames.append(frame)
+        deadline = time.monotonic() + 2
+        while ep.frames < 3 and not ep.done.is_set() and time.monotonic() < deadline:
+            time.sleep(.002)
+        ep.finish()
+        self.assertTrue(ep.done.wait(2))
+        self.assertIsNone(ep.error)
+        self.assertEqual(ep.quality['control_sample_stale_frames'], 1)
+        self.assertTrue(any('图像-动作时间差' in s for s in ep.quality['issues']))
+        with h5py.File(ep.path) as f:
+            self.assertEqual(len(f['action']), 3)
+            self.assertEqual(f.attrs['control_sample_age_limit_s'], .05)
+            self.assertEqual(f.attrs['control_sample_hard_age_s'], .30)
+            self.assertEqual(f.attrs['image_action_export_limit_ms'], 20)
+            self.assertEqual(f.attrs['clock_uncertainty_limit_ms'], 8.)
+            self.assertEqual(json.loads(f.attrs['config_json'])['clock_uncertainty_limit_ms'], 8.)
+        self.assertEqual(cfg['clock_uncertainty_limit_ms'], 2.5)
+        ctrl.request_stop.assert_not_called()
+
+    def test_profile_cutoffs_and_quality_reports(self):
+        path = self.root / 'synthetic.hdf5'
+        with h5py.File(path, 'w') as f:
+            f['control/t'] = [0., .024, .048]
+            f['control/network_rtt_ms'] = [3., 3., 3.]
+            f['control/network_clock_uncertainty_ms'] = [6., 6., 6.]
+        for mod in (arm, cat):
+            for profile in ('usb_rndis', 'ethernet', 'wifi', None):
+                with self.subTest(profile=profile, module=mod.__name__):
+                    cfg = dict(self.cfg, connection_profile=profile)
+                    hard = mod.link_timing(profile)['control_sample_hard_age']
+                    if profile == 'wifi':
+                        self.assertEqual(mod.classify_control_sample_age(.3, hard), 'stale')
+                    else:
+                        with self.assertRaises(mod.QualityAbort):
+                            mod.classify_control_sample_age(.051, hard)
+                    with self.assertRaises(mod.QualityAbort):
+                        mod.classify_control_sample_age(.301, hard)
+                    report = mod.inspect_quality(path, cfg)
+                    self.assertEqual(report['control_timing_gaps'], 0 if profile == 'wifi' else 2)
+                    self.assertEqual(any('网络时钟映射' in s for s in report['issues']), profile != 'wifi')
+                    if profile != 'wifi':
+                        self.assertEqual(mod.clock_limit_ms(dict(cfg, clock_uncertainty_limit_ms=1)), 1)
+
     def test_cat_synthetic_frames(self):
         ctrl = local.Samples()
         ctrl.request_stop = Mock()

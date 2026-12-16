@@ -25,6 +25,10 @@ ETHERNET = dict(connection_profile='ethernet',
                 arm_user='operator', arm_home='/home/operator',
                 cat_user='board', cat_home='/home/board',
                 ethernet=dict(arm=dict(name='enp128s31f6'), cat=dict(name='eth0')))
+WIFI = dict(mode='ap', ssid='private-net', psk='synthetic-secret',
+            arm=dict(name='wlx001122334455', mac='02:11:22:33:44:55', managed=True, connected=False, ap=True),
+            cat=dict(name='wlan0', mac='02:11:22:33:44:66', managed=True, connected=False))
+ALL_LINKS = dict(ETHERNET, wifi=WIFI, add_usb=True, rndis=dict(serial='BOARD', speed_mbps=5000))
 
 
 class StockNtpTests(unittest.TestCase):
@@ -222,6 +226,107 @@ class TimeTests(unittest.TestCase):
         for invalid in (dict(ETHERNET, ethernet={}), dict(ETHERNET, connection_profile='wifi')):
             with self.assertRaises(ValueError):
                 sync.files('arm', invalid, link=SECRET)
+
+    def service(self, role, plan):
+        files = {p: value for p, value, _ in sync.files(role, plan, link=SECRET)}
+        unit = sync.SERVER_UNIT if role == 'arm' else sync.CLIENT_UNIT
+        service = files['/etc/systemd/system/' + unit]
+        start, = [line for line in service.splitlines() if line.startswith('ExecStart=')]
+        (self.home/'clock.key').write_bytes(files[sync.KEY_PATH])
+        return service, start.split()[4:]
+
+    def test_optional_link_allowlist_is_exclusive_and_preserves_primary(self):
+        for primary in ('usb_rndis', 'ethernet'):
+            for role in ('arm', 'cat'):
+                plan = dict(ETHERNET, connection_profile=primary)
+                wired, _ = self.service(role, plan)
+                before = (self.home/'clock.key').read_bytes()
+                service, argv = self.service(role, dict(plan, wifi=WIFI))
+                self.assertEqual(before, (self.home/'clock.key').read_bytes())
+                self.assertNotIn('192.168.57.', wired)
+                self.assertNotIn(WIFI['ssid'], service)
+                self.assertNotIn(WIFI['psk'], service)
+                self.assertEqual(service.count('IPAddressAllow='), 2)
+                self.assertIn('IPAddressDeny=any\n', service)
+                self.assertIn('IPAddressAllow=' + (sync.WIFI_ARM if role=='cat' else sync.WIFI_CAT) + '/32\n',
+                              service)
+                self.assertEqual([p for p, _, _ in sync._routes(role, argv[3:])], [primary, 'wifi'])
+                self.assertEqual(argv[-3:], ['wifi', WIFI[role]['name'], WIFI[role]['mac']])
+
+    def test_single_reference_serves_all_paired_routes_with_separate_keys(self):
+        service, argv = self.service('arm', ALL_LINKS)
+        self.assertEqual(service.count('IPAddressAllow='), 3)
+        with patch.object(sync.sys, 'argv', argv), patch.object(sync, 'serve') as serve, \
+                patch.dict(sync.os.environ, CREDENTIALS_DIRECTORY=str(self.home)), \
+                patch.object(sync.threading, 'Thread') as thread:
+            sync.main()
+            self.assertEqual(thread.return_value.start.call_count, 2)
+            self.assertTrue(all(c.kwargs['target'] is serve for c in thread.call_args_list))
+            extra = [c.kwargs['args'] for c in thread.call_args_list]
+            self.assertEqual(serve.call_args.args[2:], ('ethernet', 'enp128s31f6'))
+            self.assertEqual(extra[0][2:], ('usb_rndis', None, None))
+            self.assertEqual(extra[1][2:], ('wifi', WIFI['arm']['name'], WIFI['arm']['mac']))
+            self.assertEqual(len({a[1] for a in [serve.call_args.args, *extra]}), 3)
+
+        _, argv = self.service('cat', ALL_LINKS)
+        # A boot with no USB address or Ethernet carrier must still synchronize over WiFi.
+        self.sock.side_effect = [nullcontext(Mock()), OSError('USB disconnected'), nullcontext(Mock())]
+        with patch.object(sync.sys, 'argv', argv), patch('builtins.print'), \
+                patch.dict(sync.os.environ, CREDENTIALS_DIRECTORY=str(self.home)), \
+                patch.object(sync,'align', side_effect=[sync.OFFLINE, sync.OK]) as align:
+            self.assertEqual(sync.main(), sync.OK)
+            client = align.call_args.args[0]
+            self.assertEqual((client.dev, client.peer, client.key), ('wlan0', sync.WIFI_ARM, extra[1][1]))
+            self.assertEqual(client.mac, WIFI['cat']['mac'])
+            self.set_clock.assert_not_called()
+
+    def test_busy_or_unreliable_time_never_falls_through_to_wifi(self):
+        _, argv = self.service('cat', ALL_LINKS)
+        for code in (sync.ARM_BUSY, sync.CAT_BUSY, sync.NTP, sync.DELAY, sync.UNKNOWN, sync.INVALID, sync.FAILED):
+            self.sock.side_effect = [nullcontext(Mock())]
+            with self.subTest(code=code), patch.object(sync.sys, 'argv', argv), patch('builtins.print'), \
+                    patch.dict(sync.os.environ, CREDENTIALS_DIRECTORY=str(self.home)), \
+                    patch.object(sync, 'align', return_value=code) as align:
+                self.assertEqual(sync.main(), code)
+                align.assert_called_once()
+                self.set_clock.assert_not_called()
+
+    def test_wifi_rejects_unpaired_devices_malformed_args_and_duplicate_routes(self):
+        valid = ['wifi', 'wlan0', WIFI['cat']['mac']]
+        for invalid in [valid, ['usb_rndis', 'wifi'], ['ethernet', 'wlan0', *valid],
+                        ['usb_rndis', 'usb_rndis'], ['usb_rndis', *valid, *valid],
+                        ['usb_rndis', 'wifi', 'wlan0', '01:00:00:00:00:11'],
+                        ['usb_rndis', 'wifi', 'wlan0', '00:00:00:00:00:00'],
+                        ['usb_rndis', 'wifi', 'a/b', WIFI['cat']['mac']]]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                sync._routes('cat', invalid)
+        with self.assertRaises(ValueError):
+            sync.Link(Mock(), 'cat', SECRET, 'wifi', 'wlan0')
+
+    def test_wifi_rechecks_radio_identity_and_authenticated_ingress(self):
+        port = self.home/'wlan0'
+        (port/'wireless').mkdir(parents=True)
+        (port/'address').write_text(WIFI['cat']['mac'])
+        sock = Mock()
+        with patch.object(sync, 'NET', self.home), patch.object(socket, 'if_nametoindex', return_value=5):
+            link = sync.Link(sock, 'cat', SECRET, 'wifi', 'wlan0', WIFI['cat']['mac'])
+            peer = (sync.WIFI_ARM, sync.PORT)
+            link.send(peer, sync.PROBE, NONCE)
+            packets, ancillary, _, dest = sock.sendmsg.call_args.args
+            self.assertEqual(dest, peer)
+            self.assertEqual(sync.IFACE.unpack(ancillary[0][2])[:2], (5, socket.inet_aton(sync.WIFI_CAT)))
+            def incoming(index, packet):
+                raw = sync.IFACE.pack(index, bytes(4), socket.inet_aton(sync.WIFI_CAT))
+                return packet, [(socket.IPPROTO_IP, sync.PKTINFO, raw)], 0, peer
+            good = packets[0]
+            sock.recvmsg.side_effect = [incoming(2, good), incoming(5, good[:-32] + bytes(32)), incoming(5, good)]
+            self.assertEqual(link.receive(1), (peer, sync.PROBE, NONCE, sync.EMPTY, 0))
+            self.assertEqual(sock.recvmsg.call_count, 3)
+            (port/'address').write_text(WIFI['arm']['mac'])
+            with self.assertRaises(OSError):
+                link.send(peer, sync.PROBE, NONCE)
+            sock.sendmsg.assert_called_once()
+            self.set_clock.assert_not_called()
 
     def test_ethernet_packets_require_selected_device_address_and_server_port(self):
         self.mock(socket, 'if_nametoindex', side_effect={'enp128s31f6': 2, 'eth0': 3}.__getitem__)

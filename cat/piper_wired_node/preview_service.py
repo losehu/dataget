@@ -21,7 +21,7 @@ from local_capture import LocalCameras,local_event
 from local_recorder import LocalRecorder
 
 # Preview and control share the direct link. This cap covers all cameras together.
-PREVIEW_RATES = dict.fromkeys(('usb_rndis', 'ethernet'), 1024 * 1024)
+PREVIEW_RATES = dict.fromkeys(('usb_rndis', 'ethernet', 'wifi'), 1024 * 1024)
 
 
 def exact(conn,count):

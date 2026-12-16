@@ -15,6 +15,7 @@ import can
 import numpy as np
 from wired_client import open_bus, get_link, RemoteBus
 from wired_common import LEGACY_GRIPPER_LIMIT, checked_gripper_effort
+from link_timing import WIRED_TIMING
 from can_diagnostics import decode_can_error, describe_can_error
 
 
@@ -213,8 +214,14 @@ def watchdog(parent_pid, heartbeat, ui_heartbeat, armed, stop, closed, channels,
 
 
 class CanReader:
+    max_age = WIRED_TIMING['follower_feedback_stale']
+
     def __init__(self, channel):
         self.channel = channel
+        if channel == 'netcan0':
+            # Readers are rebuilt on idle transport switches. Local CAN and
+            # explicit limits such as the MIT effort check stay unchanged.
+            self.max_age = get_link().timing['follower_feedback_stale']
         self.bus = open_bus(channel=channel, interface='socketcan')
         self.frames = {}
         self.lock = threading.Lock()
@@ -282,7 +289,9 @@ class CanReader:
             self.frames.clear()
             self.error = None
 
-    def get(self, ids, max_age=.15):
+    def get(self, ids, max_age=None):
+        if max_age is None:
+            max_age = self.max_age
         if self.error:
             raise RuntimeError(self.error)
         now = time.monotonic()
@@ -345,7 +354,7 @@ class CanReader:
             except FramesUnavailable:
                 raise FramesUnavailable(self.channel + ' 等待主臂数据；支撑好后轻轻拖动 can0 可刷新')
 
-    def vector(self, leader=False, max_age=.15):
+    def vector(self, leader=False, max_age=None):
         ids = [0x155, 0x156, 0x157, 0x159] if leader else [0x2A5, 0x2A6, 0x2A7, 0x2A8]
         frames = self.get(ids, max_age=max_age)
         q = np.array([v for d, _ in frames[:3] for v in struct.unpack('>ii', d)], dtype=np.float64)
@@ -357,7 +366,7 @@ class CanReader:
         return np.r_[q, grip / 1e6], np.array([t for _, t in frames], dtype=np.float64)
 
     def status(self, require_enabled=False, allow_estop=False):
-        frames = self.get([0x2A1] + list(range(0x261, 0x267)) + [0x2A8], max_age=.25)
+        frames = self.get([0x2A1] + list(range(0x261, 0x267)) + [0x2A8], max_age=max(.25, self.max_age))
         status = frames[0][0]
         enabled = [bool(d[5] & 0x40) for d, _ in frames[1:7]]
         faults = [d[5] & 0xBF for d, _ in frames[1:7]]

@@ -57,7 +57,7 @@ def _release(fd, pos, size):
 def hardware_enabled(cfg):
     return (cfg.get('recording_codec') == 'rk3588_mpp'
             and cfg.get('recording_host') == 'cat'
-            and cfg.get('connection_profile') in ('usb_rndis', 'ethernet')
+            and cfg.get('connection_profile') in ('usb_rndis', 'ethernet', 'wifi')
             and (cfg['width'], cfg['height'], cfg['fps']) == (1280, 720, FPS)
             and len(cfg['cameras']) == 3
             and all(c.get('pixel_format') == 'MJPG' and c.get('identity_method') == 'uvc_port'

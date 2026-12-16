@@ -16,6 +16,8 @@ CAN_HELPER = '/usr/local/sbin/piper-wired-can-up.py'
 USB_IP = {'arm': '192.168.56.100', 'cat': '192.168.56.1'}
 USB_NAME = {'arm': 'piperusb0', 'cat': 'usb0'}
 LAN_IP = {'arm': '192.168.1.1', 'cat': '192.168.1.3'}
+WIFI_IP = {'arm': '192.168.57.1', 'cat': '192.168.57.2'}
+LINK_IPS = {'ethernet': LAN_IP, 'usb_rndis': USB_IP, 'wifi': WIFI_IP}
 
 
 def _read(path):
@@ -95,6 +97,51 @@ def profile(plan):
     return name
 
 
+def wireless_binding(plan, role):
+    """A previously paired radio needs no passphrase when adding a USB cable."""
+    from . import wifi
+    if plan.get('wifi'):
+        return wifi.binding(plan, role)
+    port = plan['retained_wifi'][role]
+    if not (plan.get('extend_links') or plan.get('supplement')) or not (
+            isinstance(port.get('name'),str) and wifi.NAME.fullmatch(port['name'])
+            and port['name'] not in ('lo','usb0','piperusb0') and wifi._mac(port.get('mac'))):
+        raise ValueError('原无线配对身份无效')
+    return port
+
+
+def enabled_links(plan):
+    """Wired bootstrap stays the primary link, additional routes require pairing."""
+    names = [profile(plan)]
+    if plan.get('add_usb') and names[0] == 'ethernet':
+        _rndis_serial(plan['rndis'])
+        names.append('usb_rndis')
+    if plan.get('wifi') or plan.get('retained_wifi'):
+        if wireless_binding(plan, 'arm')['mac'] == wireless_binding(plan, 'cat')['mac']:
+            raise ValueError('两端无线网卡 MAC 地址重复')
+        names.append('wifi')
+    return names
+
+
+def paired_network(role, plan, base):
+    """Include only the chosen physical bindings, never the wireless PSK or SSID."""
+    names = enabled_links(plan)
+    net = dict(base)
+    if len(names) == 1:
+        return net
+    if net.get('connection_profile') != names[0] or 'listen_profiles' in net:
+        raise ValueError('请先核对两端已配对的有线连接')
+    net['paired_profiles'] = names
+    if 'wifi' in names:
+        port = wireless_binding(plan, role)
+        if plan.get('retained_wifi') and (net.get('wifi_interface'),net.get('wifi_mac')) != (port['name'],port['mac']):
+            raise RuntimeError('原 WiFi 网卡身份发生变化')
+        net.update(wifi_interface=port['name'], wifi_mac=port['mac'])
+    if 'usb_rndis' in names:
+        net['rndis_serial'] = _rndis_serial(plan['rndis'])
+    return net
+
+
 def lan_binding(plan, role):
     """Validate the hardware identity and negotiated link before rendering any files."""
     ports = plan.get('ethernet')
@@ -154,7 +201,8 @@ def build_configs(role, plan, cfg, network):
                    lock_file=str(Path(plan['cat_home']) / 'piper_wired_node' / '.can.lock'),
                    connection_profile=transport, transport_role='arm' if role == 'arm' else 'nvidia')
     for key in ('listen_profiles', 'data_interface', 'data_local_ip', 'data_peer_ip',
-                'ethernet_interface', 'ethernet_mac', 'peer_ethernet_mac', 'rndis_serial'):
+                'ethernet_interface', 'ethernet_mac', 'peer_ethernet_mac', 'rndis_serial',
+                'paired_profiles', 'wifi_interface', 'wifi_mac'):
         network.pop(key, None)  # No implicit control path on the management network.
     if transport == 'ethernet':
         local, remote = lan_binding(plan, role), lan_binding(plan, peer)
@@ -166,7 +214,7 @@ def build_configs(role, plan, cfg, network):
     else:
         network.update(rndis_serial=_rndis_serial(plan['rndis']), interface=USB_NAME[role],
                        local_ip=USB_IP[role], peer_ip=USB_IP[peer])
-    return cfg, network
+    return cfg, paired_network(role, plan, network)
 
 
 def _template(role, path):

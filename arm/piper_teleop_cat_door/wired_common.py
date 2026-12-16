@@ -1,4 +1,4 @@
-"""Authenticated Ethernet transport and small, independently testable safety rules."""
+"""Authenticated direct transport and small, independently testable safety rules."""
 import hashlib
 import hmac
 import json
@@ -59,11 +59,15 @@ def decode(packet, key):
 
 
 def assert_wired(cfg):
-    """Fail closed rather than route robot traffic through Wi-Fi or a tunnel."""
+    """Only the selected WiFi profile may use a wireless interface."""
     interface = cfg['interface']
-    if (Path('/sys/class/net') / interface / 'wireless').exists():
-        raise RuntimeError('Robot transport requires an Ethernet interface')
-    if (Path('/sys/class/net') / interface / 'carrier').read_text().strip() != '1':
+    net = Path('/sys/class/net') / interface
+    wireless = (net / 'wireless').exists() or (net / 'phy80211').exists()
+    if wireless != (cfg.get('connection_profile') == 'wifi'):
+        raise RuntimeError('所选连接方式与网口类型不符: ' + interface)
+    if wireless and (cfg.get('transport_role') not in ('arm', 'nvidia') or not cfg.get('paired_profiles')):
+        raise RuntimeError('WiFi 接口尚未配对')
+    if (net / 'carrier').read_text().strip() != '1':
         raise RuntimeError('所选连接未接通: ' + interface)
     from transport_profiles import validate_arm_device
     validate_arm_device(cfg)
@@ -90,7 +94,7 @@ def udp_socket(cfg, port=0):
 
 
 def endpoint_socket(port):
-    """One CAN owner, two allowlisted interfaces; ingress checked per datagram."""
+    """One CAN owner, explicitly paired interfaces; ingress checked per datagram."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.IPPROTO_IP, 8, 1)
     sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
@@ -101,19 +105,20 @@ def endpoint_socket(port):
 
 def receive_endpoint(sock, profiles):
     data, ancillary, flags, address = sock.recvmsg(16384, 128)
-    if flags & socket.MSG_TRUNC:
+    if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
         raise ValueError('Truncated packet')
     for level, kind, value in ancillary:
-        if level != socket.IPPROTO_IP or kind != 8:
+        if level != socket.IPPROTO_IP or kind != 8 or len(value) < 12:
             continue
         index, local, destination = struct.unpack('=I4s4s', value[:12])
         for cfg in profiles:
+            if address[0] != cfg['peer_ip'] or destination != socket.inet_aton(cfg['local_ip']):
+                continue
             try:
                 expected = socket.if_nametoindex(cfg['interface'])
             except OSError:
                 continue
-            if (index == expected and destination == socket.inet_aton(cfg['local_ip'])
-                    and address[0] == cfg['peer_ip']):
+            if index == expected:
                 return data, address, cfg
     raise ValueError('Packet not on an allowlisted direct transport')
 
@@ -127,12 +132,12 @@ def udp_send(sock, data, address, cfg):
 def udp_receive(sock, cfg):
     data, ancillary, flags, address = sock.recvmsg(16384, 128)
     expected = socket.if_nametoindex(cfg['interface'])
-    if flags & socket.MSG_TRUNC or address[0] != cfg['peer_ip']:
+    if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or address[0] != cfg['peer_ip']:
         raise ValueError('Unexpected peer or truncated packet')
-    if not any(level == socket.IPPROTO_IP and kind == 8
+    if not any(level == socket.IPPROTO_IP and kind == 8 and len(value) >= 4
                and struct.unpack('=I', value[:4])[0] == expected
                for level, kind, value in ancillary):
-        raise ValueError('Packet did not arrive through the configured Ethernet port')
+        raise ValueError('Packet did not arrive through the selected interface')
     return data, address
 
 
@@ -235,15 +240,15 @@ def finite_number(value):
         return False
 
 
-def age_rejection(now, sent, offset, uncertainty, limit=.025):
+def age_rejection(now, sent, offset, uncertainty, limit=.025, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
     """Preserve the command gate and distinguish the reason for a rejection."""
     if not all(map(finite_number, (now, sent, offset, uncertainty))):
         return '指令时间字段无效'
     age = now - (sent + offset)
     if not math.isfinite(age) or uncertainty < 0:
         return '指令时间字段无效'
-    if uncertainty > MAX_CLOCK_UNCERTAINTY:
-        return '校时不确定度超限（%.2f ms，上限 2.50 ms）' % (uncertainty*1000)
+    if uncertainty > max_uncertainty:
+        return '校时不确定度超限（%.2f ms，上限 %.2f ms）' % (uncertainty*1000, max_uncertainty*1000)
     if age < -uncertainty - CLOCK_FUTURE_MARGIN:
         return '指令时间戳超前（计算年龄 %.2f ms，校时不确定度 %.2f ms）' % (age*1000, uncertainty*1000)
     if age > limit:
@@ -251,15 +256,15 @@ def age_rejection(now, sent, offset, uncertainty, limit=.025):
     return None
 
 
-def valid_age(now, sent, offset, uncertainty, limit=.025):
-    return age_rejection(now, sent, offset, uncertainty, limit) is None
+def valid_age(now, sent, offset, uncertainty, limit=.025, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
+    return age_rejection(now, sent, offset, uncertainty, limit, max_uncertainty) is None
 
 
-def mild_future_error(now, sent, offset, uncertainty):
+def mild_future_error(now, sent, offset, uncertainty, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
     """Classify only the narrow band just outside the usual future limit."""
     if not all(map(finite_number, (now, sent, offset, uncertainty))):
         return False
-    if not 0 <= uncertainty <= MAX_CLOCK_UNCERTAINTY:
+    if not 0 <= uncertainty <= max_uncertainty:
         return False
     age = now - (sent + offset)
     limit = -uncertainty - CLOCK_FUTURE_MARGIN
@@ -267,7 +272,8 @@ def mild_future_error(now, sent, offset, uncertainty):
 
 
 class ClockMap:
-    def __init__(self, stable_samples=1):
+    def __init__(self, stable_samples=1, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
+        self.max_uncertainty = max_uncertainty
         self.samples = []
         self.stable_samples = stable_samples
         # Publish one immutable sample for the concurrent send and receive paths.
@@ -290,7 +296,7 @@ class ClockMap:
         candidates = self.samples
         if self.stable_samples > 1:
             candidates = [sample for sample in self.samples
-                          if self.bound(sample, t3) <= MAX_CLOCK_UNCERTAINTY][-self.stable_samples:]
+                          if self.bound(sample, t3) <= self.max_uncertainty][-self.stable_samples:]
             if len(candidates) < self.stable_samples:
                 return
             lower = max(sample[2] - self.bound(sample, t3) for sample in candidates)

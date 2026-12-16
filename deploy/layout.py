@@ -184,15 +184,18 @@ def system(role, plan):
     if role == 'arm':
         profile = devices.profile(plan)
         yield '/etc/piper-cat/storage_transport', profile + '\n', 0o600
-        yield '/etc/sudoers.d/piper-storage', (
-            plan['arm_user'] + ' ALL=(root) NOPASSWD: /usr/local/sbin/piper-cat-storage-transport ' + profile + '\n'
-        ), 0o440
+        yield '/etc/sudoers.d/piper-storage', storage_sudo(plan), 0o440
+
+
+def storage_sudo(plan):
+    return ''.join(plan['arm_user'] + ' ALL=(root) NOPASSWD: /usr/local/sbin/piper-cat-storage-transport '
+                   + name + '\n' for name in devices.enabled_links(plan))
 
 
 def authorized(existing, plan):
     """Replace just the two keys managed for this pair; leave unrelated lines intact."""
     prefix = 'piper-install-' + plan['pair_id'] + '-'
-    source = (devices.LAN_IP if devices.profile(plan) == 'ethernet' else devices.USB_IP)['arm']
+    source = ','.join(devices.LINK_IPS[n]['arm'] for n in devices.enabled_links(plan))
     lines = existing.splitlines()
     for name, command in [('storage', 'internal-sftp'),
                           ('archive', '/usr/bin/python3 -I '+plan['cat_home']+'/piper_archive/archive_serve.py')]:
@@ -202,8 +205,9 @@ def authorized(existing, plan):
         # A transport change must retire the previous source for the same pair.
         # Keep unrelated keys and all hand-written restrictions intact.
         restriction = f'restrict,from="{source}",command="{command}" '
-        sources = '|'.join(re.escape(ips['arm']) for ips in (devices.USB_IP, devices.LAN_IP))
-        managed = re.compile(r'restrict,from="(?:' + sources + r')",command="' + re.escape(command)
+        allowed = '(?:' + '|'.join(re.escape(ips['arm']) for ips in devices.LINK_IPS.values()) + ')'
+        sources = allowed + '(?:,' + allowed + '){0,2}'
+        managed = re.compile(r'restrict,from="' + sources + r'",command="' + re.escape(command)
                              + r'" ssh-ed25519 [A-Za-z0-9+/]{65,100}={0,2} ' + re.escape(prefix + name))
         lines = [line for line in lines if not managed.fullmatch(line)]
         lines.append(restriction + pub + ' ' + prefix + name)

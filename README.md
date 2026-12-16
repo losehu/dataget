@@ -12,8 +12,10 @@
 
 Cat 可用 RK3588 LubanCat 厂商版 Ubuntu 22.04，或 Debian 11 搭配 DCXIN。两端需要有 sudo 权限的普通账户，Cat 需要开启 SSH。
 
-- 使用**千兆网线**时，将 ARM 的空闲物理网口直连 Cat，在「采集链路」选择「千兆网线」，在「采集网口」确认所接网卡显示 1000 Mbps。初装自动配置 ARM `192.168.1.1/24`、Cat `192.168.1.3/24`，原网线重装复用已配对的网口。保留 Wi-Fi 默认路由。请勿选择承担上网路由或已有其他用途的网口，确保现有网络不占用该网段。
+- 使用**千兆网线**时，将 ARM 的空闲物理网口直连 Cat，在「初始有线连接」选择「千兆网线」，在「采集网口」确认所接网卡显示 1000 Mbps。初装自动配置 ARM `192.168.1.1/24`、Cat `192.168.1.3/24`，原网线重装复用已配对的网口。保留 Wi-Fi 默认路由。请勿选择承担上网路由或已有其他用途的网口，确保现有网络不占用该网段。
 - 新机默认使用 **USB RNDIS**，用 USB 3 数据线连接 Cat 的 OTG 口，协商速率须达到 5000 Mbps。新板无 IP 时，可通过「临时管理网口」自动分配管理地址。
+
+- 可在上述任一有线连接的基础上，点击「添加 WiFi / USB」配置无线。以网线为初始连接时，可额外配对 USB RNDIS。已有设备选「仅升级采集并添加链路」。详见[三种采集链路](deploy/README.md#paired-links)。
 
 助手按 USB-CAN 序列号和网卡身份配对，在实时预览中选择相机视角。安装过程不启动跟随。手动启动跟随时仍有原来的基础回位。远程终端部署三路 DCXIN 可运行 `./install.sh --headless --help`。网线采集用 `--ethernet enp2s0` 指定实际网口，与 USB 模式的管理选项 `--direct`、`--host` 互斥。见[无图形桌面安装](deploy/README.md#ssh-install)。
 
@@ -530,7 +532,7 @@ ARM 只回滚本次新增的文件，先搬其他条目，30 秒后再试。已�
 
 ### 归档连接与授权
 
-助手把归档密钥和已核对的 Cat 主机公钥保存在 ARM 的 `~/.config/piper-live-archive/`。Cat 的挂载和归档授权分别限于 `internal-sftp` 和 `archive_serve.py`，只接受所配对的 ARM 源地址。千兆网线使用 `192.168.1.1`，USB RNDIS 使用 `192.168.56.100`。更换链路时用「完整安装」重新配对，避免在已部署的机器上重复生成密钥。
+助手把归档密钥和已核对的 Cat 主机公钥保存在 ARM 的 `~/.config/piper-live-archive/`。Cat 的挂载和归档授权分别限于 `internal-sftp` 和 `archive_serve.py`，只接受所配对的 ARM 源地址。千兆网线使用 `192.168.1.1`，USB RNDIS 使用 `192.168.56.100`，WiFi 使用 `192.168.57.1`。已配对的连接可以直接在采集窗口切换。
 
 ### 调
 设置在**采集程序目录下的 `live_archive.json`**（即 `~/piper_teleop_cat_door/live_archive.json`），不在 `config.json` 里——`teleop.py` 每次启动跟随都会重写 `config.json`。
@@ -568,7 +570,7 @@ ARM 只回滚本次新增的文件，先搬其他条目，30 秒后再试。已�
 
 ### LubanCat 直接硬编 H.265
 
-开门版通过 USB RNDIS 或千兆网线使用三路 DCXIN、1280×720、30 fps 时，Cat 默认按已配对的三路帧顺序编码。相机仍输出原生 MJPEG，预览和相机角色不变。GStreamer 的 `mppjpegdec` 硬解 JPEG，`mpph265enc` 硬编 HEVC，固定 QP 26、GOP 15。FFmpeg 用 `-c:v copy` 写入 MP4 并标注全范围色彩。硬件固定 QP 与软件 x265 的 CRF 是两种不同的质量控制方式。体积会随场景及运动变化。
+开门版通过 USB RNDIS、千兆网线或已配对 WiFi 使用三路 DCXIN、1280×720、30 fps 时，Cat 默认按已配对的三路帧顺序编码。相机仍输出原生 MJPEG，预览和相机角色不变。GStreamer 的 `mppjpegdec` 硬解 JPEG，`mpph265enc` 硬编 HEVC，固定 QP 26、GOP 15。FFmpeg 用 `-c:v copy` 写入 MP4 并标注全范围色彩。硬件固定 QP 与软件 x265 的 CRF 是两种不同的质量控制方式。体积会随场景及运动变化。
 
 HDF5 的 `archive_encoder=rk3588_mpp` 标识硬编，每路 `video_rate_control=fixqp`、`video_qp=26`。Cat 逐块写入视频，收尾时确认视频头、帧数、尺寸和时长。此模式的 `timing/write_monotonic` 及 `frame_to_write_ms` 对应动作和时间戳批写，视频异步封装完成后才发布文件。硬编器出错会中止该条并报告错误，不能混写 JPEG。
 

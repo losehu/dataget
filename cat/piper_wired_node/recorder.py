@@ -22,6 +22,7 @@ import numpy as np
 from camera_roles import camera_manifest, stored_image_attributes
 from camera_usb import require_usb3
 from storage import require_storage
+from link_timing import timing as link_timing
 
 
 _recording_gc_lock = threading.Lock()
@@ -83,6 +84,13 @@ def measured_fps(stamps):
     value = (len(stamps) - 1) / float(stamps[-1] - stamps[0])
     if not np.isfinite(value) or value <= 0:
         raise QualityAbort('无效的实测帧率')
+    return value
+
+
+def clock_limit_ms(cfg):
+    value = cfg.get('clock_uncertainty_limit_ms', 2.5)
+    if cfg.get('connection_profile') == 'wifi':
+        return max(value, link_timing('wifi')['clock_uncertainty'] * 1000)
     return value
 
 
@@ -464,7 +472,7 @@ class Episode:
         duplicates, largest_skew = 0, 0.0
         last_sync = time.monotonic()
         batch = FrameBatch()
-        hard_sample_age = 0.0  # Wired recording cutoff: 50 ms.
+        hard_sample_age = link_timing(self.cfg.get('connection_profile'))['control_sample_hard_age']
         stale_samples, max_sample_age = 0, 0.0
         startup_at = time.monotonic()
         skipped = 0
@@ -473,6 +481,8 @@ class Episode:
         stop_relayed = False
         camera_end = None
         public_config = self.cfg.copy()
+        if self.cfg.get('connection_profile') == 'wifi':
+            public_config['clock_uncertainty_limit_ms'] = clock_limit_ms(self.cfg)
         native_mjpeg = all(cam.get('pixel_format') == 'MJPG' for cam in self.cfg['cameras'])
         hardware = native_mjpeg and self.cfg.get('recording_codec') == 'rk3588_mpp'
         if native_mjpeg:
@@ -523,7 +533,7 @@ class Episode:
                             'quantized absolute targets enqueued on LubanCat SocketCAN; remote enqueue timestamp mapped to ARM; not a motor response timestamp'),
                         'state_semantics': 'LubanCat measured feedback; kernel RX timestamp mapped into ARM monotonic time',
                         'time_alignment': 'V4L2 kernel monotonic capture timestamps mapped over selected direct link; no hardware exposure synchronization; bounded one-to-one buffered pairing',
-                        'clock_uncertainty_limit_ms': self.cfg.get('clock_uncertainty_limit_ms', 2.5)})
+                        'clock_uncertainty_limit_ms': clock_limit_ms(self.cfg)})
                 if self.cfg.get('recording_host')=='cat':
                     f.attrs.update(time_alignment='LubanCat-local V4L2 capture and disk write; ARM control timestamps mapped into LubanCat monotonic clock; no hardware exposure synchronization',
                                    image_transport='local capture to local disk; network preview may skip frames')
@@ -982,7 +992,7 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
         if 'control/t' in f:
             deltas = np.diff(f['control/t'][:])
             # Control samples are paced by the link round trip; only that limit follows the profile.
-            interval_limit = 1.8 / cfg['control_hz']
+            interval_limit = link_timing(cfg.get('connection_profile'))['control_interval_factor'] / cfg['control_hz']
             gaps = int((deltas > interval_limit).sum())
             report['control_timing_gaps'] = gaps
             report['control_interval_ms'] = metrics(deltas * 1000)
@@ -1022,7 +1032,7 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             report['network_command_ack_rtt_ms'] = metrics(f['control/network_rtt_ms'][:])
             uncertainty = f['control/network_clock_uncertainty_ms'][:]
             report['network_clock_uncertainty_ms'] = metrics(uncertainty)
-            clock_limit = cfg.get('clock_uncertainty_limit_ms', 2.5)
+            clock_limit = clock_limit_ms(cfg)
             if np.any(uncertainty > clock_limit):
                 report['issues'].append('网络时钟映射误差界超过阈值')
         if 'control/gripper_target_saturated' in f:

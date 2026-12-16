@@ -19,13 +19,19 @@ from wired_common import (CAN_FRAME, age_rejection, assert_wired, can_socket, co
                           decode, encode, key_bytes, send_can, udp_receive,
                           udp_send, udp_socket, valid_age, validate_frames,
                           endpoint_socket, receive_endpoint, mild_future_error,
-                          CLOCK_RECOVERY_WINDOW, CLOCK_RECOVERY_MIN_WINDOW, CLOCK_RECOVERY_COOLDOWN)
+                          CLOCK_RECOVERY_COOLDOWN)
 from transport_profiles import endpoint_profiles
+from link_timing import WIRED_TIMING, timing as link_timing
 
 FOLLOW_MODE_FRAME = (0x151, bytes([1, 1, 100, 0xAD, 0, 0, 0, 0]))
 MIT_MODE_FRAME = (0x151, bytes([1, 6, 0, 0xAD, 0, 0, 0, 0]))  # V3 MOVE M
 MIT_IDS = list(range(0x15A, 0x160))
 GUARD_POLL_S = .005
+
+
+def route_timing(route):
+    """Only the locally paired ingress, never command data, selects timing."""
+    return link_timing((route or {}).get('connection_profile'))
 
 
 class GuardState:
@@ -42,15 +48,17 @@ class GuardState:
 
 
 class FollowClockRecovery:
-    def __init__(self):
+    def __init__(self, timing=WIRED_TIMING):
+        self.window = timing['recovery_window']
+        self.min_window = timing['recovery_min_window']
         self.token = None
         self.deadline = 0.0
         self.last_started = float('-inf')
 
     def begin(self, at, lease_until):
-        deadline = min(at + CLOCK_RECOVERY_WINDOW, lease_until)
+        deadline = min(at + self.window, lease_until)
         if (self.token is not None or at - self.last_started < CLOCK_RECOVERY_COOLDOWN
-                or deadline - at < CLOCK_RECOVERY_MIN_WINDOW):
+                or deadline - at < self.min_window):
             return None
         self.token = uuid.uuid4().hex
         self.deadline = deadline
@@ -92,7 +100,8 @@ def pong_fields(message):
                 raw_t0=message['raw_sent'], raw_t1=received_raw, raw_t2=sent_raw)
 
 
-def apply_command(bus, state, recovery, operation, message, *, gripper_limit=LEGACY_GRIPPER_LIMIT):
+def apply_command(bus, state, recovery, operation, message, timing=WIRED_TIMING, *,
+                  gripper_limit=LEGACY_GRIPPER_LIMIT):
     """Apply one authenticated, sequenced command under the watchdog lock."""
     frames = validate_frames(message['frames'], gripper_limit=gripper_limit)
     readonly = all(cid == 0x4AF for cid, _ in frames)
@@ -119,13 +128,21 @@ def apply_command(bus, state, recovery, operation, message, *, gripper_limit=LEG
         # Sample the wire clock after the lock wait. Leases, cooldown and
         # watchdog progress remain in the endpoint's local monotonic time.
         age = age_inputs(message, at)
-        reason = age_rejection(*age)
+        reason = age_rejection(*age, timing['command_age'], timing['clock_uncertainty'])
         if reason is not None:
             token = None
             if ((follow_target or follow_mode) and message.get('request') and state.armed.value
-                    and mild_future_error(*age)):
+                    and mild_future_error(*age, timing['clock_uncertainty'])):
                 token = recovery.begin(at, lease_until)
             if token is None:
+                # Only an otherwise valid late WiFi follow batch can be
+                # skipped. Never send it to CAN, renew a lease, or let it
+                # complete a clock recovery. Other errors still latch.
+                if (timing['miss_budget'] > 0 and (follow_target or follow_mode)
+                        and message.get('request') and state.armed.value and recovery.token is None
+                        and valid_age(*age, float('inf'), timing['clock_uncertainty'])):
+                    return ({'ok': False, 'error': reason, 'retry': 'stale_skip'},
+                            (at, reason, None, None, age[0]), False)
                 raise RejectedCommandTime(at, reason, lock_started, age[0])
             # The independent watchdog sees the shortened lease even if this
             # process stops. Heartbeats cannot extend it during the pause.
@@ -147,15 +164,15 @@ def apply_command(bus, state, recovery, operation, message, *, gripper_limit=LEG
         return {'ok': True, 'sent': sent_at}, None, resumed
 
 
-def renew_lease(state, recovery, at, message):
+def renew_lease(state, recovery, at, message, timing=WIRED_TIMING):
     if recovery.token is not None:
         return
     ages = (float(message['control_age']), float(message['ui_age']))
     if not all(math.isfinite(age) and age >= 0 for age in ages):
         raise ValueError('Invalid control/UI heartbeat age')
-    state.peer_until.value = at+.12
-    state.control_until.value = at+max(0, .2-ages[0])
-    state.ui_until.value = at+max(0, .6-ages[1])
+    state.peer_until.value = at+timing['peer_lease']
+    state.control_until.value = at+max(0, timing['control_lease']-ages[0])
+    state.ui_until.value = at+max(0, timing['ui_lease']-ages[1])
 
 
 def guard_reason(state, now, parent_alive=True):
@@ -291,7 +308,7 @@ def main():
     gripper_limit = configured_gripper_limit()
     profiles = endpoint_profiles(cfg)
     if len(profiles) == 1:
-        assert_wired(cfg)
+        assert_wired(profiles[0])
     metadata = interface_metadata(cfg)
     metadata['gripper_limit'] = gripper_limit
     lockfile = open(cfg['lock_file'], 'a')
@@ -312,6 +329,7 @@ def main():
     running = True
     subscriber = None
     subscriber_cfg = None
+    link = WIRED_TIMING
     subscriber_clock = None
     client_id = None
     operation = None
@@ -450,6 +468,15 @@ def main():
                             if state.armed.value and not state.latched.value and not same_owner:
                                 continue
                             if not same_owner:
+                                # A different paired transport may still be
+                                # unplugged at boot. Check only the selected
+                                # interface, only on authenticated handover.
+                                if len(profiles) > 1:
+                                    try:
+                                        assert_wired(arrived_cfg)
+                                    except (OSError, RuntimeError, ValueError):
+                                        continue
+                                link = route_timing(arrived_cfg)
                                 client_seq = -1
                                 operation = None
                             client_id, subscriber = message['client'], address
@@ -473,7 +500,7 @@ def main():
                                 raise ValueError('Operation nonce already used; press Start again')
                             at = time.monotonic()
                             age = age_inputs(message, at)
-                            reason = age_rejection(*age)
+                            reason = age_rejection(*age, link['command_age'], link['clock_uncertainty'])
                             if reason is not None:
                                 time_failure = (at, reason, None, None, age[0])
                                 raise ValueError(reason)
@@ -485,25 +512,26 @@ def main():
                                 state.armed.value = False
                                 state.stop_reason.value = b''
                                 state.latched.value = False
-                                state.peer_until.value = time.monotonic()+.12
-                                state.control_until.value = time.monotonic()+.2
-                                state.ui_until.value = time.monotonic()+.6
-                                clock_recovery = FollowClockRecovery()
+                                state.peer_until.value = time.monotonic()+link['peer_lease']
+                                state.control_until.value = time.monotonic()+link['control_lease']
+                                state.ui_until.value = time.monotonic()+link['ui_lease']
+                                clock_recovery = FollowClockRecovery(link)
                             emit('ACK', request=message['request'], ok=True)
                         elif kind == 'HB':
                             if operation != message.get('operation'):
                                 continue
                             at = time.monotonic()
-                            if not valid_age(*age_inputs(message, at)):
+                            if not valid_age(*age_inputs(message, at), link['command_age'],
+                                             link['clock_uncertainty']):
                                 continue
                             if message.get('stop'):
                                 trip()
                             else:
-                                renew_lease(state, clock_recovery, at, message)
+                                renew_lease(state, clock_recovery, at, message, link)
                         elif kind == 'CMD':
                             try:
                                 reply, rejection, resumed = apply_command(
-                                    bus, state, clock_recovery, operation, message, gripper_limit=gripper_limit)
+                                    bus, state, clock_recovery, operation, message, link, gripper_limit=gripper_limit)
                             except RejectedCommandTime as error:
                                 time_failure = (error.checked_at, str(error), received_at, error.lock_started, error.age_at)
                                 raise
@@ -522,7 +550,7 @@ def main():
                         if time_failure is not None:
                             report_time_rejection(message, arrived_cfg, *time_failure)
             now = time.monotonic()
-            if subscriber and pending and now-last_frames >= .002:
+            if subscriber and pending and now-last_frames >= link['frames_interval']:
                 for start in range(0, len(pending), 12):
                     emit('FRAMES', frames=pending[start:start+12])
                 pending.clear()

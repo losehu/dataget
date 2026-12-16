@@ -8,8 +8,8 @@ import sys
 
 
 def main():
-    if os.geteuid() != 0 or len(sys.argv) != 2 or sys.argv[1] not in ('ethernet','usb_rndis'):
-        raise SystemExit('Expected exactly ethernet or usb_rndis, as root')
+    if os.geteuid() != 0 or len(sys.argv) != 2 or sys.argv[1] not in ('ethernet','usb_rndis','wifi'):
+        raise SystemExit('Expected ethernet, usb_rndis or wifi, as root')
     with open('/run/lock/piper-cat-storage-transport.lock','a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         mode=Path('/etc/piper-cat/storage_transport')

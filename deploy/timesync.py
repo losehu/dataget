@@ -1,4 +1,4 @@
-"""Authenticated UTC reference on a single paired interface. Standalone stdlib tool.
+"""Authenticated UTC reference on explicitly paired interfaces. Standalone stdlib tool.
 
 On the Cat only this root-installed, isolated stdlib program runs with
 CAP_SYS_TIME. It never changes the time zone, RTC or monotonic clock.
@@ -18,6 +18,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -29,6 +30,8 @@ KEY_PATH = '/etc/piper/time.key'
 FEED_LOCK = Path('/dev/shm/piper-base-command.lock')
 ARM, CAT, PORT = '192.168.56.100', '192.168.56.1', 45448
 ETH_ARM, ETH_CAT = '192.168.1.1', '192.168.1.3'
+WIFI_ARM, WIFI_CAT = '192.168.57.1', '192.168.57.2'
+NET = Path('/sys/class/net')
 
 # Exit codes are exposed via systemd, not via a user-writable status file.
 OK, SET, ARM_BUSY, CAT_BUSY, NTP, UNKNOWN, DELAY, OFFLINE, FAILED, INVALID = (0, *range(10, 19))
@@ -111,24 +114,61 @@ def _endpoint(role, profile, device):
         raise ValueError('Invalid time sync role')
     if profile == 'usb_rndis' and device is None:
         return (ARM, CAT, 'piperusb0') if role == 'arm' else (CAT, ARM, 'usb0')
-    if (profile != 'ethernet' or not isinstance(device, str)
+    if (profile not in ('ethernet', 'wifi') or not isinstance(device, str)
             or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}', device)
             or device in ('lo', 'piperusb0', 'usb0')):
-        raise ValueError('Invalid time sync profile or Ethernet interface')
+        raise ValueError('Invalid time sync profile or interface')
+    if profile == 'wifi':
+        return (WIFI_ARM, WIFI_CAT, device) if role == 'arm' else (WIFI_CAT, WIFI_ARM, device)
     return (ETH_ARM, ETH_CAT, device) if role == 'arm' else (ETH_CAT, ETH_ARM, device)
+
+
+def _routes(role, args):
+    """Parse root-owned service arguments. Never read mutable UI/network settings here."""
+    args = list(args) or ['usb_rndis']  # Original USB-only unit has no extra arguments.
+    if args[0] not in ('ethernet', 'usb_rndis'):
+        raise ValueError('Time sync requires a wired pairing')
+    routes, names, interfaces = [], set(), set()
+    while args:
+        name = args.pop(0)
+        device = None if name == 'usb_rndis' or not args else args.pop(0)
+        _, _, dev = _endpoint(role, name, device)
+        if name in names or dev in interfaces:
+            raise ValueError('Duplicate time sync route')
+        names.add(name)
+        interfaces.add(dev)
+        mac = None
+        if name == 'wifi':
+            if (len(args) != 1 or not re.fullmatch(r'(?:[a-f0-9]{2}:){5}[a-f0-9]{2}', args[0])
+                    or args[0] == '00:00:00:00:00:00' or int(args[0][:2], 16) & 1):
+                raise ValueError('Invalid WiFi time sync binding')
+            mac = args.pop()
+        routes.append((name, device, mac))
+    return routes
 
 
 def files(role, plan, *, link=None):
     """Journal.write(path, data, mode) tuples. No original link key is installed here."""
-    profile = plan.get('connection_profile', 'usb_rndis')
-    device = None
-    if profile == 'ethernet':
-        try:
-            device = plan['ethernet'][role]['name']
-        except (KeyError, TypeError) as exc:
-            raise ValueError('Missing time sync Ethernet interface') from exc
-    _, peer, dev = _endpoint(role, profile, device)
-    extra = f' ethernet {dev}' if profile == 'ethernet' else ''
+    # This package is available to the installer only, never to the isolated clock service.
+    from . import devices
+    args = []
+    try:
+        for name in devices.enabled_links(plan):
+            args.append(name)
+            if name == 'wifi':
+                port = devices.wireless_binding(plan, role)
+                args.extend([port['name'],port['mac']])
+            elif name != 'usb_rndis':
+                args.append(plan[name][role]['name'])
+    except (KeyError, TypeError) as exc:
+        raise ValueError('Missing paired time sync interface') from exc
+    routes = _routes(role, args)
+    profile = routes[0][0]
+    dev = ', '.join(_endpoint(role, name, device)[2] for name, device, _ in routes)
+    other = 'cat' if role == 'arm' else 'arm'
+    allow = '\n'.join('IPAddressAllow=' + devices.LINK_IPS[name][other] + '/32'
+                      for name, _, _ in routes)
+    extra = '' if args == ['usb_rndis'] else ' ' + ' '.join(args)
     user, home = plan[role + '_user'], plan[role + '_home']
     if (not re.fullmatch('[a-z_][a-z0-9_-]{0,30}', user) or user == 'root'
             or home != '/home/' + user):
@@ -164,7 +204,7 @@ ProtectControlGroups=yes
 PrivateTmp=yes
 RestrictAddressFamilies=AF_INET AF_UNIX
 IPAddressDeny=any
-IPAddressAllow={peer}/32
+{allow}
 Nice=10
 """
     if client:
@@ -210,9 +250,12 @@ def verify(role, run):
 
 class Link:
     """Require IP_PKTINFO on Linux to bind ingress and egress without CAP_NET_RAW."""
-    def __init__(self, sock, role, key, profile='usb_rndis', device=None):
+    def __init__(self, sock, role, key, profile='usb_rndis', device=None, mac=None):
         self.sock, self.key = sock, key
         self.local, self.peer, self.dev = _endpoint(role, profile, device)
+        self.mac = mac
+        if profile == 'wifi' and not mac:
+            raise ValueError('Missing WiFi time sync MAC')
         self.client = role == 'cat'
         self.addr = socket.inet_aton(self.local)
         sock.setsockopt(socket.IPPROTO_IP, PKTINFO, 1)
@@ -221,12 +264,20 @@ class Link:
     def _paired(self, peer):
         return peer[0] == self.peer and (not self.client or peer[1] == PORT)
 
+    def _interface(self):
+        if self.mac is not None:
+            port = NET / self.dev
+            if (not ((port/'phy80211').exists() or (port/'wireless').exists())
+                    or (port/'address').read_text().strip().lower() != self.mac):
+                raise OSError('Paired wireless interface unavailable')
+        return socket.if_nametoindex(self.dev)
+
     def send(self, peer, kind, nonce, challenge=EMPTY, stamp=0):
         if not self._paired(peer):
             raise ValueError('Unexpected time sync peer')
         data = PAYLOAD.pack(b'UTC1', kind, nonce, challenge, stamp)
         packet = data + hmac.digest(self.key, data, 'sha256')
-        index = socket.if_nametoindex(self.dev)
+        index = self._interface()
         info = IFACE.pack(index, self.addr, bytes(4))
         self.sock.sendmsg([packet], [(socket.IPPROTO_IP, PKTINFO, info)], 0, peer)
 
@@ -240,7 +291,7 @@ class Link:
             packet, anc, flags, peer = self.sock.recvmsg(PAYLOAD.size + 32, socket.CMSG_SPACE(IFACE.size))
             if flags or len(packet) != PAYLOAD.size + 32 or not self._paired(peer):
                 continue
-            interface = socket.if_nametoindex(self.dev)
+            interface = self._interface()
             if not any((proto, tag) == (socket.IPPROTO_IP, PKTINFO) and len(raw) == IFACE.size
                        and IFACE.unpack(raw)[::2] == (interface, self.addr) for proto, tag, raw in anc):
                 continue
@@ -379,11 +430,11 @@ def respond(link, home, pending):
                     break
 
 
-def serve(home, key, profile='usb_rndis', device=None):
+def serve(home, key, profile='usb_rndis', device=None, mac=None):
     while True:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                link = Link(sock, 'arm', key, profile, device)
+                link = Link(sock, 'arm', key, profile, device, mac)
                 pending = {}
                 while True:
                     try:
@@ -457,18 +508,29 @@ def align(link, home):
 
 def main():
     role, home = sys.argv[1], Path(sys.argv[2])
-    profile, device = sys.argv[3:] if len(sys.argv) > 3 else ('usb_rndis', None)
-    _endpoint(role, profile, device)
+    routes = _routes(role, sys.argv[3:])
     key = (Path(os.environ['CREDENTIALS_DIRECTORY']) / 'clock.key').read_bytes()
     if len(key) != 32:
         raise ValueError('Invalid clock credential')
+    # Keep the original primary credential and isolate each additional path's
+    # signed packets and challenge state, even when both interfaces are up.
+    bindings = [(key if i == 0 else hmac.digest(key, b'utc/paired/' + name.encode(), 'sha256'),
+                 name, device, mac) for i, (name, device, mac) in enumerate(routes)]
     if role == 'arm':
-        return serve(home, key, profile, device)
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            result = align(Link(sock, 'cat', key, profile, device), home)
-    except OSError:
-        result = OFFLINE
+        # Each binding can independently disappear and reappear while the
+        # reference remains available on the other paired interfaces.
+        for binding in bindings[1:]:
+            threading.Thread(target=serve, args=(home, *binding), daemon=True).start()
+        return serve(home, key, routes[0][0], routes[0][1])
+    for binding in bindings:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                result = align(Link(sock, 'cat', *binding), home)
+        except OSError:
+            result = OFFLINE
+        # A busy guard, active NTP, bad time or high RTT defers *all* routes.
+        if result != OFFLINE:
+            break
     print(MESSAGES[result])
     return result
 

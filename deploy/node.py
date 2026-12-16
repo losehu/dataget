@@ -237,7 +237,7 @@ def keys(journal, plan, home, owner):
     owner_dir(archive, owner)
     host = plan['host_key']
     ethernet = devices.profile(plan)=='ethernet'
-    remote = devices.LAN_IP['cat'] if ethernet else REMOTE
+    remotes = [devices.LINK_IPS[n]['cat'] for n in devices.enabled_links(plan)]
     if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/]{65,100}={0,2}', host):
         raise ValueError('主机公钥格式不正确')
     result = {}
@@ -253,14 +253,19 @@ def keys(journal, plan, home, owner):
             raise RuntimeError('密钥权限或所有者异常 ' + str(key_path))
         result[name+'_pub'] = ' '.join(run('ssh-keygen','-y','-P','','-f',key_path).split()[:2])
         previous = known.read_text().splitlines() if known.exists() else []
-        lines = [l for l in previous if not l.startswith(remote+' ')]
-        journal.write(known, '\n'.join(lines+[remote+' '+host])+'\n',0o600,uid)
+        lines = [l for l in previous if not any(l.startswith(ip+' ') for ip in remotes)]
+        journal.write(known, '\n'.join(lines+[ip+' '+host for ip in remotes])+'\n',0o600,uid)
     pair = home/layout.SHARED/'link.key'
     old = layout.json_at(home/layout.SHARED/'network.json')
-    reuse = (not ethernet and pair.exists() and old.get('rndis_serial') == plan['rndis']['serial'])
+    reuse = (plan.get('extend_links') or
+             (not ethernet and pair.exists() and old.get('rndis_serial') == plan['rndis']['serial']))
     key = pair.read_bytes() if reuse else secrets.token_bytes(32)
     if len(key) != 32:
         raise RuntimeError('已有链路密钥长度异常')
+    if plan.get('extend_links'):
+        if sha(key) != plan['key_digest']:
+            raise RuntimeError('已配对密钥发生变化')
+        return result
     result['link'] = base64.b64encode(key).decode()
     return result
 
@@ -549,6 +554,7 @@ finally:
 
 
 def undo(journal):
+    from . import wifi
     journal.precheck()
     preempt.precheck(journal,path=Path)
     end_preview(journal)
@@ -560,10 +566,16 @@ def undo(journal):
         if not units[unit]['enabled']:
             run('systemctl','disable',unit,check=False)
     joystick.undo_network(journal,run)
+    radio = journal.meta.get('wifi')
+    if radio:
+        from . import wifi_peer
+        wifi_peer.remove(journal,run)
+        wifi.deactivate(journal.meta['role'], {'wifi':radio}, run)
     # Removing an active NM file drops SSH immediately on Ubuntu. Both nodes
     # must finish undo over this link before releasing either port.
     journal.restore(defer=lan.deferred(journal) if journal.meta.get('lan') else ())
-    if any(p.endswith('/updates/piper/gs_usb.ko') for p in journal.meta.get('files', {})):
+    if any(p.endswith(('/updates/piper/gs_usb.ko','/updates/piper/aic_load_fw.ko',
+                       '/updates/piper/aic8800_fdrv.ko')) for p in journal.meta.get('files', {})):
         run('depmod','-a')
     # A boot menu failure must not suppress unrelated service recovery.
     boot_error = None
@@ -574,6 +586,8 @@ def undo(journal):
     run('systemctl','daemon-reload')
     run('udevadm','control','--reload-rules')
     run('nmcli','connection','reload',check=False)
+    if radio:
+        wifi.restore(journal.meta['role'], radio, run)
     joystick.undo_network(journal,run,restored=True)
     for unit in sorted(affected,key=lambda u: (u=='piper-cat-video', u=='piper-cat-node')):
         if units[unit]['enabled']:
@@ -644,6 +658,23 @@ def execute(req):
         return {}
     if state.meta['status'] not in ('preparing','applied'):
         raise RuntimeError('此部署批次已结束')
+    if action.startswith('wifi-') or action=='extend-links':
+        from . import extra_links, wifi
+        if action=='wifi-scan':
+            return extra_links.radio_scan(role)
+        if action=='wifi-driver' and role=='cat':
+            from . import wifi_driver
+            return dict(interface=wifi_driver.install(state,layout.ROOT/'wifi-driver.tar.gz',run))
+        if action=='wifi-current' and role=='arm':
+            return extra_links.current_network(req['arm'], req['cat'], run)
+        if action=='wifi-up':
+            state.meta['role']=role
+            return extra_links.setup(state,role,plan,run,active=req.get('active',False))
+        if action=='wifi-check':
+            wifi.verify(role,plan,run)
+            return dict(ready=True)
+        if action=='extend-links':
+            return extra_links.update(state,role,plan,home,owner,run)
     if action=='lan-prepare':
         return lan.prepare(state,role,plan,run)
     if action=='lan-activate':
@@ -656,7 +687,11 @@ def execute(req):
             raise ValueError('预安装账户不一致')
         return preinstall(state,role,plan,stage,home,owner)
     if action=='existing':
-        return {'key_digest':sha(existing_link(role,home,devices.profile(req)))}
+        result={'key_digest':sha(existing_link(role,home,devices.profile(req)))}
+        net=layout.json_at(home/(layout.SHARED if role=='arm' else layout.NODE)/'network.json')
+        if 'wifi' in net.get('paired_profiles',[]):
+            result['wifi']=dict(name=net['wifi_interface'],mac=net['wifi_mac'])
+        return result
     if action=='joystick-network' and role=='cat':
         if not os.access('/usr/bin/nc',os.X_OK):
             raise RuntimeError('请先安装 Cat 的 netcat-openbsd，或使用完整安装')

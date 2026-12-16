@@ -11,7 +11,8 @@ import time
 import uuid
 
 from control_timing import current_cycle, request_realtime
-from wired_common import (ClockMap, MAX_CLOCK_UNCERTAINTY, CLOCK_RECOVERY_WINDOW,
+from link_timing import WIRED_TIMING, timing as link_timing
+from wired_common import (ClockMap, MAX_CLOCK_UNCERTAINTY,
                           RAW_CLOCK, raw_time, clock_pair, finite_number,
                           CLOCK_RECOVERY_PING_INTERVAL, CLOCK_STABLE_SAMPLES,
                           assert_wired, config, decode, encode, key_bytes,
@@ -40,8 +41,8 @@ class LinkClock(ClockMap):
     Refresh the Cat conversion on each valid PONG and sample the ARM side
     locally at use time, including during an NTP frequency adjustment.
     """
-    def __init__(self):
-        super().__init__(CLOCK_STABLE_SAMPLES)
+    def __init__(self, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
+        super().__init__(CLOCK_STABLE_SAMPLES, max_uncertainty)
         self._cat_delta = 0.0
 
     def observe_pong(self, message, arrived_raw):
@@ -67,17 +68,23 @@ class LinkClock(ClockMap):
 
 
 class FollowClockRecovery:
-    def __init__(self, token, sent_at):
+    def __init__(self, token, sent_at, timing=WIRED_TIMING):
         self.token = token
         self.started_raw = raw_time()
-        self.deadline = sent_at + CLOCK_RECOVERY_WINDOW
-        self.clock = LinkClock()
+        self.deadline = sent_at + timing['recovery_window']
+        self.clock = LinkClock(timing['clock_uncertainty'])
 
 
 class Link:
+    timing = WIRED_TIMING
+    follow_deadline = None
+
     def __init__(self):
         self.cfg = config()
         assert_wired(self.cfg)
+        # A transport switch closes this Link. No disk reads in the control loop.
+        self.timing = link_timing(self.cfg.get('connection_profile'))
+        self.last_follow_ok = float('-inf')
         self.key = key_bytes(self.cfg)
         self.sock = udp_socket(self.cfg)
         self.peer = (self.cfg['peer_ip'], self.cfg['control_port'])
@@ -86,7 +93,7 @@ class Link:
         self.boot = None
         self.sequence = 0
         self.remote_sequence = -1
-        self.clock = LinkClock()
+        self.clock = LinkClock(self.timing['clock_uncertainty'])
         self.clock_recovery = None
         self.peer_seen = mp.get_context('spawn').Value('d', 0.0, lock=False)
         self.metadata = None
@@ -128,9 +135,10 @@ class Link:
                 clock = clock_map or self.clock
                 offset, uncertainty, estimate = clock.packet_estimate(raw)
                 estimate['clock_domain'] = RAW_CLOCK
-                if uncertainty > MAX_CLOCK_UNCERTAINTY:
+                if uncertainty > self.timing['clock_uncertainty']:
                     self.stop_actor('ARM 校时超限：%.2f ms' % (uncertainty * 1000))
-                    raise RuntimeError('ARM 校时样本不足或误差超过 2.50 ms，停止保护')
+                    raise RuntimeError('ARM 校时样本不足或误差超过 %.2f ms，停止保护'
+                                       % (self.timing['clock_uncertainty'] * 1000))
                 # Existing passive monitors read the original MONOTONIC fields.
                 message.update(offset=clock.data_offset(sent, raw, offset),
                                raw_offset=offset, uncertainty=uncertainty)
@@ -155,19 +163,19 @@ class Link:
             if self.clock_recovery is not None and (not self.actor or self.actor[3].is_set()):
                 # A resume token is bound to the old claim. Require a completely
                 # fresh clock fit before granting the next operation.
-                self.clock = LinkClock()
+                self.clock = LinkClock(self.timing['clock_uncertainty'])
                 self.clock_recovery = None
         deadline = time.monotonic()+timeout
         while time.monotonic() < deadline:
             if self.healthy():
                 return self.metadata
             time.sleep(.01)
-        raise RuntimeError('有线从臂连接尚未就绪: ' + (self.route_error or self.error or str(self.last_status)))
+        raise RuntimeError('从臂连接尚未就绪: ' + (self.route_error or self.error or str(self.last_status)))
 
     def healthy(self):
         now = time.monotonic()
-        return (self.metadata is not None and self.clock.uncertainty <= MAX_CLOCK_UNCERTAINTY
-                and now-self.peer_seen.value <= .12 and self.route_error is None
+        return (self.metadata is not None and self.clock.uncertainty <= self.timing['clock_uncertainty']
+                and now-self.peer_seen.value <= self.timing['peer_timeout'] and self.route_error is None
                 and now-self.route_checked <= .6)
 
     def monitor_route(self):
@@ -210,16 +218,39 @@ class Link:
             except OSError:
                 pass  # logging must not terminate the ACK reader
 
+    def follow_miss(self, kind, follow, recovery, reason):
+        """A dropped WiFi target is never replayed or recorded as applied."""
+        budget = self.timing['miss_budget']
+        if not (budget and kind == 'CMD' and follow and recovery is None
+                and self.actor and not self.actor[3].is_set()):
+            return False
+        elapsed = time.monotonic() - self.last_follow_ok
+        if not 0 <= elapsed < budget:
+            return False
+        # Repeated 75 ms waits must not accumulate past the last confirmed
+        # target's 250 ms budget even if mode refreshes are acknowledged.
+        self.follow_deadline = self.last_follow_ok + budget
+        try:
+            print(json.dumps(dict(event='follow_command_missed', reason=reason,
+                                  since_confirmed_ms=round(elapsed*1000, 2)), ensure_ascii=False), flush=True)
+        except OSError:
+            pass
+        return True
+
     def rpc(self, kind, *, follow=False, **fields):
         timing = current_cycle() if follow and kind == 'CMD' else None
         if timing is not None:
             timing.mark('rpc_entered')
         recovery = self.clock_recovery if kind == 'CMD' and follow else None
+        deadline = self.follow_deadline if kind == 'CMD' and follow else None
+        if deadline is not None and time.monotonic() >= deadline:
+            self.stop_actor('WiFi 跟随指令确认超时')
+            raise RuntimeError('WiFi 跟随指令确认超时，停止保护')
         if recovery is not None:
             if time.monotonic() >= recovery.deadline:
                 self.stop_actor('跟随重新校时超时，停止保护')
                 raise RuntimeError('跟随重新校时超时，停止保护')
-            if recovery.clock.uncertainty > MAX_CLOCK_UNCERTAINTY:
+            if recovery.clock.uncertainty > self.timing['clock_uncertainty']:
                 return None
             fields['resume_token'] = recovery.token
         if follow:
@@ -236,27 +267,46 @@ class Link:
         try:
             sent_at, estimate = self.send(kind, request=request,
                 clock_map=recovery.clock if recovery is not None else None, **fields)
-            ack_wait = .04 if recovery is None else min(.04, max(0.0, recovery.deadline-time.monotonic()))
+            limit = self.timing['ack_wait']
+            ack_wait = limit if recovery is None else min(limit, max(0.0, recovery.deadline-time.monotonic()))
+            if deadline is not None:
+                ack_wait = min(ack_wait, max(0., deadline-time.monotonic()))
             received = done.wait(ack_wait)
             if timing is not None:
                 timing.mark('rpc_ack_wait_return' if received else 'rpc_ack_timeout')
+            if deadline is not None and time.monotonic() >= deadline:
+                self.stop_actor('WiFi 跟随指令确认超时')
+                raise RuntimeError('WiFi 跟随指令确认超时，停止保护')
             if not received:
-                self.stop_actor('重新校时后的新指令未获确认' if recovery else '有线指令 40 ms 未确认')
+                if self.follow_miss(kind, follow, recovery, 'ack_timeout'):
+                    return None
+                reason = ('WiFi 指令 %.0f ms 未确认' if self.timing['miss_budget']
+                          else '有线指令 %.0f ms 未确认') % (limit * 1000)
+                self.stop_actor('重新校时后的新指令未获确认' if recovery else reason)
                 if recovery is not None:
                     raise RuntimeError('重新校时后的新指令未获确认，停止保护')
-                raise RuntimeError('有线指令 40 ms 未确认；停止并锁定本次跟随')
+                raise RuntimeError(reason + '；停止并锁定本次跟随')
             if not result.get('ok'):
                 token = result.get('resume_token')
                 if (kind == 'CMD' and follow and recovery is None and result.get('retry') == 'clock_resync'
                         and isinstance(token, str) and len(token) == 32
                         and all(c in '0123456789abcdef' for c in token)):
                     with self.lock:
-                        self.clock_recovery = FollowClockRecovery(token, sent_at)
+                        self.clock_recovery = FollowClockRecovery(token, sent_at, self.timing)
                     print(json.dumps({'event': 'follow_clock_resync', 'reason': result.get('error'),
                                       **estimate}, ensure_ascii=False), flush=True)
                     return None
+                if (result.get('retry') == 'stale_skip'
+                        and self.follow_miss(kind, follow, recovery, result.get('error'))):
+                    return None
                 raise RuntimeError('从臂拒绝指令: ' + (result.get('stop_reason') or result.get('error') or '未知原因'))
-            self.last_rpc_rtt_ms = (time.monotonic()-sent_at)*1000
+            confirmed = time.monotonic()
+            self.last_rpc_rtt_ms = (confirmed-sent_at)*1000
+            if self.timing['miss_budget'] and follow and kind == 'CMD':
+                # A mode refresh alone cannot extend the deadline for joint targets.
+                if fields['frames'][0][0] in (0x155, 0x15A):
+                    self.last_follow_ok = confirmed
+                    self.follow_deadline = None
             if recovery is not None:
                 with self.lock:
                     if self.clock_recovery is not recovery:
@@ -279,6 +329,8 @@ class Link:
         self.require_ready()
         with self.lock:
             self.operation = uuid.uuid4().hex
+            self.last_follow_ok = float('-inf')
+            self.follow_deadline = None
             self._last_stop_reason = None
             self.actor = (heartbeat, ui_heartbeat, armed, stop, fail)
         try:
@@ -301,7 +353,7 @@ class Link:
         while not self.closed.is_set():
             now = time.monotonic()
             try:
-                if now-hello_at >= .2 and (self.boot is None or now-self.peer_seen.value > .3):
+                if now-hello_at >= .2 and (self.boot is None or now-self.peer_seen.value > self.timing['hello_after']):
                     self.send('HELLO')
                     hello_at = now
                 ping_interval = CLOCK_RECOVERY_PING_INTERVAL if self.clock_recovery is not None else .05
@@ -336,6 +388,9 @@ class Link:
                         continue
                     arrived = time.monotonic()
                     if message['type'] == 'HELLO':
+                        if message['metadata'].get('connection_profile') != self.cfg.get('connection_profile', 'ethernet'):
+                            self.metadata = None
+                            raise RuntimeError('LubanCat 返回的连接方式与所选网口不符')
                         if message['metadata'].get('clock_domain') != RAW_CLOCK:
                             self.metadata = None
                             raise RuntimeError('LubanCat 未启用 RAW 控制时钟，请同步更新两端程序')
@@ -344,16 +399,16 @@ class Link:
                         if self.boot != message['boot']:
                             self.remote_sequence = -1
                             with self.lock:
-                                self.clock = LinkClock()
+                                self.clock = LinkClock(self.timing['clock_uncertainty'])
                                 self.clock_recovery = None
                         self.boot = message['boot']
                         self.metadata = message['metadata']
                     if message.get('boot') != self.boot or message['seq'] <= self.remote_sequence:
                         continue
-                    if self.peer_seen.value and arrived-self.peer_seen.value > .12:
+                    if self.peer_seen.value and arrived-self.peer_seen.value > self.timing['peer_timeout']:
                         self.stop_actor('%.1f ms 未收到 LubanCat 报文' % ((arrived-self.peer_seen.value)*1000))
                         with self.lock:
-                            self.clock = LinkClock()
+                            self.clock = LinkClock(self.timing['clock_uncertainty'])
                             self.clock_recovery = None
                     self.remote_sequence = message['seq']
                     self.peer_seen.value = arrived
@@ -379,7 +434,7 @@ class Link:
                                                       ack_reader_tid=threading.get_native_id(),
                                                       ok=message.get('ok'))
                                 pending[0].set()
-                    elif kind == 'FRAMES' and self.clock.uncertainty <= MAX_CLOCK_UNCERTAINTY:
+                    elif kind == 'FRAMES' and self.clock.uncertainty <= self.timing['clock_uncertainty']:
                         import can
                         for cid, data, remote_stamp in message['frames']:
                             stamp = self.clock.local(remote_stamp)
@@ -452,7 +507,7 @@ class RemoteBus:
     def send_batch(self, frames, *, follow=False, refresh_mode=False):
         link = get_link()
         if not link.healthy():
-            raise RuntimeError('有线连接/时钟已失效，拒绝控制')
+            raise RuntimeError('连接或时钟已失效，拒绝控制')
         timing = current_cycle() if follow else None
         if timing is not None:
             timing.mark('command_framed_and_link_checked')

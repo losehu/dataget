@@ -79,7 +79,7 @@ class MjpegTests(unittest.TestCase):
                 Image.new('RGB', (width, height), 'blue').save(data, format='JPEG', quality=78)
                 original = data.getvalue()
                 frame = dict(jpeg=original, width=width, height=height, capture_pixel_format='MJPG')
-                for profile in ('ethernet', 'usb_rndis'):
+                for profile in ('ethernet', 'usb_rndis', 'wifi'):
                     self.assertEqual(preview.PREVIEW_RATES[profile], 1024 * 1024)
                     payload, w, h, q = preview.preview_image(frame, profile)
                     self.assertEqual((w, h, q), (480, height * 480 // width, 75))
@@ -89,7 +89,7 @@ class MjpegTests(unittest.TestCase):
                 self.assertEqual(frame['jpeg'], original)
                 self.assertEqual((frame['width'], frame['height']), (width, height))
 
-    def test_arm_accepts_compact_ethernet_preview_and_checks_capture_dimensions(self):
+    def test_arm_accepts_compact_preview_and_checks_capture_dimensions(self):
         try:
             from PIL import Image
             import wired_cameras as receiver
@@ -104,8 +104,9 @@ class MjpegTests(unittest.TestCase):
                     local_ip='192.168.1.1', peer_ip='192.168.1.3', video_port=45441))
         link.clock.uncertainty = .001
         link.clock.local.side_effect = lambda t: t
-        for width in (1280, 480):
-            with self.subTest(capture_width=width), patch.object(receiver, 'assert_wired'), \
+        for profile, width in (('ethernet', 1280), ('ethernet', 480), ('wifi', 1280), ('wifi', 480)):
+            link.cfg['connection_profile'] = profile
+            with self.subTest(profile=profile, capture_width=width), patch.object(receiver, 'assert_wired'), \
                     patch.object(receiver, 'get_link', return_value=link), \
                     patch.object(threading.Thread, 'start'), patch.object(socket, 'socket') as make:
                 viewer = receiver.Cameras(cfg)
@@ -122,6 +123,7 @@ class MjpegTests(unittest.TestCase):
                     return block
                 make.return_value.recv.side_effect = receive
                 viewer.run()
+                self.assertEqual(viewer.network_slack, .15 if profile == 'wifi' else 0.)
                 make.return_value.setsockopt.assert_called_with(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
                 if width == 1280:
                     self.assertFalse(viewer.errors)
@@ -129,6 +131,29 @@ class MjpegTests(unittest.TestCase):
                 else:
                     self.assertIn('原始采集模式不符', viewer.errors['wired'])
                     self.assertFalse(viewer.buffers[cam['name']])
+
+    def test_only_network_delay_gets_wifi_slack(self):
+        import wired_cameras as receiver
+        cfg = dict(self.native, record_on_nvidia=True)
+        viewer = object.__new__(receiver.Cameras)
+        viewer.cfg = cfg
+        frames = {c['name']: dict(factory_serial=c['factory_serial'], arrival_t=9.72)
+                  for c in cfg['cameras']}
+        status = dict(t=9.75, cameras=frames, width=1280, height=720, fps=30)
+        for profile in ('usb_rndis', 'ethernet', 'wifi'):
+            status['profile'] = profile
+            link = Mock(cfg=dict(connection_profile=profile), last_status=dict(acquisition=status))
+            link.clock.local.side_effect = lambda t: t
+            with self.subTest(profile=profile), patch.object(receiver, 'get_link', return_value=link), \
+                    patch.object(receiver.time, 'monotonic', return_value=10.):
+                if profile == 'wifi':
+                    self.assertEqual(viewer.capture_snapshot(wait_for_refresh=False), frames)
+                    frames['cam0']['arrival_t'] = 9.54
+                    with self.assertRaisesRegex(RuntimeError, '采集端心跳异常'):
+                        viewer.capture_snapshot(wait_for_refresh=False)
+                    status['t'] = 9.64
+                with self.assertRaisesRegex(RuntimeError, '状态心跳中断'):
+                    viewer.capture_snapshot(wait_for_refresh=False)
 
     def test_camera_encoded_bytes_persist_in_hdf5(self):
         try:

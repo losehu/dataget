@@ -21,6 +21,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import mmap
 import os
 from pathlib import Path
@@ -37,6 +38,8 @@ FINAL = ('accepted', 'retained_issues', 'discarded')
 NAME = re.compile(r'episode_(\d+)\..+')
 CPUS = {0, 1}
 CHUNK = 256 * 1024                      # one eMMC request of <=512 KB at a time
+WIFI_CHUNK = 32 * 1024
+WIFI_RATE = 3_000_000
 VERSION = 1
 
 out = sys.stdout.buffer
@@ -251,6 +254,14 @@ class Pacer:
     def __init__(self, req):
         self.rate = max(float(req.get('rate', 20e6)), 1e5)   # 0 is not "stop": use rate_recording
         self.rate_rec = float(req.get('rate_recording', 0))
+        # Match the actual forced-command SSH connection, independent of
+        # the requested rate. Keep pauses and any lower user limits.
+        self.wifi = os.environ.get('SSH_CONNECTION', '').split()[::2] == ['192.168.57.1', '192.168.57.2']
+        if self.wifi:
+            if not math.isfinite(self.rate) or not math.isfinite(self.rate_rec):
+                raise ValueError('Invalid transfer rate')
+            self.rate = min(self.rate, WIFI_RATE)
+            self.rate_rec = min(self.rate_rec, WIFI_RATE)
         self.quiet = float(req.get('quiet_s', 5))
         self.quiet_until = 0.0
         self.t0, self.sent = time.monotonic(), 0
@@ -287,7 +298,9 @@ class Pacer:
             # Cap the credit a stalled consumer can build up. Without this, a multi-second
             # stall (ARM fsync, TCP) banks hundreds of MB and the next reads run at full
             # eMMC bandwidth - exactly the I/O burst that drops camera frames.
-            self.t0 = max(self.t0, now - self.sent / rate - 1.0)
+            # Keep at most two wireless blocks of credit, including this one.
+            credit = 2 * n / rate if self.wifi else 1.0
+            self.t0 = max(self.t0, now - self.sent / rate - credit)
             ahead = (self.sent + n) / rate - (now - self.t0)
             if ahead > 0:
                 time.sleep(min(ahead, 0.1))
@@ -304,7 +317,8 @@ def op_send(req):
         return dict(t='error', error='changed', rel=rel)
     pacer = Pacer(req)
     h = hashlib.sha256()
-    buf = mmap.mmap(-1, CHUNK)
+    chunk = WIFI_CHUNK if pacer.wifi else CHUNK
+    buf = mmap.mmap(-1, chunk)
     view = memoryview(buf)
     direct = True
     try:
@@ -317,7 +331,7 @@ def op_send(req):
         charged = False
         while off < size:
             if not charged:
-                pacer.before(min(CHUNK, size - off))
+                pacer.before(min(chunk, size - off))
                 charged = True
             try:
                 n = os.preadv(fd, [buf], off)

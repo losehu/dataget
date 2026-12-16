@@ -40,12 +40,12 @@ SDK = ROOT / 'cat/piper_wired_node/tools/realsense_sdk_wheel.json'
 PY_VERSION = '3.10.18'
 PY_ARCHIVE = 'Python-' + PY_VERSION + '.tar.xz'
 COMMON = 'ca-certificates network-manager iproute2 usbutils openssh-client kmod udev sudo'
-ARM = ('dnsmasq-base ethtool iputils-ping libglib2.0-bin xdg-user-dirs '
+ARM = ('dnsmasq-base ethtool iw iputils-ping libglib2.0-bin xdg-user-dirs '
        'sshfs fuse3 libusb-1.0-0 libgl1 python3-pip python3-tk python3-pil '
        'python3-pil.imagetk')
 BUILD_PYTHON = ('build-essential tk-dev libbz2-dev liblzma-dev libffi-dev libssl-dev '
                 'libsqlite3-dev libreadline-dev zlib1g-dev libgdbm-dev uuid-dev xz-utils')
-CAT = ('openssh-server netcat-openbsd python3-numpy python3-pil python3-msgpack libhdf5-103-1 '
+CAT = ('openssh-server netcat-openbsd usb-modeswitch python3-numpy python3-pil python3-msgpack libhdf5-103-1 '
        'build-essential libusb-1.0-0 v4l-utils')
 UVC_BUILD = 'patch libelf-dev libssl-dev bc flex bison'
 DCXIN_HEVC = ('gstreamer1.0-tools gstreamer1.0-rockchip1 '

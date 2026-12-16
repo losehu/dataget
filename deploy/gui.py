@@ -19,7 +19,9 @@ from . import cameras, devices, session, joystick, layout, preempt
 BG, PANEL, FIELD = '#0d1726', '#182739', '#24384d'
 TEXT, SUB, GOOD, BLUE = '#f1f6fa', '#abc0d4', '#60e6be', '#3065dc'
 FONT = 'Noto Sans CJK SC'
-MODES = ('完整安装', '仅补齐手柄、实时内核和对时', '仅重新分配相机')
+MODES = ('完整安装', '仅补齐手柄、实时内核和对时', '仅重新分配相机', '仅升级采集并添加链路')
+WIRELESS = {'不添加 WiFi':'', '使用主机当前 WiFi':'lan', '主机开热点 · 独立网卡':'ap',
+            '主机开热点 · 同卡并发':'concurrent'}
 LINKS = {'USB RNDIS':'usb_rndis', '千兆网线':'ethernet'}
 VIEWS = ('腕部相机','左上视角','右上视角')
 UNUSED_VIEW = '不使用此视角'
@@ -69,6 +71,10 @@ class Wizard:
         self.previous = session.previous()
         self.link=tk.StringVar(value='千兆网线' if self.previous.get('connection_profile')=='ethernet' else 'USB RNDIS')
         self.lan_host=tk.StringVar(value=devices.LAN_IP['cat'])
+        self.wifi_mode=tk.StringVar(value=next(iter(WIRELESS)))
+        self.wifi_fields={k:tk.StringVar() for k in ('wifi_arm','wifi_cat','wifi_ssid','wifi_password')}
+        self.wifi_reuse=tk.BooleanVar(value=False)
+        self.add_usb=tk.BooleanVar(value=False)
         self.vars = {k:tk.StringVar(value=v) for k,v in dict(
             host=session.USB,direct='',cat_user='cat',cat_password='',arm_password='',cat_sudo='',
             ethernet_interface=self.previous.get('ethernet_interface') or '',
@@ -146,10 +152,12 @@ class Wizard:
         self.page(0,'01    连接 ARM 与 LubanCat','连接并准备环境','回退上次部署')
         self.status.set('尚未更改配置')
         row=self.row()
-        label(row,'采集链路',10,SUB,width=15).pack(side='left')
+        label(row,'初始有线连接',10,SUB,width=15).pack(side='left')
         self.link_box=choice(row,self.link,list(LINKS),16)
         self.link_box.pack(side='left')
         self.link_box.bind('<<ComboboxSelected>>',lambda e:self.set_link())
+        self.extra_button=button(row,'添加 WiFi / USB',self.link_settings)
+        self.extra_button.pack(side='right',padx=4)
         self.link_hint=label(row,'',9,SUB)
         self.link_hint.pack(side='left',padx=12)
         for a,b in [(('Cat 地址','host'), ('Cat 用户','cat_user')),
@@ -199,8 +207,8 @@ class Wizard:
 
     def set_link(self):
         lan=LINKS[self.link.get()]=='ethernet'
-        self.link_hint.config(text='请选择直连 Cat 的专用网口。采集、挂载和归档均走网线。' if lan else
-                              'RNDIS 需要 USB 3。新板无 IP 时可用临时管理网口自动分配地址。')
+        self.link_hint.config(text='使用直连 Cat 的专用千兆网口，可另配无线和 USB。' if lan else
+                              'RNDIS 需要 USB 3，可另配无线。')
         self.host_entry.config(state='disabled' if lan else 'normal',disabledbackground=BG,
                                disabledforeground=SUB,textvariable=self.lan_host if lan else self.vars['host'])
         self.lan_label.config(text='采集网口' if lan else '临时管理网口')
@@ -211,7 +219,66 @@ class Wizard:
     def set_mode(self):
         self.rebind.set(self.mode.get()==MODES[2])
         if self.step==0:
-            self.action.configure(text=('连接并准备环境','应用增补配置','连接并预览')[MODES.index(self.mode.get())])
+            self.action.configure(text=('连接并准备环境','应用增补配置','连接并预览','升级并配对链路')[MODES.index(self.mode.get())])
+            self.extra_button.configure(state='normal' if self.mode.get() in (MODES[0],MODES[3]) else 'disabled')
+
+    def link_settings(self):
+        if self.busy:
+            return
+        box=tk.Toplevel(self.root,bg=PANEL)
+        box.title('采集链路 · 保留初始有线连接')
+        box.transient(self.root)
+        box.grab_set()
+        def row():
+            r=tk.Frame(box,bg=PANEL)
+            r.pack(fill='x',padx=20,pady=6)
+            return r
+        label(row(),'WiFi 与 USB RNDIS',14,GOOD,True).pack(side='left')
+        mode=tk.StringVar(value=self.wifi_mode.get())
+        use=tk.BooleanVar(value=self.wifi_reuse.get())
+        add=tk.BooleanVar(value=self.add_usb.get())
+        values={k:tk.StringVar(value=v.get()) for k,v in self.wifi_fields.items()}
+        r=row()
+        label(r,'无线方式',color=SUB,width=18).pack(side='left')
+        dropdown=choice(r,mode,list(WIRELESS),26)
+        dropdown.pack(side='left')
+        label(row(),'使用当前 WiFi 时，Cat 连接同一网络。独立热点使用空闲的 AP 网卡。\n同卡并发需要驱动和信道支持，可能影响无线远程连接。\n网卡名留空会自动选择唯一可用设备。热点名称和密码留空会随机生成。',
+              9,SUB,justify='left').pack(anchor='w')
+        entries={}
+        for k,title in [('wifi_arm','主机无线网卡'),('wifi_cat','Cat 无线网卡'),('wifi_ssid','自建热点名称'),('wifi_password','WiFi 密码')]:
+            r=row()
+            label(r,title,color=SUB,width=18).pack(side='left')
+            entry=tk.Entry(r,textvariable=values[k],width=32,font=(FONT,10),relief='flat',
+                           fg=TEXT,bg=FIELD,insertbackground=TEXT,show='●' if k=='wifi_password' else '')
+            entry.pack(side='left',ipady=4)
+            entries[k]=entry
+        self.check(row(),'允许将主机当前 WiFi 的配对信息用于这台 Cat',use)
+        if LINKS[self.link.get()]=='ethernet':
+            self.check(row(),'同时配对已插入的 USB 3 RNDIS 数据线',add)
+        def refresh(*args):
+            radio=WIRELESS[mode.get()]
+            for k,entry in entries.items():
+                enable=radio and (k!='wifi_ssid' or radio in ('ap','concurrent')) and not (k=='wifi_password' and radio=='lan' and use.get())
+                entry.config(state='normal' if enable else 'disabled')
+        def save():
+            radio=WIRELESS[mode.get()]
+            if radio=='lan' and not use.get() and not values['wifi_password'].get():
+                messagebox.showwarning('无线配对','请输入密码，或勾选复用当前网络。',parent=box)
+                return
+            self.wifi_mode.set(mode.get())
+            self.wifi_reuse.set(use.get() and radio=='lan')
+            self.add_usb.set(add.get() and LINKS[self.link.get()]=='ethernet')
+            for k,v in values.items():
+                self.wifi_fields[k].set(v.get() if entries[k].cget('state')=='normal' else '')
+            extras=(['WiFi'] if radio else [])+(['USB'] if self.add_usb.get() else [])
+            self.extra_button.config(text='已选 '+' + '.join(extras) if extras else '添加 WiFi / USB')
+            box.destroy()
+        dropdown.bind('<<ComboboxSelected>>',refresh)
+        use.trace_add('write',refresh)
+        refresh()
+        button(row(),'保存链路设置',save,True).pack(side='right')
+        box.protocol('WM_DELETE_WINDOW',box.destroy)
+        self.root.wait_window(box)
 
     def kernel_info(self):
         info=preempt.verify()
@@ -592,7 +659,8 @@ class Wizard:
         if self.busy:
             return
         supplement=self.mode.get()==MODES[1]
-        if not rollback and not self.rebind.get() and self.base.get() and self.pair.get() and not self.pair_confirmed:
+        extend=self.mode.get()==MODES[3]
+        if not rollback and not extend and not self.rebind.get() and self.base.get() and self.pair.get() and not self.pair_confirmed:
             if not self.ipc_settings():
                 return
         opts=self.connection_options()
@@ -602,13 +670,26 @@ class Wizard:
         opts['pair_joystick']=self.base.get() and self.pair.get()
         opts['supplement']=supplement
         opts['rebind']=self.rebind.get()
+        if not rollback and not self.rebind.get() and not supplement:
+            opts.update({k:v.get() for k,v in self.wifi_fields.items()})
+            opts.update(wifi_mode=WIRELESS[self.wifi_mode.get()],wifi_reuse=self.wifi_reuse.get(),
+                        add_usb=self.add_usb.get() and opts['connection_profile']=='ethernet')
+            if extend and not (opts['wifi_mode'] or opts['add_usb']):
+                self.link_settings()
+                return
         if not rollback and self.mode.get()==MODES[0] and opts['offline_dir'] and opts['vendor']:
             messagebox.showerror('目录冲突','使用离线包时，厂商 deb 应已包含在包内，请清空厂商目录。')
             return
         detail='继续将允许调整专用网口及服务，可能中断阻尼保持。安装过程不会启动跟随或回位。'
         if opts['connection_profile']=='ethernet':
             detail+='\n已选千兆网线 '+opts['ethernet_interface']+'。请确认该口直连 Cat。'
-        if not rollback and not opts['rebind']:
+        if opts.get('wifi_mode'):
+            detail+='\n无线配对方式为'+self.wifi_mode.get()+'。完成后仍使用有线连接，空闲时可在采集窗口切换。'
+        if opts.get('add_usb'):
+            detail+='\n请保留网线，同时接好 USB 3 数据线。'
+        if extend and not rollback:
+            detail+='\n将升级采集程序并添加链路，保留相机、标定和手柄设置。'
+        if not rollback and not extend and not opts['rebind']:
             detail+='\n将以 ARM 为时间参考，在空闲时校准 Cat。必要时为 ARM 准备系统启动参数，不会自动重启。'
             if supplement:
                 detail+='\n增补模式不重装相机、CAN 和采集程序。'
@@ -627,6 +708,8 @@ class Wizard:
             def start():
                 if rollback:
                     return self.job.rollback()
+                if extend:
+                    return self.job.extend_links()
                 if supplement:
                     return self.job.supplement(opts['base'])
                 self.job.connect()
@@ -634,6 +717,7 @@ class Wizard:
             return self.guarded(start)
         def done(value):
             self.pair_confirmed=False
+            self.wifi_fields['wifi_password'].set('')
             for key in ('arm_password','cat_password','cat_sudo','ipc_password'):
                 self.vars[key].set('')
             if rollback:
@@ -641,7 +725,7 @@ class Wizard:
                 self.status.set('回退完成')
                 self.job.close()
                 self.job=None
-            elif supplement:
+            elif supplement or extend:
                 self.finished(value)
             else:
                 self.show_devices(value)

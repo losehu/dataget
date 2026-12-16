@@ -36,7 +36,7 @@ def previous():
                 mode=[cfg.get('width',1280),cfg.get('height',720),cfg.get('fps',30)],
                 arm_serial=cfg.get('adapter_serials',{}).get(cfg.get('leader','')),
                 cat_serial=cfg.get('remote_adapter_serial'),
-                connection_profile=network.get('connection_profile','usb_rndis'),
+                connection_profile=(network.get('paired_profiles') or [network.get('connection_profile','usb_rndis')])[0],
                 ethernet_interface=network.get('ethernet_interface',''),
                 ethernet_mac=network.get('ethernet_mac',''),peer_ethernet_mac=network.get('peer_ethernet_mac',''),
                 rndis_serial=network.get('rndis_serial'))
@@ -410,10 +410,41 @@ class Session:
         for role in ('arm','cat'):
             self.start(role)
         extra={'connection_profile':'ethernet'} if self.ethernet_interface else {}
-        identities=[self.step(role,'existing',**extra)['key_digest'] for role in ('arm','cat')]
+        paired={role:self.step(role,'existing',**extra) for role in ('arm','cat')}
+        identities=[v['key_digest'] for v in paired.values()]
+        if all('wifi' in v for v in paired.values()):
+            plan['retained_wifi'] = {role:v['wifi'] for role,v in paired.items()}
         if identities[0]!=identities[1]:
             raise RuntimeError('两端密钥不一致，请先进行完整安装')
         plan.update(supplement=True,key_digest=identities[0],rebind=False)
+        return self.install(plan)
+
+    def extend_links(self):
+        """One-click upgrade over a verified cable. Do not reinstall drivers for CAN or cameras."""
+        if not self.options.get('wifi_mode') and not self.options.get('add_usb'):
+            raise ValueError('请在扩展链路设置中选择 WiFi 或 USB RNDIS')
+        if self.direct:
+            raise ValueError('扩展链路需要已配对的有线连接，请先完成安装')
+        self.open()
+        for role in ('arm','cat'):
+            self.start(role)
+        if self.ethernet_interface:
+            self.ethernet = self.lan_ports(True)
+        else:
+            self.rndis = select(devices.scan()['rndis'], self.previous['rndis_serial'], 'USB RNDIS')
+            if self.board.host_key != transport.Board.read_key(USB):
+                raise ValueError('请通过当前配对的 USB RNDIS 连接')
+        plan = self.common_plan(False)
+        if not self.ethernet_interface:
+            plan['rndis'] = self.rndis
+        paired = {role:self.step(role,'existing',connection_profile=devices.profile(plan))
+                  for role in ('arm','cat')}
+        digests = [v['key_digest'] for v in paired.values()]
+        if not self.options.get('wifi_mode') and all('wifi' in v for v in paired.values()):
+            plan['retained_wifi'] = {role:v['wifi'] for role,v in paired.items()}
+        if digests[0] != digests[1]:
+            raise RuntimeError('已有两端配对不一致，取消扩展')
+        plan.update(extend_links=True, key_digest=digests[0])
         return self.install(plan)
 
     def make_plan(self, arm_serial, cat_serial, assignments, base):
@@ -437,16 +468,23 @@ class Session:
     def install(self, plan):
         self.stop_preview()
         supplement=bool(plan.get('supplement'))
+        extend=bool(plan.get('extend_links'))
         if not self.rebind and not supplement:
-            self.log('生成配对密钥，独立配置数据挂载与归档权限')
+            if self.options.get('wifi_mode') or self.options.get('add_usb'):
+                from . import extra_links
+                self.results=[]
+                extra_links.configure(self,plan)
+            self.log('配置配对密钥、数据挂载与归档权限')
             plan.update(self.step('arm','keys',plan=plan))
         if plan.get('pair_joystick'):
             self.pair_feed(plan)
-        self.results=[]
+        if not plan.get('wifi') and not plan.get('add_usb'):
+            self.results=[]
         warnings=[]
         for role in ('cat','arm'):
             self.log(('增补已有系统 ' if supplement else '安装配置 ')+role)
-            result=self.step(role,'supplement' if supplement else 'apply',plan=plan)
+            action = 'extend-links' if extend else ('supplement' if supplement else 'apply')
+            result=self.step(role,action,plan=plan)
             warnings.extend(result['warnings'])
             if 'preempt' in result:
                 state=result['preempt']

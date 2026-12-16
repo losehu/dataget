@@ -20,7 +20,7 @@ from transport_profiles import current_profile
 NAME = re.compile(r'episode_(\d+)(?:\.(pending|aborted|partial))?\.hdf5')
 RETAINED = ('accepted', 'retained_issues')
 MANIFEST_CHUNK = 32 * 1024
-MANIFEST_BYTES_PER_SECOND = 12_000_000
+MANIFEST_BYTES_PER_SECOND = {'ethernet': 12_000_000, 'usb_rndis': 12_000_000, 'wifi': 3_000_000}
 REVIEW_OPEN_DELAYS = (.1, .2, .4, .8, 1.)
 SHORT_EOF = re.compile(r'truncated file:\s*eof\s*=\s*(\d+),[^)]*?stored_eof\s*=\s*(\d+)')
 
@@ -36,9 +36,11 @@ def _stamp(path):
 
 
 def _write_payload(temp, path, payload):
-    if (len(payload) <= MANIFEST_CHUNK or path.name != 'manifest.json'
-            or not path.absolute().is_relative_to(MOUNT)
-            or current_profile() not in ('usb_rndis', 'ethernet')):
+    rate = None
+    if (len(payload) > MANIFEST_CHUNK and path.name == 'manifest.json'
+            and path.absolute().is_relative_to(MOUNT)):
+        rate = MANIFEST_BYTES_PER_SECOND.get(current_profile())
+    if not rate:
         temp.write(payload)
         temp.flush()
         return
@@ -47,7 +49,7 @@ def _write_payload(temp, path, payload):
     view = memoryview(payload)
     for start in range(0, len(view), MANIFEST_CHUNK):
         if start:
-            time.sleep(MANIFEST_CHUNK / MANIFEST_BYTES_PER_SECOND)
+            time.sleep(MANIFEST_CHUNK / rate)
         temp.write(view[start:start + MANIFEST_CHUNK])
         temp.flush()
 
