@@ -59,7 +59,7 @@ def repair(source, output_dir):
                     group=out.require_group(name)
                     for key,value in obj.attrs.items():group.attrs[key]=value
                     return
-                if not name.startswith('control/') and obj.shape and obj.shape[0]==n:
+                if not name.startswith(('control/', 'local_can/')) and obj.shape and obj.shape[0]==n:
                     camera_index = next((index for index,camera in enumerate(names)
                         if name=='observations/images/'+camera or name.startswith('timing/'+camera+'/')), 0)
                     selected=indices[camera_index]
@@ -69,6 +69,8 @@ def repair(source, output_dir):
                 else:
                     src.copy(obj,out,name=name)
             src.visititems(copy_item)
+            if src.attrs.get('local_can_version') and src.attrs.get('host_metadata_matched_frames') == n:
+                out.attrs['host_metadata_matched_frames'] = len(indices[0])
             out['timestamp'][:] = np.arange(len(indices[0]))/cfg['fps']
             for index,name in enumerate(names):
                 out.create_dataset('repair/source_'+name+'_row',data=indices[index])

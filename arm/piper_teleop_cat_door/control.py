@@ -51,6 +51,18 @@ def base_sample(reader, now):
     return np.asarray(u, dtype=np.float32), float(stamp)
 
 
+def freeze_remote_timing(sample, bus, link):
+    """Freeze the ACK key and ARM-to-Cat conversion before pre-roll or queuing."""
+    sample.update(_cat_mono_offset=link.clock.offset,
+                  network_rtt_ms=link.last_rpc_rtt_ms,
+                  network_clock_uncertainty_ms=link.clock.uncertainty*1000)
+    # Do not reconstruct this key from t_send. A PONG may have changed the
+    # offset since the ACK, and even an unchanged offset can lose precision.
+    cat_sent = getattr(bus, 'last_cat_sent', None)
+    if cat_sent is not None:
+        sample['cat_sent'] = cat_sent
+
+
 class HomingFeedbackGuard:
     """Keep startup transients out of progress and zero-settling decisions.
 
@@ -974,12 +986,7 @@ class Controller:
                             # the writer picks its columns from the first sample of a batch.
                             sample['base_cmd'], sample['base_cmd_t'] = base_sample(self.base, now)
                         if remote:
-                            link = get_link()
-                            # Freeze this sample's conversion before it enters
-                            # pre-roll history. A later NTP slew must not retime it.
-                            sample.update(_cat_mono_offset=link.clock.offset,
-                                          network_rtt_ms=link.last_rpc_rtt_ms,
-                                          network_clock_uncertainty_ms=link.clock.uncertainty*1000)
+                            freeze_remote_timing(sample, bus, get_link())
                         with self.lock:
                             self.history.append(sample)
                         cycle.mark('tracking_and_history')

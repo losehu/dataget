@@ -304,6 +304,8 @@ def configured_gripper_limit(path=Path(__file__).resolve().with_name('config.jso
 
 
 def main():
+    from can_record_feed import RecorderFeed
+
     cfg = config()
     gripper_limit = configured_gripper_limit()
     profiles = endpoint_profiles(cfg)
@@ -319,6 +321,7 @@ def main():
     Path(local_path).unlink(missing_ok=True)
     local_sock=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
     local_sock.bind(local_path);os.chmod(local_path,0o600);local_sock.setblocking(False)
+    feed = RecorderFeed(Path(local_path).with_name('recorder-feed.sock'))
     acquisition=None
     key = key_bytes(cfg)
     boot = uuid.uuid4().hex
@@ -434,6 +437,8 @@ def main():
                     if (cid in (0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8, 0x4AF)
                             or 0x261 <= cid <= 0x266 or 0x150 <= cid <= 0x15F):
                         pending.append([cid, data[:length].hex(), stamp])
+                        if feed.batch is not None and length == 8 and 0x2A5 <= cid <= 0x2A8:
+                            feed.batch.append((stamp, cid, data))
                     elif 0x251 <= cid <= 0x256 and stamp - high_speed_sent.get(cid, 0.0) >= .009:
                         high_speed_sent[cid] = stamp   # joint current feedback, ~100 Hz each
                         pending.append([cid, data[:length].hex(), stamp])
@@ -536,6 +541,8 @@ def main():
                                 time_failure = (error.checked_at, str(error), received_at, error.lock_started, error.age_at)
                                 raise
                             emit('ACK', request=message.get('request'), **reply)
+                            if feed.batch is not None and reply['ok'] and message.get('follow') is True:
+                                feed.batch.append((reply['sent'], None, message['frames']))
                             if rejection:
                                 report_time_rejection(message, arrived_cfg, *rejection)
                             if resumed:
@@ -565,6 +572,11 @@ def main():
                      stop_reason=state.stop_reason.value.decode('utf-8', 'replace'),
                      operation=operation, remote_time=now,acquisition=fresh)
                 last_status = now
+            # Never serialize or send recording data in the CAN/ACK path.
+            if feed.batch:
+                feed.flush()
+            if now >= feed.next_accept:
+                feed.accept(now)
     finally:
         try:
             if state.armed.value:
@@ -577,6 +589,7 @@ def main():
                 guard.join()
             sock.close()
             local_sock.close();Path(local_path).unlink(missing_ok=True)
+            feed.close()
             bus.close()
             lockfile.close()
 

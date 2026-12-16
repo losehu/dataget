@@ -32,13 +32,14 @@ def recording_codec(cfg, profile):
 
 
 class Samples:
-    def __init__(self, diagnostic=False, *, profile=None, cfg=None):
+    def __init__(self, diagnostic=False, *, profile=None, cfg=None, local_can=False):
         self.history=deque(maxlen=1000);self.lock=threading.Lock();self.episode=None
         self.live=0;self.live_from=None;self.duplicates=0
         self.diagnostic=diagnostic
+        self.local_can = local_can and not diagnostic
         self.arrived = threading.Condition(self.lock)
         self.pairing = None
-        if profile == 'wifi' and not diagnostic:
+        if profile == 'wifi' and not diagnostic and not self.local_can:
             cfg = cfg or {}
             self.limit_s = cfg.get('max_image_action_skew_ms', 20) / 1000
             self.hard_age = link_timing(profile)['control_sample_hard_age']
@@ -54,6 +55,10 @@ class Samples:
         if not np.isfinite(result['state_times']).all():raise ValueError('Invalid timestamps')
         if not self.diagnostic and not np.isfinite(result['leader_times']).all():raise ValueError('Invalid leader timestamps')
         if not np.isfinite([result['t'],result['t_send']]).all():raise ValueError('Invalid sample time')
+        if self.local_can and 'cat_sent' in result:
+            key = result['cat_sent']
+            if type(key) not in (float, int) or not np.isfinite(key) or key <= 0:
+                raise ValueError('无效的 Cat 本地动作标识')
         with self.lock:
             if self.history and result['t']<=self.history[-1]['t']:
                 # A clock collision is not evidence that two commands match.
@@ -77,7 +82,14 @@ class Samples:
                 # 那几帧按定义就配不到活样本，recorder 用它来跳过而不是作废整条。
                 if self.live_from is None:self.live_from=result['t_send']
             episode=self.episode
-        if episode and result['t']>=episode.started:episode.append_raw(result)
+        if episode and self.in_episode(result, episode):
+            episode.append_raw(result)
+
+    def in_episode(self, sample, episode):
+        # The cycle may have begun before START but enqueued its command after.
+        if self.local_can and 'cat_sent' in sample:
+            return sample['cat_sent'] >= episode.started
+        return sample['t'] >= episode.started
     def sample_before(self, stamp):
         # Only the recorder thread waits. The receiver can continue adding
         # samples. Neither the camera nor the control loop waits on this frame.
@@ -154,7 +166,7 @@ class LocalRecorder:
                 if 'requested_wall' in message:
                     cfg.update(record_requested_wall=message['requested_wall'],
                                record_requested_monotonic=message['requested_nvidia_monotonic'])
-                samples=Samples(diagnostic, profile=self.profile, cfg=cfg)
+                samples=Samples(diagnostic, profile=self.profile, cfg=cfg, local_can=not diagnostic)
                 for sample in message.get('history',[]):samples.add(sample)
                 controller=samples if message.get('has_controller') else None
                 if not diagnostic and controller is None:raise ValueError('Training data requires control samples')
@@ -170,7 +182,7 @@ class LocalRecorder:
                 with samples.lock:
                     samples.episode=episode
                     for sample in samples.history:
-                        if sample['t']>=episode.started:episode.append_raw(sample)
+                        if samples.in_episode(sample, episode):episode.append_raw(sample)
                 self.request=request;self.samples=samples;self.episode=episode
                 self.error=None;self.report=None;self.report_path=None
             elif message.get('request')==self.request and self.episode:
@@ -186,6 +198,8 @@ class LocalRecorder:
                                 self.samples.add(sample)
                         except (ValueError, KeyError, TypeError) as error:
                             self.episode.finish('控制样本无效：' + str(error), quality_only=True)
+                elif kind=='SEAL' and self.samples.local_can:
+                    self.episode.seal.set()
                 elif kind=='FINISH':
                     self.episode.finish(message.get('reason'),
                                         quality_only=message.get('quality_only') is True)
@@ -228,6 +242,8 @@ class LocalRecorder:
                         stopping=episode.stop.is_set(),error=episode.error or self.error,
                         quality_only=bool(getattr(episode, 'quality_only', False)),
                         path=episode.path,report=str(self.report_path) if self.report_path else None)
+            if self.samples is not None and getattr(self.samples, 'local_can', False) is True:
+                result.update(local_can=1, sealed_key=episode.sealed_key)
             return result
     def close(self):
         if self.episode and not self.episode.done.is_set():

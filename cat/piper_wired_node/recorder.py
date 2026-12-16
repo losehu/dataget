@@ -383,6 +383,9 @@ class Episode:
         self.raw = queue.Queue(maxsize=600)
         self.dropped_samples = 0
         self.arm_dropped_samples = 0
+        self.timeline = None
+        self.seal = threading.Event()
+        self.sealed_key = None
         self.error, self.path, self.frames = None, None, 0
         self.abort_reason = None
         self.quality_only = False
@@ -455,7 +458,7 @@ class Episode:
             history = list(getattr(self.controller, 'history', None) or ())
             newest = history[-1] if history else None
             return ('（诊断: 图像 t=%.3f；配到 t=%.3f t_send=%.3f；缓冲 %d 条；最新 t=%s t_send=%s；已写 %d 帧）'
-                    % (anchor['t'], sample['t'], sample['t_send'], len(history),
+                    % (anchor['t'], sample.get('t', sample['t_send']), sample['t_send'], len(history),
                        ('%.3f' % newest['t']) if newest else '无',
                        ('%.3f' % newest['t_send']) if newest else '无', self.frames))
         except Exception as error:                      # 诊断本身绝不能把中止搞砸
@@ -503,6 +506,12 @@ class Episode:
                 started_wall = requested_wall + datetime.timedelta(seconds=elapsed)
             with h5py.File(partial, 'x') as f, ExitStack() as outputs:
                 created = True
+                if not self.diagnostic and getattr(self.controller, 'local_can', False) is True:
+                    try:
+                        from can_timeline import CanTimeline
+                    except ImportError as error:
+                        raise QualityAbort('缺少 Cat 本地 CAN 录制模块，请同步更新') from error
+                    self.timeline = outputs.enter_context(CanTimeline())
                 if self.episode_id is not None:
                     f.attrs['episode_id'] = self.episode_id
                 f.attrs['quality_checked'] = False
@@ -537,6 +546,14 @@ class Episode:
                 if self.cfg.get('recording_host')=='cat':
                     f.attrs.update(time_alignment='LubanCat-local V4L2 capture and disk write; ARM control timestamps mapped into LubanCat monotonic clock; no hardware exposure synchronization',
                                    image_transport='local capture to local disk; network preview may skip frames')
+                if self.timeline is not None:
+                    f.attrs.update(local_can_version=1,
+                        action_semantics='Quantized joint and gripper targets from successful local SocketCAN batches',
+                        state_semantics='Measured follower angles and gripper width from local CAN RX packets',
+                        observation_feedback_alignment='latest_local_packet_per_group_at_or_before_image',
+                        time_alignment='Cat monotonic V4L2, CAN RX and completed enqueue. Host input joined by exact Cat enqueue timestamp.',
+                        control_semantics='ARM control snapshots for diagnostics. Training action and observations/qpos come from local_can.',
+                        local_can_payload='feedback: 8 bytes per CAN ID. commands: 0x155 first 32 bytes or 0x15a all 56 bytes including gripper.')
                 writer = None
                 if hardware:
                     # Identify the format even if importing/starting the encoder fails.
@@ -561,7 +578,7 @@ class Episode:
                         dataset.attrs['rgb_intrinsics_json']=json.dumps(profile)
                 f.attrs['camera_roles_json']=json.dumps(camera_manifest(self.cfg),ensure_ascii=False)
                 last_pair_at = time.monotonic()
-                while not self.stop.is_set():
+                while not self.stop.is_set() and not self.seal.is_set():
                     if self.duration and time.monotonic() - self.started >= self.duration:
                         self.stop.set()
                         break
@@ -579,9 +596,17 @@ class Episode:
                     skew = max(frame['t'] for frame in pair)-min(frame['t'] for frame in pair)
                     largest_skew = max(largest_skew, skew)
                     duplicates += int(other['number'] == last_other)
-                    # The START history can predate the first usable live sample.
-                    live_from = getattr(self.controller, 'live_from', float('-inf'))
-                    if live_from is None or anchor['t'] < live_from:
+                    # Image pairing does not wait for ARM metadata.
+                    if self.timeline is not None:
+                        sample = self.timeline.sample_before(anchor['t'])
+                        self.timeline.flush_packets(f)
+                        ready = sample is not None
+                        if not ready and self.frames:
+                            raise QualityAbort('Cat 本地 CAN 记录缺少图像之前的有效样本')
+                    else:
+                        live_from = getattr(self.controller, 'live_from', float('-inf'))
+                        ready = live_from is not None and anchor['t'] >= live_from
+                    if not ready:
                         if time.monotonic() - startup_at > CONTROL_SAMPLE_STARTUP:
                             raise QualityAbort('录制启动 2 秒内没有与图像匹配的实时控制样本')
                         skipped += 1
@@ -593,7 +618,7 @@ class Episode:
                         sample = {'t': anchor['t'], 't_send': anchor['t'], 'state': np.zeros(7),
                                   'action': np.zeros(7), 'leader': np.zeros(7),
                                   'state_times': np.full(4, anchor['t']), 'leader_times': np.full(4, anchor['t'])}
-                    else:
+                    elif self.timeline is None:
                         try:
                             sample = self.controller.sample_before(anchor['t'])
                         except QualityAbort:
@@ -602,7 +627,6 @@ class Episode:
                     # t_send is CAN enqueue time. Preserve the original t for a
                     # separate cycle-to-enqueue statistic on every transport.
                     sample_age = anchor['t'] - sample['t_send']
-                    command_ack_lag = sample['t_send'] - sample['t']
                     try:
                         stale_samples += classify_control_sample_age(sample_age, hard_sample_age) == 'stale'
                     except QualityAbort as error:
@@ -612,23 +636,24 @@ class Episode:
                         raise QualityAbort(str(error) + self.sample_diagnostics(anchor, sample))
                     max_sample_age = max(max_sample_age, sample_age)
                     batch.append('timing/control_sample_age', sample_age, 'float64')
-                    batch.append('timing/control_command_ack_lag', command_ack_lag, 'float64')
                     batch.append('timestamp', self.frames / self.cfg['fps'], 'float64')
                     batch.append('timing/anchor_monotonic', anchor['t'], 'float64')
-                    batch.append('timing/control_monotonic', sample['t'], 'float64')
                     batch.append('timing/action_sent_monotonic', sample['t_send'], 'float64')
                     batch.append('timing/state_source_monotonic', sample['state_times'], 'float64')
-                    batch.append('timing/leader_source_monotonic', sample['leader_times'], 'float64')
-                    if 'leader_hold' in sample:
-                        batch.append('timing/leader_hold', sample['leader_hold'], 'bool')
-                        batch.append('timing/leader_link_response', sample['leader_link_response'], 'float64')
                     batch.append('observations/qpos', sample['state'], 'float32')
                     batch.append('action', sample['action'], 'float32')
-                    batch.append('leader/qpos', sample['leader'], 'float32')
-                    if 'leader_raw' in sample:
-                        batch.append('leader/raw_qpos', sample['leader_raw'], 'float32')
-                        batch.append('timing/gripper_target_saturated', sample['gripper_saturated'], 'bool')
-                    append_base_command(batch, sample, f, self.frames == 0)
+                    if self.timeline is None:
+                        batch.append('timing/control_command_ack_lag', sample['t_send'] - sample['t'], 'float64')
+                        batch.append('timing/control_monotonic', sample['t'], 'float64')
+                        batch.append('timing/leader_source_monotonic', sample['leader_times'], 'float64')
+                        if 'leader_hold' in sample:
+                            batch.append('timing/leader_hold', sample['leader_hold'], 'bool')
+                            batch.append('timing/leader_link_response', sample['leader_link_response'], 'float64')
+                        batch.append('leader/qpos', sample['leader'], 'float32')
+                        if 'leader_raw' in sample:
+                            batch.append('leader/raw_qpos', sample['leader_raw'], 'float32')
+                            batch.append('timing/gripper_target_saturated', sample['gripper_saturated'], 'bool')
+                        append_base_command(batch, sample, f, self.frames == 0)
                     for name_, frame in zip(cam_names, pair):
                         if native_mjpeg and ('jpeg' not in frame or frame.get('capture_pixel_format') != 'MJPG'):
                             raise QualityAbort('缺少相机原生 MJPEG 帧')
@@ -673,13 +698,24 @@ class Episode:
                             _sync_episode_file(f, self.cfg)
                             last_sync = time.monotonic()
                 # Exclude preview-only frames arriving during MP4 finalization.
+                if writer is not None or self.timeline is not None:
+                    camera_end = self.cameras.counter_snapshot()
+                if self.timeline is not None:
+                    self.timeline.receive()
+                    self.timeline.flush_packets(f, final=True)
+                    self.timeline.close()
+                    if self.seal.is_set():
+                        # Freeze the image boundary first. ARM continues to
+                        # supply final metadata until FINISH in the same stream.
+                        self.sealed_key = self.timeline.final_key()
+                        if not self.stop.wait(2.):
+                            self.finish('主机未确认最后一帧的辅助数据', quality_only=True)
                 if writer is not None:
                     # ARM has already stopped for an external control fault.
                     # Signal Cat before doing any optional video recovery.
                     if self.abort_reason and not self.abort_quality_only and self.controller:
                         self.controller.request_stop('记录失败: ' + str(self.abort_reason))
                         stop_relayed = True
-                    camera_end = self.cameras.counter_snapshot()
                 # Keep the final one/two rows on Space, stop, or short diagnostics.
                 require_storage(self.cfg)
                 self.flush_frame_batch(root, f, batch)
@@ -703,7 +739,14 @@ class Episode:
                     raise (QualityAbort if self.abort_quality_only else RuntimeError)(self.abort_reason)
                 if writer is not None and not self.frames:
                     raise QualityAbort('没有可封装的 H.265 视频帧')
-                if (self.cfg.get('recording_host') == 'cat' and not self.diagnostic
+                if self.timeline is not None and not self.discard_requested:
+                    self.timeline.realign_late(f)
+                    if self.timeline.late:
+                        ages = f['timing/control_sample_age'][:]
+                        max_sample_age = float(ages.max())
+                        stale_samples = int((ages > CONTROL_SAMPLE_MAX_AGE).sum())
+                    self.timeline.join_host(f)
+                elif (self.cfg.get('recording_host') == 'cat' and not self.diagnostic
                         and not self.discard_requested and 'control/state_times' in f):
                     # Later control samples may contain feedback captured before
                     # an image, even when their associated targets were sent after it.
@@ -830,6 +873,11 @@ class Episode:
             return 0
         fields = {key: ('float64' if key in ('t', 't_send', 'state_times', 'leader_times') else 'float32')
                   for key in ('t', 't_send', 'state', 'action', 'leader', 'state_times', 'leader_times')}
+        if self.timeline is not None:
+            if any('cat_sent' not in row for row in batch):
+                raise QualityAbort('主机缺少 Cat 下发时间标识，请同步更新采集程序')
+            fields['cat_sent'] = 'float64'
+            self.timeline.remember_base(batch)
         if 'leader_hold' in batch[0]:
             fields.update(leader_hold='bool', leader_link_response='float64')
         if 'leader_raw' in batch[0]:
@@ -864,6 +912,15 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             report['pairing_unmatched_frames'] = pairing_dropped
             report['issues'].append('相机时间戳配对丢弃无法匹配的帧: ' + str(pairing_dropped))
         n = len(f.get('action', []))
+        if f.attrs.get('local_can_version'):
+            count = int(f.attrs.get('host_metadata_matched_frames', 0))
+            report['local_can'] = dict(version=int(f.attrs['local_can_version']),
+                feedback_packets=len(f.get('local_can/feedback/monotonic', [])),
+                command_batches=len(f.get('local_can/commands/monotonic', [])),
+                realigned_frames=int(f.attrs.get('local_can_realigned_frames', 0)),
+                host_metadata_matched_frames=count)
+            if count != n or not count:
+                report['issues'].append('Cat 本地动作与主机辅助数据未完整匹配，禁止训练导出')
         report['frames'] = n
         if error:
             report['issues'].append('异常中止: ' + error)

@@ -1,6 +1,7 @@
 """ARM sends small timestamped samples; all JPEG/HDF5 writes stay on LubanCat."""
 import datetime
 import json
+import math
 from pathlib import Path
 import queue
 import threading
@@ -48,8 +49,8 @@ class RemoteEpisode:
     def mapped(self,sample,offset):
         offset=sample.get('_cat_mono_offset',offset)
         output={}
-        # base_cmd_t must be in here: everything in this set is shifted into the LubanCat
-        # clock, and a timestamp left out would put two clocks in one file.
+        # Shift ARM times (including base_cmd_t) only. cat_sent is already
+        # Cat monotonic and must match the original ACK bit for bit.
         times={'t','t_send','state_times','leader_times','leader_link_response','base_cmd_t'}
         for name,value in sample.items():
             if name=='_cat_mono_offset':continue
@@ -116,6 +117,64 @@ class RemoteEpisode:
                 raise RuntimeError('控制连接中断，本地录制已请求停止') from error
             raise QualityAbort('记录控制连接异常：' + (str(error) or type(error).__name__)) from error
 
+    def _send_samples(self, samples):
+        self._send_record(dict(type='SAMPLES', request=self.request, samples=samples))
+        self.sent_samples += len(samples)
+        self.last_cat_sent = max(self.last_cat_sent, samples[-1].get('cat_sent', 0.))
+
+    def _seal_tail(self, command):
+        """Stop Cat image selection before filling the gap left by UI detachment."""
+        if (command['type'] != 'FINISH' or command.get('reason') or self.discard_requested
+                or self.diagnostic or not hasattr(self.controller, 'history')):
+            return
+        status = (self.link.last_status.get('acquisition') or {}).get('record') or {}
+        if (status.get('request') != self.request or status.get('local_can') != 1
+                or status.get('done') or status.get('stopping') or status.get('error')):
+            return
+        deadline = time.monotonic() + 1.
+        self._send_record(dict(type='SEAL', request=self.request))
+        cutoff = None
+        while time.monotonic() < deadline:
+            acquisition = self.link.last_status.get('acquisition') or {}
+            if acquisition.get('error') or self.cameras.errors or not self.link.healthy():
+                return
+            status = acquisition.get('record') or {}
+            if status.get('request') == self.request:
+                if status.get('done') or status.get('error'):
+                    return
+                if cutoff is None:
+                    key = status.get('sealed_key')
+                    if type(key) in (int, float) and math.isfinite(key):
+                        cutoff = key
+            if cutoff is not None:
+                if cutoff <= self.last_cat_sent:
+                    return
+                # The final action's ACK can arrive after the sealed status.
+                # Never map rows, wait or perform I/O under the control lock.
+                if self.controller.lock.acquire(False):
+                    try:
+                        history = list(self.controller.history)
+                    finally:
+                        self.controller.lock.release()
+                    rows = []
+                    newest = self.last_cat_sent
+                    for sample in history:
+                        key = sample.get('cat_sent', 0.)
+                        if key <= newest:
+                            continue
+                        newest = key
+                        if key > cutoff:
+                            break  # Missing ACK. Cat will reject an incomplete match.
+                        offset = sample['_cat_mono_offset'] if '_cat_mono_offset' in sample else self.link.clock.offset
+                        rows.append(self.mapped(sample, offset))
+                    for start in range(0, len(rows), 120):
+                        if time.monotonic() >= deadline:
+                            return
+                        self._send_samples(rows[start:start+120])
+                    if newest >= cutoff:
+                        return
+            time.sleep(min(.008, max(0., deadline - time.monotonic())))
+
     def _complete(self, status):
         self.stop.set()
         try:
@@ -161,28 +220,35 @@ class RemoteEpisode:
     def run(self,history):
         started_deadline=time.monotonic()+5;remote_seen=False
         final_deadline=None
+        terminal_sent = False
         try:
             initial_offset=self.link.clock.offset
             self.start_command['history']=[self.mapped(s,initial_offset) for s in history]
             self._send_record(self.start_command)
+            self.last_cat_sent = history[-1].get('cat_sent', 0.) if history else 0.
             while True:
                 if not self.link.healthy():
                     raise RuntimeError('控制连接中断，本地录制已请求停止')
                 acquisition = self.link.last_status.get('acquisition') or {}
                 if acquisition.get('error'):
                     raise RuntimeError('LubanCat 相机采集端异常：' + str(acquisition['error']))
-                samples=[]
-                for _ in range(120):
-                    try:samples.append(self.mapped(*self.raw.get_nowait()))
-                    except queue.Empty:break
-                if samples:
-                    self._send_record(dict(type='SAMPLES',request=self.request,samples=samples))
-                    self.sent_samples+=len(samples)
-                # Drain all already queued samples before sending FINISH.
-                if not self.pending.empty() and (self.raw.empty() or self.abort_reason or self.discard_requested):
-                    command = self.pending.get_nowait()
-                    command['request'] = self.request
-                    self._send_record(command)
+                if not terminal_sent:
+                    samples = []
+                    for _ in range(120):
+                        try:
+                            samples.append(self.mapped(*self.raw.get_nowait()))
+                        except queue.Empty:
+                            break
+                    if samples:
+                        self._send_samples(samples)
+                    # Drain all queued samples before FINISH. An enqueue racing
+                    # with UI detachment is covered by the history snapshot.
+                    if not self.pending.empty() and (self.raw.empty() or self.abort_reason or self.discard_requested):
+                        command = self.pending.get_nowait()
+                        command['request'] = self.request
+                        self._seal_tail(command)
+                        self._send_record(command)
+                        terminal_sent = True
                 acquisition=self.link.last_status.get('acquisition') or {}
                 status=acquisition.get('record') or {}
                 if status.get('request')==self.request:

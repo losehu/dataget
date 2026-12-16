@@ -486,6 +486,7 @@ class RemoteBus:
     def __init__(self):
         self.receiver = None
         self.last_send_monotonic = None
+        self.last_cat_sent = None
 
     def recv(self, timeout=None):
         link = get_link()
@@ -505,6 +506,8 @@ class RemoteBus:
         return (get_link().metadata or {}).get('follow_mode_with_target') is True
 
     def send_batch(self, frames, *, follow=False, refresh_mode=False):
+        # A skipped/failed target must never inherit the preceding ACK's key.
+        self.last_cat_sent = None
         link = get_link()
         if not link.healthy():
             raise RuntimeError('连接或时钟已失效，拒绝控制')
@@ -517,7 +520,10 @@ class RemoteBus:
         if result is None:
             self.last_send_monotonic = None
             return False
-        self.last_send_monotonic = link.clock.local(result['sent'])
+        sent = result['sent']
+        self.last_send_monotonic = link.clock.local(sent)
+        if finite_number(sent):
+            self.last_cat_sent = float(sent)
         if follow:
             return True
 
