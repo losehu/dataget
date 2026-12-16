@@ -693,6 +693,8 @@ def execute(req):
     if action=='existing':
         result={'key_digest':sha(existing_link(role,home,devices.profile(req)))}
         net=layout.json_at(home/(layout.SHARED if role=='arm' else layout.NODE)/'network.json')
+        if devices.profile(req)=='ethernet' and 'usb_rndis' in net.get('paired_profiles',[]):
+            result['paired_rndis']=net.get('rndis_serial')
         if 'wifi' in net.get('paired_profiles',[]):
             result['wifi']=dict(name=net['wifi_interface'],mac=net['wifi_mac'])
             result['wifi_ap80']=net.get('wifi_ap80') is True

@@ -174,6 +174,11 @@ class Session:
         check=self.ipc_step('check')
         if not check.get('ready'):
             raise RuntimeError('工控机尚未就绪')
+        routes=devices.enabled_links(plan)
+        if plan.get('retained_joystick_usb') and routes[0]=='ethernet' and 'usb_rndis' not in routes:
+            routes.insert(1,'usb_rndis')
+        if len(routes)>1:
+            cfg['relay_profiles']=routes
         cfg.update(cat_key=self.board.host_key,cat_user=self.board.user,ipc_key=self.ipc.host_key)
         pubs=self.step('arm','joystick-keys',connection=cfg)
         self.step('cat','joystick-relay',connection=dict(cfg,pair_id=plan['pair_id'],relay=pubs['relay']))
@@ -424,6 +429,9 @@ class Session:
         paired={role:self.step(role,'existing',**extra) for role in ('arm','cat')}
         identities=[v['key_digest'] for v in paired.values()]
         retain_wifi(plan, paired)
+        serial=paired['arm'].get('paired_rndis')
+        if serial and serial==paired['cat'].get('paired_rndis'):
+            plan['retained_joystick_usb']=True
         if identities[0]!=identities[1]:
             raise RuntimeError('两端密钥不一致，请先进行完整安装')
         plan.update(supplement=True,key_digest=identities[0],rebind=False)

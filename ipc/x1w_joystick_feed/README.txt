@@ -1,7 +1,7 @@
 X1W 工控机侧：只读手柄流（底盘三轴指令采集的上游）
 ====================================================
 
-这一半跑在 Galileo 工控机 192.168.99.106（ROS 2 humble + galileo_robot_sdk）上。
+这一半跑在 Galileo 工控机 192.168.99.106（ROS 2 Humble，原版 SDK 或 JLL Pro 驱动）上。
 它只订阅 /galileo/joystick_data（geometry_msgs/Twist），按 50 Hz 把
 **操作员的手柄指令 u = (linear.x, linear.y, angular.z) ∈ [-1,1]** 原样打到 stdout，
 由 ARM 的 ~/piper_teleop_cat_door/base_feed.py 通过一条受限 SSH 读走。
@@ -26,6 +26,10 @@ u 是归一化摇杆量，不是 m/s，也不是里程计。本体收到的 velo
 工控机前提
 ----------
   * SSH 可以用该普通账户登录。
+  * JLL Pro 使用 /opt/ros/humble/setup.bash 和 ~/jll_pro/code/nav/install/setup.bash，
+    需要 galileo_robot_driver、rmw_zenoh_cpp 和正在发布手柄话题的厂商服务。
+
+原版环境另需以下依赖。两套环境同时存在时优先使用原版。
   * ~/galileo_nav_stack/setup.bash 可加载厂商 ROS 2 Humble 环境。
   * /usr/bin/python3 在上述环境下可导入 rclpy、geometry_msgs、ament_index_python、PyYAML。
   * ros2、rmw_zenoh_cpp、rmw_fastrtps_cpp 及 galileo_robot_sdk 均可用。
@@ -69,8 +73,9 @@ Cat 上的 relay 公钥只允许指定 ARM 地址通过固定 nc 命令连接工
   from="192.168.99.238",restrict,command="/home/galileo/x1w_joystick_feed.sh" ssh-ed25519 AAAA... piper-x1w-joystick-192.168.99.238
 
 两跳均禁用通用 shell、端口转发、X11、agent 和 tty。工控机脚本清空客户端环境，
-忽略发送来的命令和参数，固定 50 Hz、domain 22。首次检查和安装只核对环境及文件。
-ARM 验证或采集时才建立只读流。优先订阅 domain 22 的现有发布者。
+忽略发送来的命令和参数，固定 50 Hz。首次检查和安装只核对环境及文件。
+ARM 验证或采集时才建立只读流。JLL Pro 固定订阅 domain 0 的已有发布者，
+断流时不启动 SDK。原版优先订阅 domain 22 的现有发布者。
 若 22 上没有发布者，原有 auto 模式会选择一个未占用的 80..99 本机 domain，
 使用临时配置启动只读 SDK。该副本只读遥测，控制相关选项均关闭，退出后清理。
 

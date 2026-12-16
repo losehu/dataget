@@ -27,6 +27,8 @@ FILES = (PY, SH, AUTH)
 TAG = re.compile(r'[0-9]{8}-[0-9]{6}-[a-f0-9]{8}')
 MARKER = 'piper-x1w-joystick'
 STORE = '.piper-joystick-deploy'
+HUMBLE = Path('/opt/ros/humble/setup.bash')
+DRIVER_SETUP = 'jll_pro/code/nav/install/setup.bash'
 
 
 def _atomic(path, content, mode):
@@ -112,20 +114,42 @@ def authorized(existing, home, pub, cat_ip):
     return prefix + line
 
 
+def _wrapper(home, domain):
+    """Pin the verified environment at install time. Never use the SSH client's arguments."""
+    text = (SOURCE/SH).read_text().replace('/home/galileo', str(home))
+    if domain == 0:
+        # JLL Pro already publishes the joystick. No private SDK and no fallback.
+        for old, new in (
+            ('source "$HOME/galileo_nav_stack/setup.bash" >&2',
+             f'source "{HUMBLE}" >&2\n    source "$HOME/{DRIVER_SETUP}" >&2'),
+            ('export ROS_DOMAIN_ID=22', 'export ROS_DOMAIN_ID=0 RMW_IMPLEMENTATION=rmw_zenoh_cpp'),
+            ('--hz 50 --domain 22', '--hz 50 --mode existing --domain 0'),
+        ):
+            if text.count(old) != 1:
+                raise RuntimeError('手柄受限入口与安装器版本不匹配')
+            text = text.replace(old, new)
+    return text.encode()
+
+
 def check(home):
     setup = home / 'galileo_nav_stack/setup.bash'
+    domain, args = 22, []
     if not setup.is_file():
-        raise RuntimeError(f'未找到 {setup}。请确认工控机登录账户，并按厂商说明恢复 '
-                           'ROS 2 Humble 和 Galileo 导航栈（含 galileo_robot_sdk），再重试')
+        if not (home/DRIVER_SETUP).is_file() or not HUMBLE.is_file():
+            raise RuntimeError(f'未找到 {setup}，也未找到完整的 JLL Pro 环境 '
+                               f'({HUMBLE}、{home/DRIVER_SETUP})，请核对工控机账户和导航环境')
+        setup, domain, args = home/DRIVER_SETUP, 0, ['--mode', 'existing', '--domain', '0']
     if not (SOURCE/PY).is_file() or not (SOURCE/SH).is_file():
         raise RuntimeError('部署包缺少 ipc/x1w_joystick_feed 下的两个手柄脚本，请使用完整仓库')
     # Use the same environment as the forced command. No ROS init, launch,
     # publication or subscription takes place while checking dependencies.
     account = pwd.getpwuid(os.geteuid()).pw_name
     result = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-ec',
-                             'set +u; source "$1" >&2; cd /; export ROS_DOMAIN_ID=22; '
-                             'exec /usr/bin/python3 -B -s "$2" --check',
-                             'x1w-check', str(setup), str(SOURCE/PY)],
+                             'set +u; if [[ "$3" == 0 ]]; then source "$4" >&2; fi; '
+                             'source "$1" >&2; cd /; export ROS_DOMAIN_ID="$3"; '
+                             'if [[ "$3" == 0 ]]; then export RMW_IMPLEMENTATION=rmw_zenoh_cpp; fi; '
+                             'exec /usr/bin/python3 -B -s "$2" --check "${@:5}"',
+                             'x1w-check', str(setup), str(SOURCE/PY), str(domain), str(HUMBLE), *args],
                             cwd='/', env={'HOME': str(home), 'PATH': '/usr/bin:/bin',
                                          'LANG': 'C.UTF-8', 'PYTHONNOUSERSITE': '1',
                                          'USER': account, 'LOGNAME': account},
@@ -133,10 +157,11 @@ def check(home):
                             errors='replace', timeout=25)
     if result.returncode or result.stdout.strip() != "x1w-joystick-env-ok":
         why = result.stderr.strip().splitlines()[-1:] or ['环境入口未能加载']
+        packages = 'galileo_robot_driver' if domain == 0 else 'rmw_fastrtps_cpp、PyYAML 和 galileo_robot_sdk'
         raise RuntimeError('工控机 ROS 环境检查失败，' + why[0][:320] +
-                           '。请核对 ROS 2 Humble、rclpy、geometry_msgs、rmw_zenoh_cpp、'
-                           'rmw_fastrtps_cpp、PyYAML 和 galileo_robot_sdk 的安装及配置。原服务未改动')
-    return dict(ready=True, home=str(home), domain=22, topic='/galileo/joystick_data', hz=50)
+                           '。请核对 ROS 2 Humble、rclpy、geometry_msgs、rmw_zenoh_cpp、' +
+                           packages + ' 的安装及配置。原服务未改动')
+    return dict(ready=True, home=str(home), domain=domain, topic='/galileo/joystick_data', hz=50)
 
 
 def _snapshot(old, mode, new, new_mode):
@@ -188,7 +213,7 @@ def _rollback(home, path, state, targets=FILES):
     return dict(reverted=True)
 
 
-def _install(home, req, journal):
+def _install(home, req, journal, domain):
     if journal.exists():
         raise RuntimeError('工控机上已存在该安装批次，请勿重复提交')
     ssh = home/'.ssh'
@@ -196,7 +221,7 @@ def _install(home, req, journal):
         _directory(ssh)
     before = {key: _current(home/key) for key in FILES}
     payload = {PY: (SOURCE/PY).read_bytes(),
-               SH: (SOURCE/SH).read_text().replace('/home/galileo', str(home)).encode(),
+               SH: _wrapper(home, domain),
                AUTH: authorized(before[AUTH][0] or b'', home, req['pub'], req['cat_ip'])}
     compile(payload[PY], PY, 'exec')
     subprocess.run(['/bin/bash', '--noprofile', '--norc', '-n'], input=payload[SH],
@@ -254,7 +279,7 @@ def execute(req, home):
             raise ValueError('无效的安装批次')
         path = root/(req['tag']+'.json')
         if action == 'install':
-            return _install(home, req, path)
+            return _install(home, req, path, ready.get('domain', 22))
         content, _ = _current(path)
         if content is None:
             raise RuntimeError('工控机上没有指定批次的手柄源备份')

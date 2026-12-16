@@ -20,8 +20,14 @@ LINK_FILE = '/etc/NetworkManager/system-connections/'+PROFILE+'.nmconnection'
 PUBLIC = re.compile(r'ssh-ed25519 [A-Za-z0-9+/]{65,100}={0,2}')
 
 
-def _jump(cfg):
-    return devices.LAN_IP if devices.profile(cfg) == 'ethernet' else devices.USB_IP
+def relay_profiles(request):
+    primary=devices.profile(request)
+    names=request.get('relay_profiles',[primary])
+    if (not isinstance(names,list) or not names or names[0]!=primary
+            or any(not isinstance(n,str) or n not in devices.LINK_IPS for n in names)
+            or len(names)!=len(set(names))):
+        raise ValueError('底盘手柄转发链路无效')
+    return names
 
 
 def target(options):
@@ -37,7 +43,7 @@ def target(options):
                       or interface in ('lo','usb0','piperusb0')):
         raise ValueError('请填 Cat 的独立有线网口，或留空自动选择')
     # Keep the USB network reserved even when this installation uses Ethernet.
-    protected = [devices.USB_IP]
+    protected = [devices.USB_IP, devices.WIFI_IP]
     if profile == 'ethernet':
         protected.append(devices.LAN_IP)
     if (host not in cidr.network or host==cidr.ip or not 8<=cidr.network.prefixlen<=30
@@ -148,7 +154,7 @@ def material(home, owner, journal, key_name, run):
 
 def arm_install(journal, home, owner, request, run, owner_dir):
     cfg=target(request)
-    jump=_jump(cfg)
+    names=relay_profiles(request)
     for key in ('cat_key','ipc_key'):
         if not PUBLIC.fullmatch(request[key]):
             raise ValueError('主机公钥格式无效')
@@ -158,20 +164,34 @@ def arm_install(journal, home, owner, request, run, owner_dir):
     pubs={name:material(home,owner,journal,name,run) for name in ('relay','feed')}
     if pubs['relay']==pubs['feed']:
         raise RuntimeError('跳板和手柄源不能共用私钥')
-    hosts = jump['cat']+' '+request['cat_key']+'\n'+cfg['ipc_host']+' '+request['ipc_key']+'\n'
+    hosts = ''.join(devices.LINK_IPS[n]['cat']+' '+request['cat_key']+'\n' for n in names)
+    hosts += cfg['ipc_host']+' '+request['ipc_key']+'\n'
     journal.write(directory/'hosts',hosts,0o600,owner)
+    proxy=f'/usr/bin/ssh -F {directory}/ssh_config -T x1w-cat-jump'
+    if len(names)>1:
+        # Read the saved capture profile on each connection, including reconnects.
+        # The profile selects an alias, never an arbitrary host or shell command.
+        cfg['relay_profiles']=names
+        proxy=f'/usr/bin/python3 -I -B {directory}/relay.py'
+        journal.write(directory/'relay.py', Path(__file__).with_name('joystick_relay.py'),0o600,owner)
     ssh = f"""Host x1w-ipc-feed
     HostName {cfg['ipc_host']}
     User {cfg['ipc_user']}
     IdentityFile {directory}/feed
-    ProxyCommand /usr/bin/ssh -F {directory}/ssh_config -T x1w-cat-jump
+    ProxyCommand {proxy}
+"""
+    for name in names:
+        jump=devices.LINK_IPS[name]
+        alias='x1w-cat-'+name if len(names)>1 else 'x1w-cat-jump'
+        ssh+=f"""
 
-Host x1w-cat-jump
+Host {alias}
     HostName {jump['cat']}
     User {request['cat_user']}
     BindAddress {jump['arm']}
     IdentityFile {directory}/relay
-
+"""
+    ssh+=f"""
 Host *
     BatchMode yes
     IdentitiesOnly yes
@@ -193,7 +213,7 @@ Host *
 
 def relay_authorization(journal, home, owner, request, owner_dir):
     cfg=target(request)
-    jump=_jump(cfg)
+    names=relay_profiles(request)
     pub=request['relay']
     if not PUBLIC.fullmatch(pub):
         raise ValueError('无效跳板公钥')
@@ -207,14 +227,15 @@ def relay_authorization(journal, home, owner, request, owner_dir):
     label='piper-install-x1w-'+request['pair_id']
     if not re.fullmatch('[a-f0-9]{16}',request['pair_id']):
         raise ValueError('无效配对编号')
-    sources = '|'.join(re.escape(ips['arm']) for ips in (devices.USB_IP, devices.LAN_IP))
-    managed=re.compile(r'restrict,from="(?:'+sources+
-        r')",command="/usr/bin/nc -4 -s [0-9.]+ -w 20 [0-9.]+ 22" '+PUBLIC.pattern+' '+re.escape(label))
+    sources = '(?:'+'|'.join(re.escape(ips['arm']) for ips in devices.LINK_IPS.values())+')'
+    managed=re.compile(r'restrict,from="'+sources+'(?:,'+sources+r'){0,2}'+
+        r'",command="/usr/bin/nc -4 -s [0-9.]+ -w 20 [0-9.]+ 22" '+PUBLIC.pattern+' '+re.escape(label))
     lines=[line for line in lines if not managed.fullmatch(line)]
     if any(pub.split()[1] in row.split() for row in lines if not row.lstrip().startswith('#')):
         raise RuntimeError('跳板公钥已有其他授权，请先核对，未作更改')
     command=f"/usr/bin/nc -4 -s {cfg['cat_ip']} -w 20 {cfg['ipc_host']} 22"
-    lines.append(f'restrict,from="{jump["arm"]}",command="{command}" {pub} {label}')
+    allowed=','.join(devices.LINK_IPS[n]['arm'] for n in names)
+    lines.append(f'restrict,from="{allowed}",command="{command}" {pub} {label}')
     journal.write(auth,'\n'.join(lines)+'\n',0o600,owner)
 
 

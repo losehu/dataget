@@ -80,6 +80,86 @@ echo 'vendor environment loaded'
         write(sdk/'launch/galileo_robot_sdk.launch.py', 'raise RuntimeError("no launch")')
         write(sdk/'config/galileo_robot.yaml', json.dumps(config()))
 
+    def fake_driver(self):
+        self.fake_ros()
+        (self.nav/'setup.bash').unlink()
+        (self.libs/'yaml.py').unlink()
+        for name in ('galileo_robot_sdk', 'rmw_fastrtps_cpp'):
+            shutil.rmtree(self.nav/'install'/name)
+        nav = self.home/'jll_pro/code/nav'
+        nav.parent.mkdir(parents=True)
+        self.nav.rename(nav)
+        driver = nav/'install/galileo_robot_driver/share/galileo_robot_driver'
+        driver.mkdir(parents=True)
+        write(nav/'lib/ament_index_python/packages.py',
+              'from pathlib import Path\ndef get_package_share_directory(name):\n'
+              '    return str(Path.home()/"jll_pro/code/nav/install"/name/"share"/name)\n')
+        humble = self.home/'opt/ros/humble/setup.bash'
+        write(humble, 'export ROS_DISTRO=humble\n')
+        write(nav/'install/setup.bash', '''
+test "$ROS_DISTRO" = humble
+export PATH="$HOME/jll_pro/code/nav/bin:$PATH"
+export PYTHONPATH="$HOME/jll_pro/code/nav/lib"
+''')
+        patcher = patch.object(ipc, 'HUMBLE', humble)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return driver
+
+    def test_driver_only_existing_mode_authorization_and_rollback(self):
+        self.fake_driver()
+        old = pub(7) + ' ordinary SSH\n'
+        write(self.auth, old)
+        ready = self.call('check')
+        self.assertEqual((ready['domain'], ready['hz'], ready['topic']),
+                         (0, 50, '/galileo/joystick_data'))
+        self.call('install', domain=22, mode='auto')
+        self.assertIn(f'from="192.168.99.238",restrict,command="{self.wrapper}" {pub(1)} ',
+                      self.auth.read_text())
+        self.assertNotIn('galileo_nav_stack', self.wrapper.read_text())
+        self.assertNotIn('--mode private', self.wrapper.read_text())
+        self.call('commit')
+        original = self.feed.read_bytes()
+        self.feed.write_text(
+            'import os,sys,json\nprint(json.dumps([sys.argv[1:],os.getenv("SSH_ORIGINAL_COMMAND"),'
+            'os.getenv("ROS_DOMAIN_ID"),os.getenv("RMW_IMPLEMENTATION")]))')
+        result = subprocess.run([str(self.wrapper), '--domain', '22', '--mode', 'private'],
+                                env=dict(os.environ, SSH_ORIGINAL_COMMAND='ignore', ROS_DOMAIN_ID='22'),
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(result.stdout), [
+            ['--hz', '50', '--mode', 'existing', '--domain', '0',
+             '--idle-timeout', '3', '--heartbeat-timeout', '20'],
+            None, '0', 'rmw_zenoh_cpp'])
+        self.feed.write_bytes(original)
+        self.assertFalse((self.home/'unexpected-launch').exists())
+        shutil.rmtree(self.home/'jll_pro')
+        self.call('rollback')
+        self.assertFalse(self.feed.exists() or self.wrapper.exists())
+        self.assertEqual(self.auth.read_text(), old)
+
+    def test_driver_layout_rejects_incomplete_stack_before_changing_keys(self):
+        driver = self.fake_driver()
+        driver.rmdir()
+        with self.assertRaisesRegex(RuntimeError, 'galileo_robot_driver'):
+            self.call('install')
+        ipc.HUMBLE.unlink()
+        with self.assertRaisesRegex(RuntimeError, 'setup.bash'):
+            self.call('install')
+        self.assertFalse(self.auth.exists() or self.feed.exists() or self.wrapper.exists())
+        self.assertEqual(self.call('history'), [])
+
+    def test_existing_no_publisher_never_spawns_sdk(self):
+        spec = importlib.util.spec_from_file_location('x1w_readonly', ipc.SOURCE/ipc.PY)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with patch.object(sys, 'argv', [ipc.PY, '--mode', 'existing', '--domain', '0']), \
+                patch.object(module, 'Liveness'), \
+                patch.object(module, 'stream', return_value=module.EXIT_NO_PUBLISHER) as stream, \
+                patch.object(os, 'execv') as execv:
+            self.assertEqual(module.main(), module.EXIT_NO_PUBLISHER)
+            self.assertEqual(stream.call_args.args[:3], ('existing', 50., '0'))
+            execv.assert_not_called()
+
     def test_prerequisites_missing_leave_files_unchanged(self):
         write(self.auth, '# do not replace\n')
         with self.assertRaisesRegex(RuntimeError, 'setup.bash'):

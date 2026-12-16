@@ -113,24 +113,27 @@ def sdk_template():
     return cfg, channel, rpc
 
 
-def check_environment():
+def check_environment(*, driver_only=False):
     """Check imports and SDK resources without starting ROS or opening any socket."""
     import shutil
     if os.environ.get('ROS_DISTRO') != 'humble' or not shutil.which('ros2'):
-        raise RuntimeError('需要 ROS 2 Humble，请检查 galileo_nav_stack/setup.bash 及 ros2 命令')
+        raise RuntimeError('需要 ROS 2 Humble，请检查导航环境 setup.bash 及 ros2 命令')
     from rclpy.node import Node
     from rclpy.signals import SignalHandlerOptions
     from rclpy.qos import qos_profile_sensor_data
     from geometry_msgs.msg import Twist
     from ament_index_python.packages import get_package_share_directory
-    for name in ('rmw_zenoh_cpp', 'rmw_fastrtps_cpp', 'galileo_robot_sdk'):
+    packages = (('rmw_zenoh_cpp', 'galileo_robot_driver') if driver_only else
+                ('rmw_zenoh_cpp', 'rmw_fastrtps_cpp', 'galileo_robot_sdk'))
+    for name in packages:
         share = Path(get_package_share_directory(name))
         if not share.is_dir():
             raise RuntimeError('缺失 ROS 2 包 ' + name)
-    launch = share / 'launch/galileo_robot_sdk.launch.py'
-    if not launch.is_file() or not SDK_CONFIG.is_file():
-        raise RuntimeError('缺少 Galileo SDK 启动文件或配置，请核对 ' + str(share) + ' 和 ' + str(SDK_CONFIG))
-    sdk_template()
+    if not driver_only:
+        launch = share / 'launch/galileo_robot_sdk.launch.py'
+        if not launch.is_file() or not SDK_CONFIG.is_file():
+            raise RuntimeError('缺少 Galileo SDK 启动文件或配置，请核对 ' + str(share) + ' 和 ' + str(SDK_CONFIG))
+        sdk_template()
     print('x1w-joystick-env-ok', flush=True)
     return 0
 
@@ -299,7 +302,7 @@ def selftest():
 def main():
     parser = argparse.ArgumentParser(description='只读手柄流；不发送任何运动指令')
     parser.add_argument('--hz', type=float, default=50., help='输出频率（0 = 不抽样）')
-    parser.add_argument('--domain', default='22', help='existing 模式的 ROS_DOMAIN_ID（现场是 22）')
+    parser.add_argument('--domain', default='22', help='existing 模式的 ROS_DOMAIN_ID（旧版 22，JLL Pro 0）')
     parser.add_argument('--private-domain', default=None,
                         help='private 模式用的独立 domain；默认在 %d..%d 里挑一个没人用的'
                              % (PRIVATE_DOMAINS[0], PRIVATE_DOMAINS[-1]))
@@ -313,7 +316,7 @@ def main():
     parser.add_argument('--selftest', action='store_true')
     args = parser.parse_args()
     if args.check:
-        return check_environment()
+        return check_environment(driver_only=args.mode == 'existing' and args.domain == '0')
     if args.selftest:
         return selftest()
     liveness = Liveness(args.heartbeat_timeout)

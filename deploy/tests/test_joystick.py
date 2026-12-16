@@ -294,6 +294,32 @@ class PairingTests(Fixture):
                              ' piper-install-x1w-' + self.request['pair_id'] + '\n')
         self.assertEqual(self.generated, 2)
 
+    def test_relay_follows_only_paired_and_pinned_profiles(self):
+        from deploy.joystick_relay import relay_args
+        root = self.home / joystick.MANAGED
+        auth = self.home / '.ssh/authorized_keys'
+        profiles = ['ethernet', 'wifi']
+        self.request.update(connection_profile='ethernet', relay_profiles=profiles)
+        pubs = self.install()
+        self.authorize(relay=pubs['relay'])
+        self.assertIn('restrict,from="192.168.1.1,192.168.57.1",command=', auth.read_text())
+        ssh = (root / 'ssh_config').read_text()
+        self.assertIn(f'ProxyCommand /usr/bin/python3 -I -B {root}/relay.py', ssh)
+        self.assertTrue((root / 'relay.py').is_file())
+        for name, ip in [('ethernet','192.168.1.3'), ('wifi','192.168.57.2')]:
+            args = relay_args(root, dict(connection_profile=name, paired_profiles=profiles))
+            self.assertEqual(args, ['/usr/bin/ssh','-F',str(root/'ssh_config'),'-T','x1w-cat-'+name])
+            self.assertIn(f'Host x1w-cat-{name}\n    HostName {ip}\n', ssh)
+            self.assertIn(ip+' '+self.request['cat_key'], (root/'hosts').read_text().splitlines())
+        for name, paired in [('wifi', ['ethernet']), ('wifi', 'wifi'),
+                             ('usb_rndis', ['usb_rndis']), ('unknown', profiles)]:
+            with self.assertRaises(ValueError):
+                relay_args(root, dict(connection_profile=name, paired_profiles=paired))
+        self.request.pop('relay_profiles')
+        self.authorize(relay=pubs['relay'])
+        self.assertEqual(auth.read_text().count(pubs['relay']), 1)
+        self.assertNotIn('192.168.57.1', auth.read_text())
+
     def test_cat_relay_only_accepts_arm_and_fixed_destination(self):
         auth = self.home/'.ssh/authorized_keys'
         auth.parent.mkdir(mode=0o700)
