@@ -16,6 +16,8 @@ DEV = 'enp128s31f6'
 MAC = '72:a6:b6:38:96:42'
 OLD = '39622881-817f-40b1-b03e-94a30ebefb32'
 OTHER = 'd4689a1f-925a-46ec-9e1d-6c08dc51818e'
+GENERATED = 'abb5b1ae-daa2-484b-baf6-f91ad9e52cd5'
+UUID_READONLY = "nmcli connection 失败 Error: failed to modify connection.uuid: the property can't be changed."
 NEXT = TAG[:-1]+'e'
 
 
@@ -58,6 +60,7 @@ class DirectTests(unittest.TestCase):
         self.current = OLD
         self.running = False
         self.failure = None
+        self.add_error = None
         self.owners = {TAG, NEXT}
         patches = [patch.object(direct, 'STATE', self.state),
                    patch.object(direct, '_leased', side_effect=self.owners.__contains__),
@@ -101,9 +104,15 @@ class DirectTests(unittest.TestCase):
         if cmd[:3] == ('nmcli', '-g', 'UUID'):
             return '\n'.join(self.ids)
         if cmd[:3] == ('nmcli', 'connection', 'add'):
-            self.uid = cmd[cmd.index('connection.uuid')+1]
+            if 'connection.uuid' in cmd:
+                if self.add_error:
+                    raise RuntimeError(self.add_error)
+                self.uid = cmd[cmd.index('connection.uuid')+1]
+            else:
+                self.uid = GENERATED
+            name = cmd[cmd.index('con-name')+1]
             self.ids.add(self.uid)
-            return ''
+            return f"Connection '{name}' ({self.uid}) successfully added."
         if cmd[:3] == ('nmcli', 'connection', 'modify'):
             self.assertIn('--temporary', cmd)
             self.assertIn(self.uid, cmd)
@@ -153,6 +162,39 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(self.current, OLD)
         self.assertEqual(self.ids, {OLD})
         self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_nm_136_tracks_generated_uuid_through_cleanup(self):
+        self.add_error = UUID_READONLY
+        direct.up(TAG, DEV)
+        first, retry = [c for c in self.calls if c[:3] == ('nmcli', 'connection', 'add')]
+        i = first.index('connection.uuid')
+        self.assertEqual(retry, first[:i] + first[i+2:])
+        self.assertEqual(self.current, GENERATED)
+        self.assertEqual(json.loads((self.state/'active.json').read_bytes())['uuid'], GENERATED)
+        self.assertTrue((self.state/(GENERATED + '.leases')).is_file())
+        direct.down(TAG)
+        self.assertIn(('systemctl', 'stop', 'piper-cat-direct-' + GENERATED), self.calls)
+        self.assertEqual(self.current, OLD)
+        self.assertEqual(self.ids, {OLD})
+        self.assertFalse(list(self.state.iterdir()))
+
+    def test_nm_136_activation_failure_removes_generated_profile(self):
+        self.add_error = UUID_READONLY
+        self.failure = 'NM'
+        with self.assertRaisesRegex(RuntimeError, 'activation failed'):
+            direct.up(TAG, DEV)
+        self.assertEqual(self.current, OLD)
+        self.assertEqual(self.ids, {OLD})
+        self.assertFalse(list(self.state.iterdir()))
+
+    def test_other_connection_add_errors_are_not_retried(self):
+        self.add_error = 'nmcli connection 失败 Error: failed to modify connection.uuid: invalid UUID'
+        with self.assertRaisesRegex(RuntimeError, 'invalid UUID'):
+            direct.up(TAG, DEV)
+        self.assertEqual(sum(c[:3] == ('nmcli', 'connection', 'add') for c in self.calls), 1)
+        self.assertEqual(self.current, OLD)
+        self.assertEqual(self.ids, {OLD})
+        self.assertFalse(list(self.state.iterdir()))
 
     def assert_untouched(self, dev=DEV):
         self.calls.clear()

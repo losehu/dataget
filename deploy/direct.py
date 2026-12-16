@@ -249,10 +249,24 @@ def up(tag, interface):
                      guarded=True, local_mac=local_mac)
         transaction.atomic(path, state)
         try:
-            _run('nmcli', 'connection', 'add', 'type', 'ethernet', 'ifname', dev,
-                 'con-name', 'piper-cat-direct-' + tag, 'save', 'no', 'autoconnect', 'no',
-                 'connection.uuid', uid, 'ipv4.method', 'disabled', 'ipv6.method', 'link-local',
-                 'ipv6.addr-gen-mode', 'eui64', 'ipv6.never-default', 'yes')
+            name = 'piper-cat-direct-' + tag
+            add = ('nmcli', 'connection', 'add', 'type', 'ethernet', 'ifname', dev,
+                   'con-name', name, 'save', 'no', 'autoconnect', 'no')
+            settings = ('ipv4.method', 'disabled', 'ipv6.method', 'link-local',
+                        'ipv6.addr-gen-mode', 'eui64', 'ipv6.never-default', 'yes')
+            try:
+                _run(*add, 'connection.uuid', uid, *settings)
+            except RuntimeError as exc:
+                # Ubuntu 22.04 nmcli 1.36 refuses a caller-supplied UUID even
+                # on add. Record the generated UUID before activating the link.
+                if "failed to modify connection.uuid: the property can't be changed" not in str(exc):
+                    raise
+                result = _run(*add, *settings)
+                match = re.search(r"Connection '" + re.escape(name) + r"' \(([0-9a-fA-F-]{36})\)", result)
+                if not match:
+                    raise RuntimeError('无法确认临时网络连接的 UUID，未启用网口')
+                state['uuid'] = uid = str(uuid.UUID(match[1]))
+                transaction.atomic(path, state)
             _run('nmcli', '-w', '15', 'connection', 'up', 'uuid', uid, 'ifname', dev)
             mac = _find_peer(dev, local_mac)
             if _free(dev) != local_mac or _current(dev) != uid:
