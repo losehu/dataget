@@ -47,7 +47,7 @@ NETWORK = HOME / 'piper_teleop_cat/network.json'
 MOUNT = '/mnt/piper_cat'
 WIFI_PEER = '192.168.57.2'
 WIFI_RATE_MB_S = 3.0
-AP80_RATE_MB_S = 10.0
+AP80_RATE_MB_S = 5.0
 LOCAL_FOR_PEER = {'192.168.1.3': '192.168.1.1', '192.168.56.1': '192.168.56.100',
                   WIFI_PEER: '192.168.57.1'}
 FINAL = ('accepted', 'retained_issues', 'discarded')
@@ -128,6 +128,18 @@ def wifi_rate_mb_s():
             and cfg.get('local_ip') == LOCAL_FOR_PEER[WIFI_PEER] and cfg.get('peer_ip') == WIFI_PEER):
         return AP80_RATE_MB_S
     return WIFI_RATE_MB_S
+
+
+def transfer_rates(opts, peer):
+    """Apply the optional per-host WiFi ceiling only on the active wireless mount."""
+    rate, recording = opts.rate_mb_s, opts.rate_recording_mb_s
+    if peer != WIFI_PEER:
+        return rate, recording
+    limit = vars(opts).get('wifi_rate_mb_s', AP80_RATE_MB_S)
+    # Cat's pacer floors non-recording transfers at 100 kB/s.
+    if type(limit) not in (int, float) or not .1 <= limit < float('inf'):
+        raise ValueError('wifi_rate_mb_s 必须是至少 0.1 的有限数值')
+    return min(rate, wifi_rate_mb_s(), limit), min(recording, WIFI_RATE_MB_S, limit)
 
 
 class MountChanged(ConnectionError):
@@ -437,10 +449,7 @@ class Archiver:
         t0, base = time.monotonic(), 0          # speed shown since the last pause
         # Even a retry needs a fresh Cat digest from this SSH session. Stream
         # those bytes through the hash without overwriting an existing copy.
-        rate, rate_rec = self.o.rate_mb_s, self.o.rate_recording_mb_s
-        if remote.peer == WIFI_PEER:
-            rate = min(rate, wifi_rate_mb_s())
-            rate_rec = min(rate_rec, WIFI_RATE_MB_S)
+        rate, rate_rec = transfer_rates(self.o, remote.peer)
         with (tmp.open('xb') if expected is None else contextlib.nullcontext()) as f:
             remote.call(op='send', rel=rel, sig=s, rate=rate * 1e6,
                         rate_recording=rate_rec * 1e6, quiet_s=self.o.quiet_s)

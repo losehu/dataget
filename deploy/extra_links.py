@@ -79,7 +79,7 @@ def configure(session, plan):
     if plan['wifi'].get('ap80'):
         if all(result.get('verified_ap80') is True for result in checks):
             plan['wifi']['verified_ap80'] = True
-            session.results.append('两端确认 80 MHz，非录制时归档最高 10 MB/s')
+            session.results.append('两端确认 80 MHz，非录制时归档最高 5 MB/s')
         else:
             session.results.append('主机已开 80 MHz 热点，Cat 未确认 80 MHz，保留 3 MB/s 上限')
     session.results.append('WiFi 直连路由及 Cat 主机指纹')

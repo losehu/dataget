@@ -107,7 +107,7 @@ class Pair80(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     ap80.verify(role,port,read)
 
-    def test_only_verified_pair_is_eligible_for_10_mb_s(self):
+    def test_only_verified_pair_is_eligible_for_5_mb_s(self):
         for wide,cat_ok in [(True,True),(False,True),(True,False)]:
             def step(role,action,**kw):
                 if action=='wifi-scan':
@@ -123,6 +123,9 @@ class Pair80(unittest.TestCase):
                     patch.object(extra_links.transport.Board,'read_key',return_value=session.board.host_key):
                 extra_links.configure(session,plan)
             self.assertNotIn('psk',plan['wifi'])
+            result = ' '.join(session.results)
+            self.assertEqual('5 MB/s' in result, wide and cat_ok)
+            self.assertEqual('3 MB/s' in result, wide and not cat_ok)
             for role in ('arm','cat'):
                 net=layout.configs(role,plan,{})[1]
                 self.assertEqual(net.get('wifi_ap80',False),wide and cat_ok)

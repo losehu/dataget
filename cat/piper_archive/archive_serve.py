@@ -41,7 +41,7 @@ CPUS = {0, 1}
 CHUNK = 256 * 1024                      # one eMMC request of <=512 KB at a time
 WIFI_CHUNK = 32 * 1024
 WIFI_RATE = 3_000_000
-AP80_RATE = 10_000_000
+AP80_RATE = 5_000_000
 VERSION = 1
 
 out = sys.stdout.buffer

@@ -244,7 +244,7 @@ class Wizard:
         label(r,'无线方式',color=SUB,width=18).pack(side='left')
         dropdown=choice(r,mode,list(WIRELESS),32)
         dropdown.pack(side='left')
-        label(row(),'独立热点使用空闲网卡。80 MHz 使用 149 信道，归档上限 10 MB/s。\n不支持时可选 2.4 GHz。单卡并发需要驱动和信道支持。\n留空时自动选唯一网卡，按主机生成固定热点名，随机生成热点密码。',
+        label(row(),'独立热点使用空闲网卡。80 MHz 使用 149 信道，归档上限 5 MB/s。\n不支持时可选 2.4 GHz。单卡并发需要驱动和信道支持。\n留空时自动选唯一网卡，按主机生成固定热点名，随机生成热点密码。',
               9,SUB,justify='left').pack(anchor='w')
         entries={}
         for k,title in [('wifi_arm','主机无线网卡'),('wifi_cat','Cat 无线网卡'),('wifi_ssid','自建热点名称'),('wifi_password','WiFi 密码')]:
