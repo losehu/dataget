@@ -19,6 +19,8 @@ from live_archive import FINAL, STATE, batch_lock, fsync_dir, lower_self, write_
 BATCH = re.compile(r'LubanCat_live_\d{8}_\d{6}')
 MEMBER = re.compile(r'(raw|discarded)/episode_(\d+)\.hdf5')
 SHA = re.compile(r'[0-9a-f]{64}')
+SKIP_CODE = 'legacy_unchecked_discard'
+RETRY_DELAYS = (5, 20)
 
 
 def check(ok, message):
@@ -62,23 +64,38 @@ def paths(batch, row):
 def enqueue(batch, entry, source_sha, *, allow_h264=False):
     source, job = paths(batch, dict(entry, allow_h264=allow_h264))
     check(SHA.fullmatch(source_sha), 'invalid archive checksum')
-    identity(source)
+    before = identity(source)
+    row = dict(id=entry['id'], file=entry['file'], status=entry['status'],
+               frames=entry['frames'], original_sha256=source_sha, allow_h264=allow_h264)
     with batch_lock(batch):
         job.parent.mkdir(mode=0o700, exist_ok=True)
+        skipped = job.with_suffix('.skipped')
+        if os.path.lexists(skipped):
+            identity(skipped)
+            receipt = read(skipped)
+            check(receipt.get('skip_code') == SKIP_CODE and row['status'] == 'discarded'
+                  and not allow_h264 and all(receipt.get(k) == v for k, v in row.items())
+                  and reviewed(batch, row, skipping=True)[row['file']] == source_sha
+                  and receipt.get('source_bytes') == before[2]
+                  and digest(source) == source_sha and identity(source) == before, 'stale skip receipt')
+            return
         if any(job.with_suffix(s).exists() for s in ('.job', '.recode', '.done')):
             return
-        write_json(job, dict(id=entry['id'], file=entry['file'], status=entry['status'],
-                             frames=entry['frames'], original_sha256=source_sha,
-                             allow_h264=allow_h264))
+        write_json(job, row)
         fsync_dir(job.parent)
         fsync_dir(batch)
 
 
-def reviewed(batch, job):
+def reviewed(batch, job, *, skipping=False):
     rows = read(batch / 'manifest.json')['episodes']
     row, = (r for r in rows if r['id'] == job['id'])
     check(all(row[k] == job[k] for k in ('file', 'status', 'frames')),
           'archive review or frame count changed')
+    if skipping:
+        quality = row.get('quality', {})
+        check('quality_checked' not in quality and quality.get('operator_discarded', True) is True
+              and not quality.get('fatal_error') and not quality.get('recording_aborted'),
+              'inconsistent legacy discard review')
     return read(batch / 'SHA256.json')
 
 
@@ -129,7 +146,7 @@ def import_batch(batch, state=STATE, *, allow_h264=False):
 
 def pack(job):
     import h5py
-    from video_episode import convert
+    from video_episode import convert, unchecked_discard
     row = read(job)
     batch = job.parent.parent
     source, expected = paths(batch, row)
@@ -140,6 +157,7 @@ def pack(job):
     with batch_lock(batch):
         before = identity(source)
         stored = reviewed(batch, row)[row['file']]
+        check(not os.path.lexists(job.with_suffix('.skipped')), 'conflicting skip receipt')
     if 'sha256' not in row:
         check(not backup.exists() and stored == original and digest(source) == original,
               'source SHA-256 mismatch')
@@ -149,6 +167,23 @@ def pack(job):
                 status = 'retained_issues'
             check(f.attrs['episode_id'] == row['id'] and status == row['status']
                   and len(f['action']) == row['frames'], 'HDF5 does not match manifest')
+            skip = job.suffix == '.job' and status == 'discarded' and unchecked_discard(f)
+        if skip:
+            # Retire the job, never the recording. A crash before the rename
+            # leaves a .job that must pass the same checks on the next run.
+            with batch_lock(batch):
+                check(identity(source) == before and not job.is_symlink() and read(job) == row
+                      and reviewed(batch, row, skipping=True)[row['file']] == original,
+                      'concurrent change during discard check')
+                check(not any(os.path.lexists(job.with_suffix(s)) for s in
+                              ('.original', '.building', '.recode', '.done', '.skipped')),
+                      'conflicting archive recovery files')
+                receipt = dict(row, skip_code=SKIP_CODE, source_bytes=before[2], skipped_at=time.time(),
+                               skip_reason='旧版手动作废录像缺少质检完成标记，已保留原件并跳过压缩')
+                write_json(job, receipt)
+                job.replace(job.with_suffix('.skipped'))
+                fsync_dir(job.parent)
+            return receipt
         # Only this job owns this unpublished candidate. A crash may have
         # left it partially written; never reuse it without verification.
         if candidate.exists():
@@ -256,16 +291,18 @@ def main():
     root = args.root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     check(not root.is_relative_to('/mnt/piper_cat'), 'local archive required')
-    stats = dict(pid=os.getpid(), codec='hevc', crf=21, done=0, failed=0,
+    from video_episode import TemporaryEncoderError
+    stats = dict(pid=os.getpid(), codec='hevc', crf=21, done=0, failed=0, skipped=0,
                  saved_bytes=0, error=None, current=[], queued=0)
     failed = set()
+    retries = {}
 
     # An explicit H.264 migration never consumes live JPEG jobs. A normal
     # collector restart cannot opt old recordings into a second lossy pass.
     queue = 'hevc-recode' if args.allow_h264 else 'hevc'
 
     def publish(**extra):
-        stats.update(updated=time.time(), **extra)
+        stats.update(updated=time.time(), retrying=len(retries), **extra)
         write_json(state / (queue + '-status.json'), stats)
 
     # A second collector can start while the previous worker drains. Only
@@ -282,10 +319,13 @@ def main():
                 pending = (j for batch in args.enqueue for j in batch.resolve().glob('.hevc/*.recode'))
             else:
                 pending = root.glob('LubanCat_live_*/.hevc/*.job')
-            jobs = sorted(set(pending) - failed)
+            now = time.monotonic()
+            pending = set(pending) - failed
+            retries = {j: retry for j, retry in retries.items() if j in pending}
+            jobs = sorted(j for j in pending if j not in retries or now >= retries[j][1])
             if not jobs:
-                publish(current=[], queued=0)
-                if not alive:
+                publish(current=[], queued=len(retries))
+                if not alive and not retries:
                     break
                 time.sleep(2)
                 continue
@@ -296,12 +336,22 @@ def main():
                 done, _ = wait(running, timeout=5, return_when=FIRST_COMPLETED)
                 for future in done:
                     job = running.pop(future)
+                    attempt, _ = retries.pop(job, (0, 0))
                     try:
                         row = future.result()
+                        if row.get('skip_code') == SKIP_CODE and 'sha256' not in row:
+                            stats['skipped'] += 1
+                            print('skipped', job.parent.parent.name, job.stem, row['skip_reason'], flush=True)
+                            continue
                         stats['done'] += 1
                         stats['saved_bytes'] += row['original_bytes'] - row['bytes']
                         print('verified', job.stem, row['original_bytes'], row['bytes'], flush=True)
                     except Exception as exc:
+                        if isinstance(exc, TemporaryEncoderError) and attempt < len(RETRY_DELAYS):
+                            delay = RETRY_DELAYS[attempt]
+                            retries[job] = (attempt + 1, time.monotonic() + delay)
+                            print('retry', job.stem, 'in', delay, 's:', exc, file=sys.stderr, flush=True)
+                            continue
                         failed.add(job)
                         stats['failed'] += 1
                         stats['error'] = f'{job.stem}: {type(exc).__name__}: {exc}'

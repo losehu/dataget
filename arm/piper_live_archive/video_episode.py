@@ -3,6 +3,7 @@
 The caller verifies the source digest, owns staging/cleanup and publishes only
 after convert() returns. This module never renames or removes any files.
 """
+import errno
 from fractions import Fraction
 import hashlib
 import json
@@ -29,6 +30,10 @@ def _check(ok, reason):
         raise ValueError(reason)
 
 
+class TemporaryEncoderError(RuntimeError):
+    """The encoder could not get resources. No candidate has been published."""
+
+
 def _layout(src, source_sha, allow_h264):
     attrs = src.attrs
     _check(re.fullmatch('[0-9a-f]{64}', source_sha), 'invalid source SHA-256')
@@ -50,6 +55,11 @@ def _layout(src, source_sha, allow_h264):
            and not attrs.get('error') and not attrs.get('quality_only_abort')
            and not json.loads(attrs.get('quality_json', '{}')).get('fatal_error'),
            'unreviewed, diagnostic or interrupted episode')
+    return _dimensions(src, previous)
+
+
+def _dimensions(src, previous):
+    attrs = src.attrs
     cfg = json.loads(attrs['config_json'])
     w, h, fps = int(cfg['width']), int(cfg['height']), int(attrs['fps'])
     n = len(src['action'])
@@ -76,6 +86,32 @@ def _layout(src, source_sha, allow_h264):
     return cams, n, w, h, fps
 
 
+def unchecked_discard(src):
+    """Recognize only the old Backspace format, without making it encodable."""
+    a = src.attrs
+    if (a.get('review_status') != 'discarded' or 'quality_checked' in a
+            or not isinstance(a.get('complete'), (bool, np.bool_)) or a['complete']
+            or not isinstance(a.get('operator_discarded'), (bool, np.bool_)) or not a['operator_discarded']
+            or any(k in a for k in ('archive_format', 'archive_encoder', 'video_finalized'))
+            or 'JPEG' not in a.get('image_encoding', '').upper()
+            or any(a.get(k) for k in ('diagnostic', 'error', 'quality_only_abort',
+                                      'recording_aborted', 'retained_with_issues'))):
+        return False
+    quality = json.loads(a.get('quality_json', '{}'))
+    if (quality.get('operator_discarded') is not True or 'quality_checked' in quality
+            or quality.get('fatal_error') or quality.get('recording_aborted')):
+        return False
+    # A valid file digest alone cannot rule out a broken camera frame.
+    for obj in _members(src):
+        if not isinstance(obj, h5py.Group):
+            _check_dataset(obj)
+    cameras, _, w, h, _ = _dimensions(src, None)
+    for name in cameras:
+        for _ in _jpeg_frames(src[IMAGES][name], w, h):
+            pass
+    return True
+
+
 def _header(src, source_sha):
     old = src.attrs
     attrs = dict(archive_format=FORMAT, archive_source_sha256=source_sha,
@@ -92,6 +128,11 @@ def _header(src, source_sha):
 def _copy_attrs(src, dst):
     for key, value in src.attrs.items():
         dst.attrs.create(key, value, dtype=src.attrs.get_id(key).dtype)
+
+
+def _check_dataset(obj):
+    _check(isinstance(obj, h5py.Dataset) and not obj.is_virtual and not obj.external
+           and not h5py.check_dtype(ref=obj.dtype), 'unsupported data: ' + obj.name)
 
 
 def _members(group):
@@ -155,7 +196,14 @@ def _embed(src, dst, folder, n, w, h, fps):
     else:
         frames = _jpeg_frames(src, w, h)
     with tempfile.TemporaryFile(dir=folder) as video:
-        _encode(frames, video, w, h, fps)
+        try:
+            _encode(frames, video, w, h, fps)
+        except (av.error.ExternalError, av.error.MemoryError) as exc:
+            raise TemporaryEncoderError(str(exc)) from exc
+        except OSError as exc:
+            if exc.errno not in (errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.ETIMEDOUT, errno.ENOMEM):
+                raise
+            raise TemporaryEncoderError(str(exc)) from exc
         size = video.seek(0, os.SEEK_END)
         ds = dst.create_dataset(src.name, (size,), dtype='u1')
         digest = hashlib.sha256()
@@ -347,8 +395,7 @@ def convert(source, output, source_sha, *, allow_h264=False):
                 elif obj.parent.name == IMAGES:
                     _embed(obj, dst, Path(output).parent, n, w, h, fps)
                 else:
-                    _check(isinstance(obj, h5py.Dataset) and not obj.is_virtual and not obj.external
-                           and not h5py.check_dtype(ref=obj.dtype), 'unsupported data: ' + obj.name)
+                    _check_dataset(obj)
                     src.copy(obj, dst, name=obj.name)
     with Path(output).open('rb') as f:
         os.fsync(f.fileno())
