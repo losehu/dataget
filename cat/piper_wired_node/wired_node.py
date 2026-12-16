@@ -14,6 +14,7 @@ import time
 import uuid
 
 from wired_common import (CAN_FRAME, age_rejection, assert_wired, can_socket, config, damping_stop,
+                          LEGACY_GRIPPER_LIMIT, checked_gripper_effort,
                           decode, encode, key_bytes, send_can, udp_receive,
                           udp_send, udp_socket, valid_age, validate_frames,
                           endpoint_socket, receive_endpoint, mild_future_error,
@@ -74,9 +75,10 @@ class RejectedCommandTime(ValueError):
         self.checked_at = checked_at
 
 
-def apply_command(bus, state, recovery, operation, message, timing=WIRED_TIMING):
+def apply_command(bus, state, recovery, operation, message, timing=WIRED_TIMING, *,
+                  gripper_limit=LEGACY_GRIPPER_LIMIT):
     """Apply one authenticated, sequenced command under the watchdog lock."""
-    frames = validate_frames(message['frames'])
+    frames = validate_frames(message['frames'], gripper_limit=gripper_limit)
     readonly = all(cid == 0x4AF for cid, _ in frames)
     ids = [cid for cid, _ in frames]
     mit_target = message.get('follow') is True and ids[:6] == MIT_IDS
@@ -252,12 +254,23 @@ def timing_log_fields(message, checked_at):
     return {'age_ms': millis(age), 'uncertainty_ms': millis(number('uncertainty'))}
 
 
+def configured_gripper_limit(path=Path(__file__).resolve().with_name('config.json')):
+    # Only local configuration can raise the limit. Never trust the command sender.
+    try:
+        settings = json.loads(path.read_text())
+    except FileNotFoundError:
+        return LEGACY_GRIPPER_LIMIT
+    return checked_gripper_effort(settings.get('gripper_effort', LEGACY_GRIPPER_LIMIT))
+
+
 def main():
     cfg = config()
+    gripper_limit = configured_gripper_limit()
     profiles = endpoint_profiles(cfg)
     if len(profiles) == 1:
         assert_wired(cfg)
     metadata = interface_metadata(cfg)
+    metadata['gripper_limit'] = gripper_limit
     lockfile = open(cfg['lock_file'], 'a')
     fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
     bus = can_socket(cfg['can_channel'])
@@ -465,8 +478,9 @@ def main():
                                 renew_lease(state, clock_recovery, at, message, link)
                         elif kind == 'CMD':
                             try:
-                                reply, rejection, resumed = apply_command(bus, state, clock_recovery, operation, message,
-                                                                          route_timing(arrived_cfg))
+                                reply, rejection, resumed = apply_command(
+                                    bus, state, clock_recovery, operation, message,
+                                    route_timing(arrived_cfg), gripper_limit=gripper_limit)
                             except RejectedCommandTime as error:
                                 time_failure = (error.checked_at, str(error))
                                 raise

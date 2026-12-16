@@ -198,7 +198,7 @@
   "max_tracking_error_deg": 15.0,
   "leader_gripper_closed_raw": -13500,
   "gripper_max_m": 0.1,
-  "gripper_effort": 500,
+  "gripper_effort": 5000,
   "data_root": "/home/cat/Piper网线遥操数据",
   "lock_root": "/home/cat/piper_calibration",
   "joint_speed_limit_source": "AgileX PiPER Product User Manual V1.0 2025.06, Maximum joint speed: https://cdn.shopify.com/s/files/1/0551/0630/6141/files/PIPER_Product_User_Manual_EN_1.pdf?v=1794214904",
