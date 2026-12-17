@@ -16,8 +16,10 @@ def usb_status(device, sys_root='/sys'):
 def usb_title(speed, *, expected_mbps=None):
     if speed is None:
         return 'USB 待检测', '#ff6666'
-    if speed == 480 and expected_mbps == 480:
-        return 'USB 2.0 · 480 Mbps', '#8af0ba'
+    if expected_mbps == 480:
+        if speed == 480:
+            return 'USB 2.0 · 480 Mbps', '#8af0ba'
+        return '需要 USB 2.0 · 实际 %g Mbps' % speed, '#ff4444'
     if speed < 5000:
         return 'USB 2.0 · %g Mbps' % speed, '#ff4444'
     return 'USB 3 · %g Gbps' % (speed/1000), '#8af0ba'

@@ -64,7 +64,8 @@ class CameraPane(tk.Frame):
 
     def update_usb(self, speed, delayed=False):
         text, colour = usb_title(speed, expected_mbps=self.expected_mbps)
-        if delayed and speed is not None and speed >= 5000:
+        if delayed and speed is not None and (
+                speed == 480 if self.expected_mbps == 480 else speed >= 5000):
             text, colour = '预览有延迟', '#ffbf66'
         if self.shown_usb != (text, colour):
             self.title.configure(text=self.title_text+'  ·  '+text, fg=colour)

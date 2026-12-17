@@ -4,14 +4,25 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from camera_preview import CameraPane
 import camera_usb
 import teleop
 import wired_client
 
 
 class ProfileTests(unittest.TestCase):
+    def test_preview_delay_shown_on_expected_speed_only(self):
+        for expected, speed, delay in [(480, 480, True), (480, 5000, False),
+                                       (None, 480, False), (None, 5000, True)]:
+            with self.subTest(expected=expected, speed=speed):
+                pane = Mock(expected_mbps=expected, shown_usb=None, title_text='cam0')
+                CameraPane.update_usb(pane, speed, delayed=True)
+                text, colour = pane.shown_usb
+                self.assertEqual(text == '预览有延迟', delay)
+                self.assertEqual(colour, '#ffbf66' if delay else '#ff4444')
+
     def test_desktop_opt_in(self):
         for cfg, argv, worker in [
             ({}, [], False),
