@@ -430,6 +430,17 @@ for n in range(300):
             self.assertEqual(self.original.read_text(), 'do not alter')
             self.assertEqual(json.loads(self.settings.read_text()), cfg)
 
+    def test_cat_local_probes_only_paired_board(self):
+        self.settings.write_text(json.dumps(dict(enabled=True, source_mode='cat_local')))
+        def query(*args, **kwargs):
+            self.assertEqual(args[0], '-c')
+            self.assertIn('probe_local_ring',args[1])
+            return '{"hz":50,"lines":800}'
+        with patch('subprocess.Popen', side_effect=AssertionError('unexpected host feed')):
+            self.assertEqual(joystick.probe(self.home, board=SimpleNamespace(py=query))['hz'], 50)
+            with self.assertRaisesRegex(RuntimeError, 'RK3588'):
+                joystick.probe(self.home)
+
     def test_real_base_feed_private_probe(self):
         result = self.feed('valid', timeout=4)
         self.assertTrue(40 <= result['hz'] <= 60)

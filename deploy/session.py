@@ -522,9 +522,9 @@ class Session:
                 self.log(result['time_message'])
                 (self.results if result['time_ready'] else warnings).append(result['time_message'])
         if plan.get('base') and not self.rebind:
-            self.log('通过隔离的 ARM 读取器检查手柄流和 50 Hz 样本')
+            self.log('按当前手柄采集来源检查数据流和 50 Hz 样本')
             try:
-                report=joystick.probe(self.home)
+                report=joystick.probe(self.home, board=self.board)
                 self.results.append('底盘手柄实测 %.1f Hz，收到 %d 条有效样本'%(report['hz'],report['lines']))
             except RuntimeError as exc:
                 if plan.get('pair_joystick'):

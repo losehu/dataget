@@ -271,6 +271,14 @@ def preview_listener(listener, key, nonce, cameras, cfg, profile, rate, stopped,
                 stopped.wait(.05)
 
 
+def base_status_packet(key, nonce, status):
+    body = json.dumps(status, separators=(',', ':'), allow_nan=False).encode()
+    if not 1 <= len(body) <= 4096:
+        raise ValueError('Invalid local joystick status size')
+    return (struct.pack('!I', len(body)) + body +
+            hmac.digest(key, b'base-status-v1'+nonce+body, 'sha256'))
+
+
 def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=None):
     try:
         cameras=LocalCameras(cameras_cfg)
@@ -284,6 +292,8 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
         cameras.close()
         raise
     stopped=threading.Event();threads=[]
+    base_requested = threading.Event()
+    pending_status = b''
     last_command=time.monotonic()
     def receive_commands():
         nonlocal last_command
@@ -302,7 +312,10 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
                     raise ValueError('Invalid recording command authentication')
                 message=json.loads(body)
                 last_command=time.monotonic()
-                if message['type']!='KEEPALIVE':
+                if message['type']=='KEEPALIVE':
+                    if listener is not None and message.get('base_status_v1') is True:
+                        base_requested.set()
+                else:
                     recorder.command(message)
         except Exception as error:
             if not stopped.is_set():
@@ -348,6 +361,19 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
                     cameras.latest()
                 except CameraNotReady:
                     pass
+                # The split connection has one response writer. Never block
+                # capture health on a slow GUI or queue old joystick statuses.
+                if base_requested.is_set() and not pending_status:
+                    base_requested.clear()
+                    info = recorder.base_status()
+                    if info is not None:
+                        pending_status = base_status_packet(key, nonce, info)
+                if pending_status and select.select([], [conn], [], 0)[1]:
+                    try:
+                        count = conn.send(pending_status, socket.MSG_DONTWAIT)
+                        pending_status = pending_status[count:]
+                    except (BlockingIOError, socket.timeout):
+                        pass
                 stopped.wait(.05)
     except CameraFailure as error:
         # Only write a terminal diagnostic at a packet boundary. In split mode
@@ -355,7 +381,8 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
         closed_reason = str(error)
         if not stopped.is_set() and not shutdown.is_set():
             stopped.set()
-            send_camera_failure(conn, key, error)
+            if not pending_status:  # A partially written frame cannot precede an error header.
+                send_camera_failure(conn, key, error)
         raise
     finally:
         stopped.set()

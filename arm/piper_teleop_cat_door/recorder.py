@@ -19,6 +19,7 @@ except ImportError:
 import numpy as np
 from camera_roles import camera_manifest, stored_image_attributes
 from camera_usb import require_usb3
+from base_quality import inspect_base
 from storage import require_storage
 from link_timing import timing as link_timing
 
@@ -776,30 +777,7 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
                 report['issues'].append('网络时钟映射误差界超过阈值')
         if 'control/gripper_target_saturated' in f:
             report['gripper_target_saturated_samples'] = int(f['control/gripper_target_saturated'][:].sum())
-        if 'base/command' in f:
-            # 底盘手柄指令：缺失帧和超龄帧各算一条 issue（存的是归一化手柄量 u，不是实测速度）。
-            command = np.asarray(f['base/command'][:], dtype=float)
-            present = np.isfinite(command).all(axis=1)
-            report['base_command_frames'] = int(len(command))
-            report['base_command_frames_missing'] = int((~present).sum())
-            stale = 0
-            if 'timing/base_command_monotonic' in f and 'timing/control_monotonic' in f:
-                stamps = np.asarray(f['timing/base_command_monotonic'][:], dtype=float)
-                control = np.asarray(f['timing/control_monotonic'][:], dtype=float)
-                if len(stamps) == len(control):
-                    ages = (control - stamps) * 1000
-                    usable = present & np.isfinite(ages)
-                    if usable.any():
-                        # metrics() 不能见 NaN：状态报告用 allow_nan=False 写盘。
-                        report['base_command_age_ms'] = metrics(ages[usable])
-                    stale = int((usable & (ages > cfg.get('base_command_max_age_s', .3) * 1000)).sum())
-                    report['base_command_frames_stale'] = stale
-            if report['base_command_frames_missing']:
-                report['issues'].append('底盘手柄指令缺失 %d 帧（共 %d 帧）' %
-                                        (report['base_command_frames_missing'], len(command)))
-            if stale:
-                report['issues'].append('底盘手柄指令超龄 %d 帧（阈值 %.0f ms）' %
-                                        (stale, cfg.get('base_command_max_age_s', .3) * 1000))
+        inspect_base(f, cfg, report, n)
         if n and (not np.isfinite(f['action'][:]).all() or not np.isfinite(f['observations/qpos'][:]).all()):
             report['issues'].append('动作/状态有 NaN 或 Inf')
     return report

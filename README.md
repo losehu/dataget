@@ -376,7 +376,16 @@ python3 tools/wifi_link_probe.py --role cat  --seconds 45 --token "$TOKEN" --pre
 python3 tools/wifi_link_probe.py --role host --seconds 45 --token "$TOKEN" --preview
 ```
 
-### 手柄传输诊断
+### RK3588 通过网线直采 X1W 手柄
+
+已配对的 Ghn 使用板端直采。工控机仍提供只读的 50 Hz 归一化手柄指令。板端按本地 CAN 实际下发时刻，选择当时已收到、且来源时间不晚于该动作的手柄样本。主机只接收用于界面显示的低频状态。预览重连不会切换手柄源。启动时手柄服务需要等待工控机开始发布，冷启动实测约 37 秒。
+
+- 主机开门版的 `base_velocity.json` 设置 `source_mode=cat_local`，同时保留 `enabled=true` 和 `require_for_record=true`。板端 `piper_wired_node/config.json` 设置 `base_command_source=cat_local` 和 `base_command_required=true`。未启用时沿用主机转发模式。
+- 两端代码需同时升级。板端需为当前工控机单独配对只读 SSH 密钥，限制来源为板端专用网线地址并绑定原 `x1w_joystick_feed.sh`。核对工控机主机公钥，`~/.config/piper-x1w/ssh_config` 的 `x1w-ipc-feed` 应直接连接工控机，绑定板端有线地址。不要复制主机私钥。仅为已完成直连配对的机组启用 `piper-x1w-local.service`，其运行用户应与视频服务一致。现有一键安装的首次配对仍默认使用主机转发。
+- 文件保留 `base/command` 和 `timing/base_command_monotonic`。新文件根属性 `base_command_reference=timing/action_sent_monotonic`，旧文件沿用 `timing/control_monotonic`。指令缺失、晚于动作或年龄超过 300 ms 均禁止训练导出。过期超过 1 秒或断连时使用 NaN。检查单条文件可运行 `python3 inspect_base_command.py 路径`。
+- 在板端采集目录运行 `python3 -B -c 'from base_local import Reader; print(Reader().status())'` 可查看实时速率、最近两秒的最大到达间隔及延迟。该延迟按滑动窗口内最佳时钟偏移估计。状态只作诊断，不驱动机械臂或底盘。
+
+### 主机转发模式手柄传输诊断
 
 手柄传输异常默认记入主机的 `~/.cache/piper-base-feed/base-timing.jsonl`，单文件上限 2 MiB，保留一份轮转备份。每半秒按异常类型记录次数和最严重的一次。50 Hz 下，间隔或额外延迟达到 60 ms 触发诊断，手柄质检阈值仍默认 300 ms。按异常发生时间对照采集记录，查看以下字段。
 

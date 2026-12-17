@@ -512,6 +512,8 @@ class Episode:
                     except ImportError as error:
                         raise QualityAbort('缺少 Cat 本地 CAN 录制模块，请同步更新') from error
                     self.timeline = outputs.enter_context(CanTimeline())
+                    if self.cfg.get('base_command_source') == 'cat_local':
+                        self.timeline.enable_local_base(f)
                 if self.episode_id is not None:
                     f.attrs['episode_id'] = self.episode_id
                 f.attrs['quality_checked'] = False
@@ -745,6 +747,7 @@ class Episode:
                         ages = f['timing/control_sample_age'][:]
                         max_sample_age = float(ages.max())
                         stale_samples = int((ages > CONTROL_SAMPLE_MAX_AGE).sum())
+                    self.timeline.join_local_base(f)
                     self.timeline.join_host(f)
                 elif (self.cfg.get('recording_host') == 'cat' and not self.diagnostic
                         and not self.discard_requested and 'control/state_times' in f):
@@ -884,7 +887,12 @@ class Episode:
             fields.update(leader_raw='float32', gripper_target_saturated='bool')
         if 'network_rtt_ms' in batch[0]:
             fields.update(network_rtt_ms='float64', network_clock_uncertainty_ms='float64')
-        if 'base_cmd' in batch[0] and self.cfg.get('base_command_control_stream'):
+        if self.timeline is not None and self.timeline.local_base is not None:
+            if self.cfg.get('base_command_control_stream'):
+                rows = np.asarray(self.timeline.base_rows([s['cat_sent'] for s in batch]), dtype=float)
+                self.append_batch(f, 'control/base_cmd', rows[:, :3], 'float32')
+                self.append_batch(f, 'control/base_cmd_t', rows[:, 3], 'float64')
+        elif 'base_cmd' in batch[0] and self.cfg.get('base_command_control_stream'):
             # 默认关闭。开着的时候实测 LubanCat 的 RPC 应答尾部从 max 4.95 ms 涨到 24.78 ms，
             # ARM 的控制周期跟着晚同样多（max 10.77 → 25.15 ms），还会把指令顶过 25 ms 时效
             # 门限导致跟随停止。训练要的是每帧那列 base/command（和图像对齐），不是这个全速流。
@@ -1097,30 +1105,8 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
                 report['issues'].append('网络时钟映射误差界超过阈值')
         if 'control/gripper_target_saturated' in f:
             report['gripper_target_saturated_samples'] = int(f['control/gripper_target_saturated'][:].sum())
-        if 'base/command' in f:
-            # 底盘手柄指令：缺失帧和超龄帧各算一条 issue（存的是归一化手柄量 u，不是实测速度）。
-            command = np.asarray(f['base/command'][:], dtype=float)
-            present = np.isfinite(command).all(axis=1)
-            report['base_command_frames'] = int(len(command))
-            report['base_command_frames_missing'] = int((~present).sum())
-            stale = 0
-            if 'timing/base_command_monotonic' in f and 'timing/control_monotonic' in f:
-                stamps = np.asarray(f['timing/base_command_monotonic'][:], dtype=float)
-                control = np.asarray(f['timing/control_monotonic'][:], dtype=float)
-                if len(stamps) == len(control):
-                    ages = (control - stamps) * 1000
-                    usable = present & np.isfinite(ages)
-                    if usable.any():
-                        # metrics() 不能见 NaN：状态报告用 allow_nan=False 写盘。
-                        report['base_command_age_ms'] = metrics(ages[usable])
-                    stale = int((usable & (ages > cfg.get('base_command_max_age_s', .3) * 1000)).sum())
-                    report['base_command_frames_stale'] = stale
-            if report['base_command_frames_missing']:
-                report['issues'].append('底盘手柄指令缺失 %d 帧（共 %d 帧）' %
-                                        (report['base_command_frames_missing'], len(command)))
-            if stale:
-                report['issues'].append('底盘手柄指令超龄 %d 帧（阈值 %.0f ms）' %
-                                        (stale, cfg.get('base_command_max_age_s', .3) * 1000))
+        from base_quality import inspect_base
+        inspect_base(f, cfg, report, n)
         if n and (not np.isfinite(f['action'][:]).all() or not np.isfinite(f['observations/qpos'][:]).all()):
             report['issues'].append('动作/状态有 NaN 或 Inf')
     return report

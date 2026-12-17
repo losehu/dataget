@@ -70,12 +70,15 @@ class LocalCanEpisode(unittest.TestCase):
             np.testing.assert_allclose(row['state'], [np.pi/180] + [0.]*6)
             self.assertLess(max(ages), 25.)
 
-    def record(self, kind=0x155, fault=None):
+    def record(self, kind=0x155, fault=None, *, local_base=False, control_stream=False):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         cfg = dict(data_root=folder.name, fps=30, control_hz=120, width=32, height=32,
                    max_image_action_skew_ms=20, connection_profile='wifi', camera_backend='synthetic',
                    cameras=[dict(name='cam%d' % n, serial=str(n)) for n in range(3)])
+        if local_base:
+            cfg.update(base_command_source='cat_local', base_command_required=True,
+                       base_command_max_age_s=.3, base_command_control_stream=control_stream)
         cameras = SimpleNamespace(lock=threading.Lock(), counter_snapshot=lambda: {},
                                   buffers={c['name']: [] for c in cfg['cameras']})
         ctrl = Samples(profile='wifi', cfg=cfg, local_can=True)
@@ -85,6 +88,9 @@ class LocalCanEpisode(unittest.TestCase):
         # count rather than thread scheduling or a wall-clock sleep.
         with patch.object(threading.Thread, 'start'):
             ep = Episode(cfg, 'offline', cameras, controller=ctrl, episode_id=7)
+        if local_base:
+            # Use a recent, completed time range to replay a real ring offline too.
+            ep.started -= .5
         ctrl.episode = ep
         service = LocalRecorder(cameras, 'wifi')
         service.request, service.samples, service.episode = 'x', ctrl, ep
@@ -165,6 +171,60 @@ class LocalCanEpisode(unittest.TestCase):
         ctrl.request_stop.assert_not_called()
         self.rows, self.feedback, self.stamps, self.payloads = rows, np.array(feedback), stamps, payloads
         return ep
+
+    def test_direct_base_uses_actual_can_time_even_on_late_realign(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream), patch('base_local.Reader') as reader:
+                reader.return_value.samples.side_effect = lambda stamps: [
+                    ((.4, -.2, 0.), t-.001) for t in stamps]
+                ep = self.record(fault='late_local', local_base=True, control_stream=stream)
+                self.assertIsNone(ep.error)
+                self.assertEqual(ep.quality['issues'], [])
+                self.assertEqual(ep.quality['base_command_source'], 'cat_local')
+                self.assertAlmostEqual(ep.quality['base_command_age_ms']['max'], 1., places=3)
+                with h5py.File(ep.path, 'r') as f:
+                    np.testing.assert_allclose(f['base/command'][:], [[.4, -.2, 0.]] * 3)
+                    np.testing.assert_allclose(f['timing/base_command_monotonic'][:],
+                                               f['timing/action_sent_monotonic'][:] - .001)
+                    self.assertTrue((f['timing/base_command_monotonic'][:] >
+                                     f['timing/control_monotonic'][:]).all())
+                    self.assertEqual('control/base_cmd' in f, stream)
+                    if stream:
+                        np.testing.assert_allclose(f['control/base_cmd'][:][:, 0], .4)
+                        np.testing.assert_allclose(f['control/base_cmd_t'][:], f['control/cat_sent'][:] - .001)
+
+    def test_direct_base_never_falls_back_to_host(self):
+        for age in (.319, -.04, float('nan')):
+            with self.subTest(age=age), patch('base_local.Reader') as reader:
+                reader.return_value.samples.side_effect = lambda stamps: [
+                    ((.4, -.2, 0.), t-age) if np.isfinite(age) else ((age, age, age), age)
+                    for t in stamps]
+                ep = self.record(local_base=True)
+                self.assertIsNone(ep.error)
+                self.assertTrue(any('手柄' in issue for issue in ep.quality['issues']))
+                if age > .3:
+                    self.assertEqual(ep.quality['base_command_frames_stale'], 3)
+                if not np.isfinite(age):
+                    self.assertEqual(ep.quality['base_command_frames_missing'], 3)
+
+    def test_required_direct_base_rejects_only_the_start(self):
+        cameras = SimpleNamespace(cfg=dict(base_command_source='cat_local', base_command_required=True))
+        with patch('base_local.Reader') as reader:
+            reader.return_value.status.return_value = dict(fresh=False, state='offline')
+            service = LocalRecorder(cameras, 'wifi')
+            for source in (None, 'cat_local'):
+                request = ('x' if source else 'y') * 32
+                service.command(dict(type='START', request=request, cfg=dict(
+                    base_command_source=source, base_command_required=False)))
+                self.assertTrue(service.status()['start_rejected'])
+                self.assertIsNone(service.episode)
+                for kind in ('SAMPLES','FINISH','DISCARD'):
+                    service.command(dict(type=kind, request=request))
+                self.assertEqual(service.status()['request'], request)
+            reader.return_value.status.return_value = dict(fresh=True, age_ms=8, state='live')
+            self.assertIsNone(service.check_base(dict(base_command_source='cat_local'),False))
+            self.assertTrue(service.base_status()['ready'])
+            service.close()
 
     def test_seal_admits_delayed_host_tail_and_late_local_is_realigned(self):
         for fault in ('seal', 'late_local'):

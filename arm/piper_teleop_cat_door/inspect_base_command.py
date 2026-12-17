@@ -4,12 +4,13 @@
     inspect_base_command.py /mnt/piper_cat/raw/episode_001418.hdf5
 
 存的是归一化手柄量 u=(x,y,yaw)∈[-1,1]（操作员指令），不是实测速度、不是 m/s。
-年龄 = timing/control_monotonic - timing/base_command_monotonic。
+板端直采按 CAN 下发时刻计算指令年龄。旧版按主机控制周期时刻计算。
 """
 import json
 import sys
 
 import numpy as np
+from base_quality import COMMAND_TIME, inspect_base, reference_for
 try:
     import h5py
 except ImportError:
@@ -24,13 +25,23 @@ def main(path):
         print('任务:', f.attrs.get('task'))
         print('帧数: %d   质检 issues: %s' % (frames, quality.get('issues') or '无'))
         print('质检底盘统计:', {k: v for k, v in quality.items() if k.startswith('base_')} or '无')
+        cfg = json.loads(f.attrs.get('config_json', '{}'))
+        check = {'issues': []}
+        inspect_base(f, cfg, check, frames)
+        reference = reference_for(f, cfg)
+        print('手柄指令年龄基准', reference)
+        for error in check['issues']:
+            print(error)
         if 'base/command' not in f:
-            print('这条没有底盘列（采集时 base_velocity.json 未开启）')
-            return 0
+            if not check['issues']:
+                print('这条没有底盘列')
+            return int(bool(check['issues']))
+        if 'base_command_frames_stale' not in check:
+            return 1
         command = np.asarray(f['base/command'][:], dtype=float)
-        stamp = np.asarray(f['timing/base_command_monotonic'][:], dtype=float)
-        control = np.asarray(f['timing/control_monotonic'][:], dtype=float)
-        present = np.isfinite(command).all(axis=1) & np.isfinite(stamp)
+        stamp = np.asarray(f[COMMAND_TIME][:], dtype=float)
+        control = np.asarray(f[reference][:], dtype=float)
+        present = np.isfinite(command).all(axis=1) & np.isfinite(stamp) & np.isfinite(control)
         missing = np.flatnonzero(~present)
         print('\n每帧列 base/command: %d 行（action %d 行），缺失 %d 行' %
               (len(command), frames, len(missing)))
@@ -38,6 +49,8 @@ def main(path):
             print('缺失帧索引:', missing[:20].tolist(), '...' if len(missing) > 20 else '')
             edge = [i for i in missing if i in (0, 1, len(command) - 1, len(command) - 2)]
             print('其中落在首尾两帧的:', edge or '无')
+        if not present.any():
+            return 1
         ages = (control - stamp)[present] * 1000
         print('年龄 ms: 中位 %.1f  p95 %.1f  最大 %.1f' %
               (np.median(ages), np.percentile(ages, 95), ages.max()))
@@ -56,7 +69,7 @@ def main(path):
             if span > 0:
                 print('去重后的真实指令率: %.2f Hz（工控机 50 Hz 网格）' % ((len(unique) - 1) / span))
         print('\n语义:', f.attrs.get('base_command_semantics', '（无属性）')[:120], '…')
-    return 0
+    return int(bool(check['issues']))
 
 
 if __name__ == '__main__':

@@ -251,12 +251,51 @@ def configure_base(current, plan):
     return result
 
 
-def probe(home, timeout=24, *, duration=1.):
+def probe_local_ring(timeout=70., duration=1.):
+    """Check an already provisioned Cat reader without starting a second IPC feed."""
+    import sys
+    sys.path.insert(0, str(Path.home()/layout.NODE))
+    try:
+        from base_local import Reader
+    finally:
+        sys.path.pop(0)
+    reader = Reader()
+    try:
+        first = None
+        until = time.monotonic()+timeout
+        while time.monotonic() < until:
+            data = reader.status()
+            now = time.monotonic()
+            if not data['fresh'] or not 40 <= data['hz'] <= 60:
+                first = None
+            elif first is None:
+                first = (now, data)
+            elif now-first[0] >= duration:
+                previous = first[1]
+                if (data['lines'] - previous['lines'] >= max(3, 30*duration)
+                        and data['restarts'] == previous['restarts']
+                        and data['rejected'] == previous['rejected']
+                        and data['latency_max_ms'] <= 300):
+                    return dict(hz=data['hz'], lines=data['lines'])
+                first = None
+            time.sleep(.1)
+        raise RuntimeError('RK3588 未收到稳定的本地手柄数据，请检查工控机和直连网线')
+    finally:
+        reader.close()
+
+
+def probe(home, timeout=24, *, duration=1., board=None):
     """Exercise the same SSH, IPC parser and clock mapping as production, in private memory."""
     script=home/layout.DOOR/'base_feed.py'
     cfg=layout.json_at(script.with_name('base_velocity.json'))
     if not cfg.get('enabled'):
         raise RuntimeError('底盘采集配置没有启用')
+    if cfg.get('source_mode') == 'cat_local':
+        if board is None:
+            raise RuntimeError('直采模式需要连接 RK3588 才能检查手柄流')
+        response = board.py('-c', 'import json; from deploy.joystick import probe_local_ring; '
+                            'print(json.dumps(probe_local_ring()))', timeout=78)
+        return json.loads(response)
     with tempfile.TemporaryDirectory(prefix='piper-feed-check-') as d:
         tmp=Path(d)
         status=tmp/'status.json'

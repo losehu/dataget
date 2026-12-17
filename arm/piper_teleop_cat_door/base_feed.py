@@ -382,7 +382,7 @@ def reader_for_app(app=APP):
     """给 control.py 用：没开启 / 配置缺失 / 任何异常都返回 None（= 不记录底盘列）。"""
     try:
         cfg = load_settings(Path(app) / 'base_velocity.json')
-        if not cfg.get('enabled'):
+        if not cfg.get('enabled') or cfg.get('source_mode') == 'cat_local':
             return None
         return Reader(cfg)
     except Exception:                             # noqa: BLE001
@@ -738,6 +738,9 @@ def main():
     if args.selftest:
         return selftest()
     cfg = load_settings(args.settings)
+    if cfg.get('source_mode') == 'cat_local':
+        print('底盘手柄由 RK3588 直采，无需启动主机转发', file=sys.stderr)
+        return 0
     if args.source_command:
         cfg['source_command'] = shlex.split(args.source_command)
     if not cfg.get('enabled') and not args.source_command:

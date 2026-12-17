@@ -30,6 +30,8 @@ class RemoteEpisode:
         self.request=uuid.uuid4().hex;self.started=time.monotonic();self.requested_started=self.started
         self.requested_wall=datetime.datetime.now().astimezone().isoformat()
         self.preparing=True;self.frames=0;self.error=self.path=None;self.quality={'issues':[]}
+        self.start_rejected = False
+        self.cat_base = cfg.get('base_command_source') == 'cat_local'
         self.quality_only=False;self.dropped_samples=0
         self.stop,self.done=threading.Event(),threading.Event()
         self.discard_requested=False;self.abort_reason=None;self.raw=queue.Queue(maxsize=600)
@@ -55,6 +57,10 @@ class RemoteEpisode:
         times={'t','t_send','state_times','leader_times','leader_link_response','base_cmd_t'}
         for name,value in sample.items():
             if name=='_cat_mono_offset':continue
+            # Never mix joystick clocks, even if a cached controller sample
+            # predates a switch to the direct Cat source.
+            if name in ('base_cmd', 'base_cmd_t') and getattr(self, 'cat_base', False):
+                continue
             if name in times:value=np.asarray(value)+offset
             if isinstance(value,np.ndarray):value=value.tolist()
             elif isinstance(value,np.generic):value=value.item()
@@ -254,6 +260,19 @@ class RemoteEpisode:
                 acquisition=self.link.last_status.get('acquisition') or {}
                 status=acquisition.get('record') or {}
                 if status.get('request')==self.request:
+                    # No writer or file exists for a rejected START. Do not
+                    # enter the report/FINISH path or stop a healthy follower.
+                    if (not remote_seen and status.get('start_rejected') is True
+                            and status.get('done') is True and status.get('quality_only') is True
+                            and status.get('error') and status.get('frames') == 0
+                            and not status.get('path') and not status.get('report')):
+                        self.start_rejected = self.quality_only = True
+                        self.preparing = False
+                        self.stop.set()
+                        self.error = str(status['error'])
+                        self.quality = dict(issues=[self.error], quality_only=True,
+                                            quality_checked=False, fatal_error=None)
+                        return
                     remote_seen = True
                     self.preparing = not (status['frames'] or status.get('stopping') or status.get('done'))
                     self.started=self.link.clock.local(status['started']);self.frames=status['frames']

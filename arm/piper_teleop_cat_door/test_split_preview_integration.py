@@ -151,6 +151,58 @@ class PreviewIntegration(unittest.TestCase):
         self.profile['connection_profile'] = 'ethernet'
         self.connect()
 
+    def test_cat_joystick_status_is_opt_in_and_independent_of_preview(self):
+        import base_feed_ui
+
+        live = threading.Event()
+        live.set()
+
+        def report():
+            ok = live.is_set()
+            return dict(type='BASE_STATUS', t=time.monotonic(), ready=ok,
+                        age_ms=5. if ok else None, u=[.2, .3, -.5] if ok else None,
+                        hz=50., latency_ms=1., error=None if ok else '工控机手柄源未连接')
+
+        self.recorder.base_status.side_effect = report
+        viewer = self.connect()
+        self.worker.join(.35)  # At least one regular KEEPALIVE, no subscriber yet.
+        self.recorder.base_status.assert_not_called()
+        cfg = dict(enabled=True, source_mode='cat_local', require_for_record=True)
+        app = NS(window=Mock(), cameras=viewer)
+        with patch.object(base_feed_ui, 'settings', return_value=('unused', cfg)), \
+                patch.object(base_feed_ui.tk, 'Label'), patch.object(base_feed_ui, '_spawn') as spawn:
+            base_feed_ui.start(app)
+            self.addCleanup(base_feed_ui.close, app)
+            spawn.assert_not_called()
+        self.wait_for(lambda: base_feed_ui.record_block_reason(app) is None)
+        base_feed_ui.tick(app)
+        self.assertIn('RK3588', app.base_feed['shown'])
+        self.assertIn('-0.50', app.base_feed['shown'])
+        primary = viewer.socket
+        generation = viewer.preview_generation
+        self.pause_preview.set()
+        viewer.preview_socket.shutdown(socket.SHUT_RDWR)
+        self.wait_for(lambda: viewer.preview_generation > generation)
+        live.clear()
+        self.wait_for(lambda: '工控机手柄源未连接' in (base_feed_ui.record_block_reason(app) or ''))
+        base_feed_ui.tick(app)
+        self.assertNotIn('-0.50', app.base_feed['shown'])
+        live.set()
+        self.wait_for(lambda: base_feed_ui.record_block_reason(app) is None)
+        self.assertFalse(viewer.previews())
+        self.assertIs(viewer.socket, primary)
+        self.assertFalse(viewer.errors)
+        viewer.require_capture_ready()
+        request = dict(type='START', request='a'*32, cfg=base_feed_ui.quality_settings(app))
+        viewer.send_record(request)
+        self.wait_for(lambda: self.recorder.command.called)
+        self.recorder.command.assert_called_once_with(request)
+        self.assertEqual(request['cfg']['base_command_source'], 'cat_local')
+        self.recorder.fail.assert_not_called()
+        self.unplug.set()
+        self.wait_for(lambda: '腕部相机' in str(viewer.errors))
+        self.assertTrue(base_feed_ui.record_block_reason(app))
+
     def test_preview_outage_does_not_interrupt_recording_or_keepalive(self):
         viewer = self.connect()
         before = {name: f['number'] for name, f in viewer.previews().items()}

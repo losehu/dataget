@@ -173,7 +173,8 @@ class FeedSessionTests(unittest.TestCase):
             journal[tag] = 'reverted'
         return {}
 
-    def probe(self, home):
+    def probe(self, home, *, board):
+        self.assertIsNotNone(board)
         self.record('arm', 'probe', str(home))
         if self.probe_error:
             raise RuntimeError('simulated 50 Hz verification failure')

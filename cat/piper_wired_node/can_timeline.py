@@ -41,6 +41,7 @@ class CanTimeline:
         self.raw = {'feedback': [], 'commands': []}
         self.base = array('d')
         self.has_base = None
+        self.local_base = None
         self.last_anchor = None
         self.late = False
 
@@ -54,6 +55,30 @@ class CanTimeline:
 
     def __exit__(self, *args):
         self.close()
+        if self.local_base is not None:
+            self.local_base.close()
+
+    def enable_local_base(self, f):
+        """Keep joystick sampling on the recording side of the CAN feed."""
+        from base_local import Reader
+        self.local_base = Reader()
+        attributes = dict(BASE_COMMAND_ATTRS)
+        attributes['base_command_semantics'] = attributes['base_command_semantics'].replace(
+            'timing/control_monotonic', 'timing/action_sent_monotonic')
+        f.attrs.update(attributes)
+        f.attrs.update(base_command_source='cat_local',
+                       base_command_reference='timing/action_sent_monotonic',
+                       base_command_selection='latest X1W source mapped to Cat and received by local CAN submission')
+
+    def base_rows(self, stamps):
+        # Do not let a missing feed become a motion stop or a zero command.
+        try:
+            values = self.local_base.samples(stamps)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise QualityAbort('读取板端手柄数据失败') from error
+        if len(values) != len(stamps):
+            raise QualityAbort('板端手柄样本数异常')
+        return [(*u, t) for u, t in values]
 
     def close(self):
         if self.sock is not None:
@@ -167,6 +192,11 @@ class CanTimeline:
                 continue
             prefix = 'local_can/' + name + '/'
             stamps, ids, packets = zip(*rows)
+            if name == 'commands' and self.local_base is not None:
+                # Keep four scalars in local CAN order. The final frame index
+                # can change when a late CAN batch is realigned at FINISH.
+                for value in self.base_rows(stamps):
+                    self.base.extend(value)
             Episode.append_batch(f, prefix+'monotonic', stamps, 'float64')
             Episode.append_batch(f, prefix+'first_id', ids, 'uint16')
             payload = np.frombuffer(b''.join(packets), dtype='uint8').reshape(len(rows), -1)
@@ -174,6 +204,8 @@ class CanTimeline:
             rows.clear()
 
     def remember_base(self, batch):
+        if self.local_base is not None:
+            return
         # Only four scalars per host cycle. Keep the original opt-in semantics
         # of control/base_cmd, even when ARM metadata arrives after the image.
         for sample in batch:
@@ -188,6 +220,20 @@ class CanTimeline:
                 self.base.extend(sample['base_cmd'])
                 self.base.append(stamp)
 
+    def join_local_base(self, f):
+        if self.local_base is None:
+            return
+        keys = f['local_can/commands/monotonic'][:]
+        sent = f['timing/action_sent_monotonic'][:]
+        rows = np.frombuffer(self.base, dtype=np.float64).reshape(-1, 4)
+        which = np.searchsorted(keys, sent)
+        if (len(keys) != len(rows) or np.any(which >= len(keys))
+                or not np.array_equal(keys[which], sent)):
+            raise QualityAbort('手柄数据与板端实际动作时间不匹配')
+        base = rows[which]
+        Episode.append_batch(f, 'base/command', base[:, :3], 'float32')
+        Episode.append_batch(f, 'timing/base_command_monotonic', base[:, 3], 'float64')
+
     def join_host(self, f):
         """Join only supplemental columns, after FINISH has drained ARM samples."""
         if 'control/cat_sent' not in f:
@@ -199,8 +245,9 @@ class CanTimeline:
         which = np.searchsorted(keys, sent)
         missing = (which >= len(keys)) | (keys[which.clip(max=len(keys)-1)] != sent)
         if missing.any():
-            raise QualityAbort('有 %d 帧找不到同一次下发的主臂和手柄数据，禁止训练导出' %
-                               int(missing.sum()))
+            fields = '主臂和手柄' if self.has_base else '主臂'
+            raise QualityAbort('有 %d 帧找不到同一次下发的%s数据，禁止训练导出' %
+                               (int(missing.sum()), fields))
         # The local command always wins. Reject disagreement instead of
         # silently attaching metadata from a different operation.
         if not np.allclose(f['control/action'][:][which], f['action'][:], atol=1e-6, rtol=0):

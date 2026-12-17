@@ -10,6 +10,7 @@ teleop.py 只调三个函数（和 live_archive_ui 同样的三个位置）：
 feed 只读工控机上的手柄话题，不发任何运动指令。
 """
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -22,6 +23,9 @@ import base_feed
 
 FEED = Path(__file__).resolve().parent / 'base_feed.py'
 BG = '#101827'
+# Four missed recording heartbeats make the display unavailable. This is
+# transport freshness only. Cat checks the actual sample age again at START.
+STATUS_TIMEOUT = 1.
 
 
 def settings(app):
@@ -37,15 +41,23 @@ def start(app):
         path, cfg = settings(app)
         if not cfg.get('enabled'):
             return
+        local = cfg.get('source_mode') == 'cat_local'
+        if local:
+            # Preserve the required recording gate even if a label fails to
+            # initialize. No SSH, shared memory, or host feed in this mode.
+            app.base_feed = dict(cfg=cfg, proc=None, shown=None, cat_local=True)
         bar = tk.Label(app.window, bg=BG, fg='#8ad8ff', font=('Sans', 10), anchor='w')
         bar.pack(side='bottom', fill='x', padx=14, pady=(0, 4))
+        if local:
+            app.base_feed['bar'] = bar
+            tick(app)
+            return
         app.base_feed = dict(bar=bar, proc=None, next_start=0, shown=None, settings=path,
                              cfg=cfg, note=None, reader=base_feed.Reader(cfg),
                              status=base_feed.expand(cfg.get('status_path') or base_feed.STATUS))
         _spawn(app)
     except Exception as error:                      # noqa: BLE001 - 采集必须照常启动
         print('base feed UI disabled:', error)
-        app.base_feed = None
 
 
 def _spawn(app):
@@ -78,11 +90,40 @@ def status(app):
     state = getattr(app, 'base_feed', None)
     if not state:
         return {}
+    if state.get('cat_local'):
+        viewer = getattr(app, 'cameras', None)
+        update = viewer.base_status() if viewer is not None else None
+        if update:
+            published, report = update
+            if -.01 <= time.monotonic() - published <= STATUS_TIMEOUT:
+                return report
+        return {}
     try:
         data = json.loads(Path(state['status']).read_text())
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _cat_max_age(cfg):
+    limit = cfg.get('max_age_s', .3)
+    if type(limit) not in (int, float) or not math.isfinite(limit) or limit <= 0:
+        raise ValueError('手柄年龄上限异常')
+    return min(.3, limit)
+
+
+def _cat_issue(state, report):
+    if not report:
+        return '底盘手柄状态回传超时，请检查 RK3588 直采服务和连接'
+    if report.get('ready') is not True or report.get('error'):
+        return '底盘手柄直采异常，请检查工控机和直连网线（%s）' % (
+            str(report.get('error') or 'RK3588 尚未收到新指令')[:90])
+    age = report.get('age_ms')
+    if type(age) not in (int, float) or not math.isfinite(age) or age < 0:
+        return '底盘手柄指令时间戳异常'
+    if age > _cat_max_age(state['cfg']) * 1000:
+        return 'RK3588 收到底盘手柄指令超时，指令年龄 %.0f ms' % age
+    return None
 
 
 def quality_settings(app):
@@ -91,8 +132,14 @@ def quality_settings(app):
     control_stream 也从这里带过去：它同时决定 ARM 和 LubanCat 两侧要不要写
     control/base_cmd 这条 120 Hz 流（LubanCat 的 recorder 用的是录制请求里的 cfg）。
     """
+    state = getattr(app, 'base_feed', None)
+    if state and state.get('cat_local'):
+        cfg = state['cfg']
+        return dict(base_command_source='cat_local',
+                    base_command_required=bool(cfg.get('require_for_record', True)),
+                    base_command_max_age_s=_cat_max_age(cfg),
+                    base_command_control_stream=bool(cfg.get('control_stream')))
     try:
-        state = getattr(app, 'base_feed', None)
         if not state:
             return {}
         return {'base_command_max_age_s': float(state['cfg'].get('max_age_s') or .3),
@@ -108,6 +155,13 @@ def record_block_reason(app):
     """
     try:
         state = getattr(app, 'base_feed', None)
+        if state and state.get('cat_local'):
+            report = status(app)
+            if not report or state['cfg'].get('require_for_record', True):
+                reason = _cat_issue(state, report)
+                if reason:
+                    return '未开始录制：' + reason
+            return None
         if not state or not state['cfg'].get('require_for_record'):
             return None
         max_age = float(state['cfg'].get('max_age_s') or .3)
@@ -125,6 +179,8 @@ def record_block_reason(app):
                 '确认工控机链路后再回车。' % (age, max_age))
     except Exception as error:                      # noqa: BLE001
         print('base feed gate error:', error)
+        if state and state.get('cat_local'):
+            return '未开始录制：RK3588 底盘手柄状态异常'
         return None
 
 
@@ -144,6 +200,26 @@ def tick(app):
 def _tick(app):
     state = getattr(app, 'base_feed', None)
     if not state:
+        return
+    if state.get('cat_local'):
+        report = status(app)
+        text = _cat_issue(state, report)
+        color = '#ff7777' if report else '#ffdc8c'
+        if not text:
+            hz = report.get('hz')
+            delay = report.get('latency_ms')
+            values = report.get('u')
+            axes = '—'
+            if (isinstance(values, list) and len(values) == 3 and
+                    all(type(v) in (int, float) and math.isfinite(v) for v in values)):
+                axes = ', '.join('%+.2f' % v for v in values)
+            text = '底盘手柄 · RK3588 直采 %s Hz · 延迟 %s ms · 板端年龄 %.0f ms · u=(%s)' % (
+                '%.1f' % hz if hz is not None else '—',
+                '%.0f' % delay if delay is not None else '—', report['age_ms'], axes)
+            color = '#8ad8ff' if (hz or 0) >= .8 * float(state['cfg'].get('expected_hz') or 50) else '#ffdc8c'
+        if text != state['shown']:
+            state['shown'] = text
+            state['bar'].configure(text=text, fg=color)
         return
     proc = state['proc']
     if time.monotonic() > state['next_start'] and (proc is None or proc.poll() is not None):
@@ -188,7 +264,7 @@ def _values(state):
 
 def close(app):
     state = getattr(app, 'base_feed', None)
-    if not state:
+    if not state or state.get('cat_local'):
         return
     proc = state['proc']
     state['proc'] = None

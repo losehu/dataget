@@ -2,6 +2,7 @@
 from collections import deque
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -140,13 +141,64 @@ class LocalRecorder:
         self.cameras=cameras;self.profile=profile;self.episode=None;self.samples=None
         self.request=None;self.error=None;self.report=None;self.report_path=None
         self.lock=threading.Lock()
+        self.rejected_start = None
+        self.base_reader = None
+        if getattr(cameras, 'cfg', {}).get('base_command_source') == 'cat_local':
+            from base_local import Reader
+            self.base_reader = Reader()
+
+    def base_status(self, limit=.3):
+        """UI diagnostics only. The writer matches the independent local ring."""
+        if self.base_reader is None:
+            return None
+        now = time.monotonic()
+        try:
+            info = self.base_reader.status(now=now, max_age=limit)
+        except (ValueError, OSError, RuntimeError):
+            info = {}
+        ready = info.get('fresh') is True
+        reasons = {'warming': '手柄数据正在预热', 'stale': '手柄指令超龄',
+                   'invalid': '手柄数据无效', 'offline': '工控机手柄源未连接'}
+        return dict(type='BASE_STATUS', t=now, ready=ready,
+                    age_ms=info.get('age_ms'), latency_ms=info.get('latency_ms'),
+                    hz=info.get('hz'), u=info.get('u') if ready else None,
+                    error=None if ready else reasons.get(info.get('state'), '手柄源不可用'))
+
+    def check_base(self, cfg, diagnostic):
+        if diagnostic:
+            return
+        if (cfg.get('base_command_source') == 'cat_local') != (self.base_reader is not None):
+            return '主机与 RK3588 手柄来源设置不一致，请同步两端配置'
+        if self.base_reader is None:
+            return
+        limit = cfg.get('base_command_max_age_s', .3)
+        if type(limit) not in (int, float) or not math.isfinite(limit) or not 0 < limit <= .3:
+            return '手柄指令年龄阈值无效'
+        # A remote request cannot relax a mandatory local gate.
+        required = (self.cameras.cfg.get('base_command_required', True) is not False or
+                    cfg.get('base_command_required') is not False)
+        cfg.update(base_command_required=required, base_command_max_age_s=limit)
+        if required:
+            status = self.base_status(limit)
+            if not status['ready']:
+                return '未开始录制：RK3588 ' + status['error']
+
     def command(self,message):
         kind=message['type']
         with self.lock:
+            if (self.rejected_start and kind in ('SAMPLES', 'FINISH', 'SEAL', 'DISCARD')
+                    and message.get('request') == self.rejected_start['request']):
+                return
             if kind=='START':
                 if self.episode and not self.episode.done.is_set():raise RuntimeError('已有本地录制正在进行')
                 request=message['request'];cfg=dict(message['cfg']);diagnostic=bool(message.get('diagnostic'))
                 if not isinstance(request,str) or len(request)!=32:raise ValueError('Invalid record request')
+                self.rejected_start = None
+                reason = self.check_base(cfg, diagnostic)
+                if reason:
+                    self.rejected_start = dict(request=request, frames=0, done=True, stopping=True,
+                                               start_rejected=True, quality_only=True, error=reason)
+                    return
                 if camera_manifest(cfg)!=camera_manifest(self.cameras.cfg):raise ValueError('Camera identities differ')
                 if any(cfg[k]!=self.cameras.cfg[k] for k in ['width','height','fps']):raise ValueError('Capture mode differs')
                 # START cannot change the negotiated hardware, order, or metadata.
@@ -218,6 +270,8 @@ class LocalRecorder:
                 self.samples.wake_writer()
     def status(self):
         with self.lock:
+            if self.rejected_start:
+                return self.rejected_start.copy()
             episode=self.episode
             if episode is None:return None
             done=episode.done.is_set()
@@ -246,6 +300,8 @@ class LocalRecorder:
                 result.update(local_can=1, sealed_key=episode.sealed_key)
             return result
     def close(self):
+        if self.base_reader is not None:
+            self.base_reader.close()
         if self.episode and not self.episode.done.is_set():
             self.fail('记录控制连接断开，已停止本地录制')
             self.episode.done.wait(5)

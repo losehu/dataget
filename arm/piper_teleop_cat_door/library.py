@@ -400,6 +400,9 @@ class Library:
         return self._commit(dict(old, status='cancelled', error=str(reason)), old)
 
     def pending(self, episode):
+        if (getattr(episode, 'start_rejected', False) is True and not episode.path
+                and not episode.frames and episode.error):
+            return self.cancel(episode.episode_id, episode.error)
         old = self._entry(episode.episode_id)
         if old['status'] not in ('writing', 'pending'):
             raise RuntimeError('不能将已审查条目改回待审')

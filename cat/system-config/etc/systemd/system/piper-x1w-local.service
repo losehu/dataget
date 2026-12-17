@@ -1,0 +1,27 @@
+[Unit]
+Description=Read-only local X1W joystick feed for PiPER recording
+After=network.target
+ConditionPathExists=/home/cat/.config/piper-x1w/ssh_config
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=cat
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B -u /home/cat/piper_wired_node/base_local.py --ssh-config /home/cat/.config/piper-x1w/ssh_config
+Restart=always
+RestartSec=3
+TimeoutStopSec=8
+KillMode=control-group
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/dev/shm
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

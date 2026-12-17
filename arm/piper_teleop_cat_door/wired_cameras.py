@@ -37,6 +37,8 @@ class Cameras:
         self.tx_lock=threading.Lock()
         self.keepalive = self.preview_thread = self.preview_socket = None
         self.split_preview = False
+        self.want_base_status = False
+        self._base_status = None
         self.preview_generation = 0
         self.preview_error = ''
         self._ended = threading.Event()
@@ -105,7 +107,7 @@ class Cameras:
                                                        name='camera-previews', daemon=True)
                 self.preview_thread.start()
                 print('视频已分流，录制控制和相机预览使用独立连接', flush=True)
-                self._read_terminal(link.key)
+                self._read_terminal(link)
             else:
                 self._receive_images(link, self.socket, link.key, compact_preview)
         except Exception as error:
@@ -116,18 +118,44 @@ class Cameras:
             self._shutdown(self.preview_socket)
             self._shutdown(self.socket)
 
-    def _read_terminal(self, key):
-        # In split mode only a signed, fatal camera diagnostic can be sent
-        # downstream on the command socket. EOF is also fatal for this session.
-        length = struct.unpack('!I', self.exact(4))[0]
-        if not 1 <= length <= 4096:
-            raise ValueError('录制控制错误消息长度异常')
-        deadline = time.monotonic()+2
-        body = self.exact(length, deadline=deadline)
-        signature = self.exact(32, deadline=deadline)
-        if not hmac.compare_digest(signature, hmac.digest(key, body, 'sha256')):
-            raise ValueError('录制控制错误消息校验失败')
-        raise RuntimeError(json.loads(body)['error'])
+    def base_status(self):
+        """Subscribe on this recording session only. Never wait for a thumbnail."""
+        self.want_base_status = True
+        if self.closed.is_set() or self._ended.is_set() or self.errors or not self.split_preview:
+            return None
+        return self._base_status
+
+    def _read_terminal(self, link):
+        # Camera failures retain their original wire format. Only a separate,
+        # session-bound signature can authorize a joystick status update.
+        latest = float('-inf')
+        while not self._ended.is_set() and not self.closed.is_set():
+            length = struct.unpack('!I', self.exact(4))[0]
+            if not 1 <= length <= 4096:
+                raise ValueError('录制控制消息长度异常')
+            deadline = time.monotonic()+2
+            body = self.exact(length, deadline=deadline)
+            signature = self.exact(32, deadline=deadline)
+            if self.want_base_status and hmac.compare_digest(
+                    signature, hmac.digest(link.key, b'base-status-v1'+self.nonce+body, 'sha256')):
+                try:
+                    report = json.loads(body)
+                    stamp = report['t']
+                    if report['type'] != 'BASE_STATUS' or not finite_number(stamp) or stamp <= latest:
+                        continue
+                    # Never let a delayed TCP packet look new just because its
+                    # recv() completed now. Cat sample ages stay in Cat time.
+                    local = link.clock.local(stamp)
+                    if not finite_number(local) or local > time.monotonic()+.01:
+                        continue
+                    latest = stamp
+                    self._base_status = (local, report)
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    self._base_status = None
+                continue
+            if not hmac.compare_digest(signature, hmac.digest(link.key, body, 'sha256')):
+                raise ValueError('录制控制消息校验失败')
+            raise RuntimeError(json.loads(body)['error'])
 
     def _preview_loop(self, link):
         cfg = link.cfg
@@ -344,7 +372,10 @@ class Cameras:
     def send_keepalive(self):
         try:
             while not self._ended.wait(.25):
-                self.send_record({'type':'KEEPALIVE'})
+                packet = {'type':'KEEPALIVE'}
+                if self.split_preview and self.want_base_status:
+                    packet['base_status_v1'] = True
+                self.send_record(packet)
         except (RuntimeError,OSError) as error:
             if not self.closed.is_set() and not self._ended.is_set():
                 self.errors['recording_connection'] = str(error) or type(error).__name__

@@ -899,7 +899,10 @@ class App:
                 self.status.set('已取消下一条排队，请先核对上一条。')
             self._clear_next_recording()
         self._report_episode(ep)
-        if entry['status'] != 'pending':
+        if entry['status'] == 'cancelled':
+            self._record_notice('录制失败', '未开始录制')
+            self.status.set(explain(ep.error, self.cfg))
+        elif entry['status'] != 'pending':
             self._record_notice('录制失败', '第 %06d 条文件缺失或未封口，已隔离待核' % entry['id'])
             self.status.set(explain(ep.error, self.cfg) if ep.error else '待核数据不参与训练和自动搬运')
         elif ep.discard_requested:
