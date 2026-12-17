@@ -492,8 +492,13 @@ class Session:
                 from . import extra_links
                 self.results=[]
                 if dedicated_ap80(self.options):
-                    self.log('检查 ARM 的 80 MHz 热点工具 hostapd 和 iw')
-                    self.step('arm', 'wifi-deps', offline_dir=self.options.get('offline_dir') or '')
+                    self.log('检查 ARM 热点工具和 USB 无线网卡')
+                    args = dict(offline_dir=self.options.get('offline_dir') or '')
+                    if self.options.get('wifi_arm'):
+                        args['wifi_arm'] = self.options['wifi_arm']
+                    radios = self.step('arm', 'wifi-deps', **args)
+                    if radios.get('aic_radio'):
+                        self.log('已验证主机 AIC8800D80 网卡，开机和重新插入时会自动初始化')
                 extra_links.configure(self,plan)
             self.log('配置配对密钥、数据挂载与归档权限')
             plan.update(self.step('arm','keys',plan=plan))

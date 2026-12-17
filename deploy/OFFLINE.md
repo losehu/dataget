@@ -13,7 +13,7 @@
 
 - 使用**千兆网线**时，选择直连 Cat 的 ARM 专用网口，确认显示 1000 Mbps。正式部署会自动配置 ARM `192.168.1.1/24`、Cat `192.168.1.3/24`，原网线重装复用配对。保留 Wi-Fi 上网，勿选带默认路由的网口。三路 DCXIN 也可按[终端部署示例](README.md#ssh-install)使用 `--headless --ethernet enp2s0`，再加 `--offline-dir /media/usb/piper-deps`。替换实际网口名，勿同时传入 `--host` 或 `--direct`。
 - 使用默认的 **USB RNDIS** 时，接通 USB 3 OTG 数据线。首次开通 RNDIS 可选择临时管理网口，或填写 Cat 已有管理地址。
-- 如果还要配对 **80 MHz 独立热点**，制作离线包前先在「添加 WiFi / USB」中选择主机独立热点和 80 MHz。主机会为当前系统单独解析 `hostapd` 和 `iw` 及其依赖，把缺少的 deb 放进 `arm/ap80/`，并在 `arm/manifest.json` 中一起校验。完整安装和「仅升级采集并添加链路」都会在配置热点前检查工具。此步骤只在主机上执行，无需给 Cat 安装 `hostapd`。
+- 如果还要配对 **80 MHz 独立热点**，制作离线包前先在「添加 WiFi / USB」中选择主机独立热点和 80 MHz。主机将缺少的 `hostapd`、`iw` 及其依赖放进 `arm/ap80/`，将缺少的 `usb-modeswitch` 及其依赖单独放进 `arm/ap80/aic/`。两组文件均由 `arm/manifest.json` 校验。完整安装和「仅升级采集并添加链路」都会在配置热点前检查工具。仅当主机检测到 AIC8800D80 无线网卡且缺少 `/usr/sbin/usb_modeswitch` 时才安装后一组。该工具用于切换 USB 工作模式，主机仍需安装与内核匹配的无线驱动。
 
 Debian 11 请先接上 DCXIN。若厂商镜像没有 Bullseye 的 arm64 基础包索引，请在联网 ARM 的部署助手中制作离线包。助手代取签名索引，由 Cat 在临时目录用系统 Debian 密钥环验证，不改系统软件源。单独在离线 Cat 上执行下文的 `plan` 仍需要本机索引。
 
@@ -102,7 +102,7 @@ sudo /usr/bin/python3 -m deploy.deps bootstrap --role arm \
 /usr/bin/python3 -m deploy.deps plan --role arm --wifi-ap80 --output /media/usb/piper-plan/arm.json
 ```
 
-直接在目标 ARM 上运行 `bundle` 且不传 `--plan` 时，加上 `--wifi-ap80` 即可。首次启动界面的 `bootstrap` 仅安装基础依赖。选择 80 MHz 独立热点后，部署助手会按需安装热点工具。如果主机上两个工具已经齐备，仍可沿用适配本机的旧包。如果缺少工具，且离线包没有对应的 deb，请在目标机重新生成清单和离线包。仅部署有线、使用现有 WiFi 或同卡并发热点时，无需为本项重做离线包。
+直接在目标 ARM 上运行 `bundle` 且不传 `--plan` 时，加上 `--wifi-ap80` 即可。首次启动界面的 `bootstrap` 仅安装基础依赖。选择 80 MHz 独立热点后，部署助手会按需安装热点工具。如果当前网卡所需工具已经齐备，仍可沿用适配本机的旧包。如果缺少工具，且离线包没有对应的 deb，请在目标机重新生成清单和离线包。仅部署有线、使用现有 WiFi 或同卡并发热点时，无需为本项重做离线包。
 
 ## 三、直接调用依赖准备模块
 

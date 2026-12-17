@@ -44,6 +44,7 @@ ARM = ('dnsmasq-base ethtool iw iputils-ping libglib2.0-bin xdg-user-dirs '
        'sshfs fuse3 libusb-1.0-0 libgl1 python3-pip python3-tk python3-pil '
        'python3-pil.imagetk')
 AP80 = ('hostapd', 'iw')
+AIC_SWITCH = 'usb-modeswitch'
 BUILD_PYTHON = ('build-essential tk-dev libbz2-dev liblzma-dev libffi-dev libssl-dev '
                 'libsqlite3-dev libreadline-dev zlib1g-dev libgdbm-dev uuid-dev xz-utils')
 CAT = ('openssh-server netcat-openbsd usb-modeswitch python3-numpy python3-pil python3-msgpack libhdf5-103-1 '
@@ -309,9 +310,12 @@ def plan(role, vendor=None, *, apt_index=None, wifi_ap80=False):
         if wifi_ap80:
             # Extension-only installs skip the base dependency stage, so resolve
             # the AP tools independently against the original ARM inventory.
-            output = run(*APT, '--print-uris', '--download-only', '-o', 'Debug::NoLocking=1',
-                         '-o', 'Dir::Cache::archives=' + cache, 'install', *AP80, capture=True)
-            spec['ap80'] = apt_downloads(output)
+            # Each offline .deb is an explicit apt target. Resolve the AIC
+            # tool separately so other radios also skip its dependencies.
+            for key, tools in (('ap80', AP80), ('ap80_aic', (AIC_SWITCH,))):
+                output = run(*APT, '--print-uris', '--download-only', '-o', 'Debug::NoLocking=1',
+                             '-o', 'Dir::Cache::archives=' + cache, 'install', *tools, capture=True)
+                spec[key] = apt_downloads(output)
     return spec
 
 
@@ -401,6 +405,9 @@ def bundle(spec, offline_dir, vendor=None):
             # optional packages separate but covered by the same file hashes.
             (folder / 'ap80').mkdir()
             _download_debs(spec['ap80'], folder / 'ap80')
+            if spec.get('ap80_aic'):
+                (folder / 'ap80/aic').mkdir()
+                _download_debs(spec['ap80_aic'], folder / 'ap80/aic')
         assets(dict(spec['target'], packages=spec['packages']), folder)
         manifest = dict(target=spec['target'], packages=spec['packages'], files=inventory(folder),
                         requirements=digest(REQUIREMENTS) if role == 'arm' else None)
@@ -444,10 +451,13 @@ def install_packages(names, files, offline, **kwargs):
     run(*args, 'install', *apt_targets(names, files), **kwargs)
 
 
-def ensure_ap80(offline_dir):
+def ensure_ap80(offline_dir, *, aic=False):
     """Install only absent AP tools, before releasing the host's Wi-Fi uplink."""
     def missing():
-        return [name for name in AP80 if not os.access('/usr/sbin/' + name, os.X_OK)]
+        tools = [name for name in AP80 if not os.access('/usr/sbin/' + name, os.X_OK)]
+        if aic and not os.access('/usr/sbin/usb_modeswitch', os.X_OK):
+            tools.append(AIC_SWITCH)
+        return tools
 
     names = missing()
     if not names:
@@ -457,9 +467,17 @@ def ensure_ap80(offline_dir):
     if offline_dir:
         folder = absolute(offline_dir) / 'arm'
         verify_bundle(folder, target)
-        optional = folder / 'ap80'
-        if not optional.is_dir() or not (files := debs(optional)):
-            raise RuntimeError('缺少 ' + '、'.join(names) + '，请勾选 80 MHz 独立热点并重新制作离线包')
+        groups = []
+        if any(name in AP80 for name in names):
+            groups.append(folder / 'ap80')
+        if AIC_SWITCH in names:
+            groups.append(folder / 'ap80/aic')
+        for optional in groups:
+            if not optional.is_dir() or not (archives := debs(optional)):
+                raise RuntimeError('缺少 ' + '、'.join(names) + '，请勾选 80 MHz 独立热点并重新制作离线包')
+            files.extend(archives)
+        # The two plans can share a dependency.
+        files = list({p.name: p for p in files}.values())
     else:
         run('apt-get', 'update', capture=True, timeout=900)
     # This step runs inside deploy.node, whose stdout is a single JSON response.

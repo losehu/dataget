@@ -53,6 +53,7 @@ class Dependencies(unittest.TestCase):
         self.assertNotIn('linux-headers-' + CAT['kernel'], deps.packages(DCXIN))
         self.assertNotIn('hostapd', arm)
         self.assertNotIn('hostapd', cat)
+        self.assertNotIn('usb-modeswitch', arm)
 
     def test_ap80_tools_only_missing_on_arm(self):
         with patch.object(deps.os, 'access', return_value=True):
@@ -71,16 +72,36 @@ class Dependencies(unittest.TestCase):
         with self.assertRaises(ValueError):
             deps.plan('cat', wifi_ap80=True)
 
+    def test_only_aic_checks_and_installs_mode_switch_tool(self):
+        def available(path, mode):
+            return path != '/usr/sbin/usb_modeswitch' or self.run.called
+
+        with patch.object(deps.os, 'access', side_effect=available) as access, \
+                patch.object(deps, 'machine', return_value=ARM):
+            deps.ensure_ap80('')
+            self.run.assert_not_called()
+            self.assertEqual(access.call_count, 2)
+            deps.ensure_ap80('', aic=True)
+            self.assertEqual(self.run.call_args.args[-2:], ('install', 'usb-modeswitch'))
+            deps.ensure_ap80('/unused/old/bundle', aic=True)
+            self.assertEqual(self.run.call_count, 2)
+
     def test_ap80_bundle_for_extension_only_and_regular_bootstrap(self):
         self.mock(deps.shutil, 'which').return_value = '/usr/bin/python3.10'
         def apt(*cmd, **kwargs):
             if 'hostapd' in cmd and '--print-uris' in cmd:
                 self.assertIn('iw', cmd)
+                self.assertNotIn('usb-modeswitch', cmd)
                 return "'https://mirror.invalid/hostapd.deb' hostapd_1_amd64.deb 3 MD5Sum:no"
+            if 'usb-modeswitch' in cmd and '--print-uris' in cmd:
+                return ("'https://mirror.invalid/switch.deb' usb-modeswitch_1_amd64.deb 3 MD5Sum:no\n"
+                        "'https://mirror.invalid/data.deb' usb-modeswitch-data_1_all.deb 3 MD5Sum:no")
             if cmd[0] == 'apt-cache':
-                return 'Package: hostapd\nArchitecture: amd64\nVersion: 1\nSHA256: ' + 'a' * 64
+                return '\n\n'.join(f'Package: {pkg}\nArchitecture: {arch}\nVersion: 1\nSHA256: ' + 'a'*64
+                                    for pkg, arch in [('hostapd', 'amd64'), ('usb-modeswitch', 'amd64'),
+                                                      ('usb-modeswitch-data', 'all')])
             if cmd[0] == 'dpkg-deb':
-                return 'hostapd'
+                return cmd[2].name.split('_')[0]
             return ''
 
         self.run.side_effect = apt
@@ -94,17 +115,33 @@ class Dependencies(unittest.TestCase):
             deps.main(['bundle','--role','arm','--plan',str(plan),'--offline-dir',str(self.tmp)])
             payload = self.tmp/'arm/ap80/hostapd_1_amd64.deb'
             self.assertTrue(payload.is_file())
+            switch = (self.tmp/'arm/ap80/aic/usb-modeswitch_1_amd64.deb').resolve()
+            data = switch.parent/'usb-modeswitch-data_1_all.deb'
+            self.assertTrue(switch.is_file() and data.is_file())
             self.run.reset_mock()
             with patch.object(deps.os, 'geteuid', return_value=0):
                 deps.main(['bootstrap','--role','arm','--offline-dir',str(self.tmp),'--offline'])
             self.assertFalse(any('hostapd' in str(c.args) for c in self.run.call_args_list))
+            self.assertFalse(any('usb-modeswitch' in str(c.args) for c in self.run.call_args_list))
             self.run.reset_mock()
             with patch.object(deps.os, 'access', side_effect=[False, True, True, True]):
                 deps.ensure_ap80(self.tmp)
             apt_cmd = self.run.call_args.args
             self.assertIn('Dir::Etc::sourcelist=/dev/null', apt_cmd)
             self.assertIn(payload.resolve(), apt_cmd)
+            self.assertNotIn(switch, apt_cmd)
+            self.assertNotIn(data, apt_cmd)
             self.assertFalse(any('update' in c.args for c in self.run.call_args_list))
+            for missing_base in (False, True):
+                self.run.reset_mock()
+                with patch.object(deps.os, 'access', side_effect=[not missing_base, True, False] + [True]*3):
+                    deps.ensure_ap80(self.tmp, aic=True)
+                apt_cmd = self.run.call_args.args
+                self.assertEqual(payload.resolve() in apt_cmd, missing_base)
+                self.assertIn(switch, apt_cmd)
+                self.assertIn(data, apt_cmd)
+                self.assertIn('Dir::Etc::sourcelist=/dev/null', apt_cmd)
+                self.assertFalse(any('update' in c.args for c in self.run.call_args_list))
             self.run.reset_mock()
             payload.write_bytes(b'changed')
             with patch.object(deps.os, 'access', return_value=False), self.assertRaisesRegex(ValueError,'changed'):
@@ -122,6 +159,9 @@ class Dependencies(unittest.TestCase):
             self.run.reset_mock()
             with patch.object(deps.os, 'access', return_value=False), self.assertRaisesRegex(RuntimeError, '80 MHz'):
                 deps.ensure_ap80(self.tmp)
+            with patch.object(deps.os, 'access', side_effect=[True, True, False]), \
+                    self.assertRaisesRegex(RuntimeError, 'usb-modeswitch'):
+                deps.ensure_ap80(self.tmp, aic=True)
             self.run.assert_not_called()
 
     def test_bullseye_plan_and_bundle_use_cat_runtime_without_ubuntu_binaries(self):

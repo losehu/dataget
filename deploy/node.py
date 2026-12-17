@@ -661,9 +661,9 @@ def execute(req):
     if action.startswith('wifi-') or action=='extend-links':
         from . import extra_links, wifi
         if action=='wifi-deps' and role=='arm':
-            from . import deps
-            deps.ensure_ap80(req.get('offline_dir') or '')
-            return dict(ready=True)
+            from . import radio_setup
+            name = radio_setup.prepare(state, run, req.get('offline_dir') or '', req.get('wifi_arm', ''))
+            return dict(ready=True, aic_radio=name)
         if action=='wifi-scan':
             return extra_links.radio_scan(role)
         if action=='wifi-driver' and role=='cat':
