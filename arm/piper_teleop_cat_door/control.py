@@ -272,7 +272,8 @@ def validate_leader_binding(cfg):
 
 
 class Controller:
-    def __init__(self, cfg, leader, follower, cameras):
+    def __init__(self, cfg, leader, follower, cameras, *, owner=None):
+        self.owner = owner
         self.cfg, self.leader, self.follower, self.cameras = dict(cfg), leader, follower, cameras
         validate_leader_binding(self.cfg)
         joint_speed_limits(cfg)
@@ -300,7 +301,7 @@ class Controller:
         ctx = mp.get_context('spawn')
         self.stop, self.armed, self.closed = ctx.Event(), ctx.Event(), ctx.Event()
         self.heartbeat = ctx.Value('d', time.monotonic(), lock=False)
-        self.ui_heartbeat = ctx.Value('d', time.monotonic(), lock=False)
+        self.ui_heartbeat = ctx.Value('d', owner.heartbeat() if owner else time.monotonic(), lock=False)
         self.ready = False
         self.phase = '检查相机、CAN 和机械臂状态…'
         self.initial_gripper_raw = None
@@ -320,6 +321,8 @@ class Controller:
         self.history = collections.deque(maxlen=500)
         self.lock = threading.Lock()
         self.command_lock = threading.RLock()
+        if owner:
+            owner.assert_live()
         get_link().begin_control(self.heartbeat, self.ui_heartbeat, self.armed, self.stop,
                                  self.stop_async)
         self.guard = ctx.Process(target=watchdog, args=(os.getpid(), self.heartbeat, self.ui_heartbeat,
@@ -423,7 +426,7 @@ class Controller:
                 ep = self.episode
                 samples = getattr(ep, 'raw', None)
                 self.stop_context = dict(source=threading.current_thread().name,
-                                         mono=time.monotonic(), episode=getattr(ep, 'episode_id', None),
+                                         mono=time.monotonic(), episode=self._episode_id(),
                                          queue_depth=samples.qsize() if samples is not None else None)
                 if getattr(self, 'mount_check', None):
                     self.stop_context['mount_check'] = self.mount_check.copy()
@@ -435,6 +438,10 @@ class Controller:
         with self.command_lock:
             pass  # Drain an in-flight batch before the caller sends emergency stop.
 
+    def _episode_id(self):
+        owner = getattr(self, 'owner', None)
+        return owner.episode_id if owner else getattr(self.episode, 'episode_id', None)
+
     def send(self, function, *args, **kwargs):
         with self.command_lock:
             timing = current_cycle()
@@ -442,6 +449,8 @@ class Controller:
                 timing.mark('command_lock_acquired')
             if self.stop.is_set():
                 raise RuntimeError('已停止，取消后续运动指令')
+            if getattr(self, 'owner', None):
+                self.owner.assert_live()
             return function(*args, **kwargs)
 
     def sample_before(self, t):
@@ -964,7 +973,7 @@ class Controller:
                 control_gap = get_link().timing['control_gap'] if isinstance(bus, RemoteBus) else .1
                 while not self.stop.is_set():
                     now = time.monotonic()
-                    cycle = timing.begin(now, getattr(self.episode, 'episode_id', None))
+                    cycle = timing.begin(now, self._episode_id())
                     if now - previous > control_gap:
                         raise RuntimeError('控制循环延迟超过 %.0f ms' % (control_gap*1000))
                     if stream is not None:

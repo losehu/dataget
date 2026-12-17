@@ -204,6 +204,10 @@ class App:
         requested=next(name for name,mode in self.camera_modes.items() if mode['label']==self.mode_label.get())
         if requested==self.mode_name:
             return
+        if self.cfg.get('camera_usb_mbps') == 480 and requested != '1280x720_30':
+            self.mode_label.set(self.camera_modes[self.mode_name]['label'])
+            self.status.set('三路 USB 2.0 共用集线器，当前配置为 1280×720 MJPEG 30 帧。')
+            return
         if self.diagnostic_seconds or not self.idle_for_setup():
             self.mode_label.set(self.camera_modes[self.mode_name]['label'])
             return
@@ -561,7 +565,11 @@ class App:
             self._record_notice(None, '未开始记录')
         self.log('operator_requested_start_follow', preset=selected_preset(self.cfg))
         try:
-            self.control = Controller(self.cfg, self.leader, self.follower, self.cameras)
+            link = get_link()
+            if hasattr(link, 'start_controller'):
+                self.control = link.start_controller(self.cfg)
+            else:
+                self.control = Controller(self.cfg, self.leader, self.follower, self.cameras)
         except Exception as error:
             self.log('follow_start_failed', reason=describe(error), preset=selected_preset(self.cfg))
             self.status.set('未启动：' + explain(error, self.cfg))
@@ -1037,6 +1045,10 @@ class App:
 
 
 def main():
+    if sys.argv[1:2] == ['--control-worker']:
+        from motion_process import serve
+        serve(*map(int, sys.argv[2:]))
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path, default=ROOT / 'config.json')
     parser.add_argument('--check', action='store_true', help='read-only CAN + camera check; firmware queries only, no motion')
@@ -1044,6 +1056,8 @@ def main():
     args = parser.parse_args()
     cfg = json.loads(args.config.read_text())
     if not args.check and not args.diagnostic:
+        from wired_client import use_motion_process
+        use_motion_process()
         ensure_startup_connection(cfg)
     check_interfaces(cfg)
     if args.check:
@@ -1087,7 +1101,7 @@ if __name__ == '__main__':
     except Exception as error:
         import sys
         print(str(error), file=sys.stderr)
-        if '--check' in sys.argv:
+        if '--check' in sys.argv or '--control-worker' in sys.argv:
             sys.exit(1)
         try:
             window = tk.Tk()
@@ -1097,3 +1111,7 @@ if __name__ == '__main__':
         except Exception:
             pass
         sys.exit(1)
+    finally:
+        if '--control-worker' not in sys.argv:
+            from wired_client import reset_link
+            reset_link()

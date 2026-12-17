@@ -37,6 +37,7 @@ class RemoteEpisode:
         history=[]
         if controller is not None:
             with controller.lock:history=list(controller.history)[-120:]
+        self.preroll_t = history[-1]['t'] if history else float('-inf')
         self.history_age=(time.monotonic()-history[-1]['t']) if history else float('inf')
         self.history_span=(history[-1]['t']-history[0]['t']) if len(history)>1 else 0.0
         self.sent_samples=0

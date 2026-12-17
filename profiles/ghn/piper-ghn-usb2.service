@@ -1,0 +1,21 @@
+[Unit]
+Description=Select USB 2.0 for the three Ghn DCXIN camera ports at boot
+After=systemd-udevd.service local-fs.target
+Before=piper-cat-video.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B -u /usr/local/libexec/ghn_camera_usb2.py
+TimeoutStartSec=30s
+RemainAfterExit=yes
+Restart=no
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -113,7 +113,7 @@ def ensure_startup_connection(cfg, force_dialog=False):
         require_storage(cfg)
         Path(cfg['data_root']).stat()
         from wired_client import get_link
-        get_link().require_ready(1)
+        get_link().require_ready(4)
         if not force_dialog:
             return
     except (OSError,RuntimeError):

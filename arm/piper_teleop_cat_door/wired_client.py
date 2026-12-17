@@ -20,6 +20,16 @@ from wired_common import (ClockMap, MAX_CLOCK_UNCERTAINTY,
 
 _instance = None
 _instance_lock = threading.Lock()
+_desktop_process = False
+
+
+def use_motion_process():
+    """Opt the desktop into the process proxy before its first passive HELLO."""
+    global _desktop_process
+    with _instance_lock:
+        if _instance is not None:
+            raise RuntimeError('切换控制进程前必须先释放原连接')
+        _desktop_process = True
 
 
 def send_stop():
@@ -638,7 +648,11 @@ def get_link():
     global _instance
     with _instance_lock:
         if _instance is None:
-            _instance = Link()
+            if _desktop_process:
+                from motion_process import ProcessLink
+                _instance = ProcessLink()
+            else:
+                _instance = Link()
         return _instance
 
 

@@ -16,12 +16,23 @@ def usb_status(device, sys_root='/sys'):
 def usb_title(speed):
     if speed is None:
         return 'USB 待检测', '#ff6666'
+    if speed == 480:
+        return 'USB 2.0 · 480 Mbps', '#8af0ba'
     if speed < 5000:
         return 'USB 2.0 · %g Mbps' % speed, '#ff4444'
     return 'USB 3 · %g Gbps' % (speed/1000), '#8af0ba'
 
 
 def require_usb3(frames, cfg):
+    if cfg.get('camera_usb_mbps') == 480:
+        if (cfg.get('width'), cfg.get('height'), cfg.get('fps')) != (1280, 720, 30):
+            raise RuntimeError('Ghn 的 USB 2.0 相机仅验证了 1280×720 MJPEG 30 fps')
+        for camera in cfg['cameras']:
+            frame = frames.get(camera['name'], {})
+            if (frame.get('usb_speed_mbps') != 480 or camera.get('pixel_format') != 'MJPG'
+                    or frame.get('factory_serial') != camera.get('factory_serial')):
+                raise RuntimeError('相机未以 USB 2.0 连接或身份不符：' + camera['name'])
+        return
     if not cfg.get('require_usb3', False):
         return
     invalid=[]
