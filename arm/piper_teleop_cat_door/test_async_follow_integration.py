@@ -1,0 +1,257 @@
+"""ARM Link ↔ Cat dispatch ↔ recorder using signed packets and two virtual clocks.
+
+Run from the door client with python3 -B -m unittest test_async_follow_integration.
+No sockets, CAN, UI, hardware, child processes, real-time waits or real credentials.
+"""
+from collections import deque
+from contextlib import ExitStack
+import struct
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+
+from cat_side import can_record_feed as feed, wired_node as cat
+import wired_client as arm
+
+
+def target(n, mit):
+    if mit:
+        frames = [(cid, bytes.fromhex('8000000000800800')) for cid in cat.MIT_IDS]
+    else:
+        frames = [(cid, struct.pack('>ii', n, -n)) for cid in range(0x155, 0x158)]
+    return frames + [(0x159, struct.pack('>iHBB', 1000 + n, 500, 1, 0))]
+
+
+class FollowIntegration(unittest.TestCase):
+    def exercise(self, scenario):
+        # One yield gives the board a complete dispatch cycle. Its next select
+        # resumes the sender, so the test can delay delivery without sleeping.
+        self.now, self.offset = 100., 20.
+        self.tx, self.rx = deque(), deque()
+        self.writes, self.records = [], []
+        route = dict(connection_profile='wifi', interface='test', local_ip='192.0.2.2')
+        config = dict(connection_profile='wifi', peer_ip=route['local_ip'], control_port=12345)
+        key, sock = bytes(32), Mock()
+        state = cat.GuardState(cat.mp.get_context('spawn'))
+        signals, processes = Mock(), Mock()
+        processes.get_context.return_value.Process.return_value.is_alive.return_value = False
+
+        def arm_read(*args):
+            if not self.rx:
+                raise BlockingIOError
+            return self.rx.popleft(), self.link.peer
+
+        def arm_select(*args):
+            self.link.closed.set()  # Stop Link.run after draining this batch.
+            return ([self.link.sock] if self.rx else []), [], []
+
+        def cat_read(*args):
+            if not self.tx:
+                raise BlockingIOError
+            return self.tx.popleft(), ('192.0.2.1', 4321), route
+
+        def cat_select(*args):
+            try:
+                next(script)
+            except StopIteration:
+                signals.signal.call_args.args[1]()  # endpoint's own terminate()
+                return [], [], []
+            return ([sock] if self.tx else []), [], []
+
+        def record(packet):
+            self.records.append(feed.decode_packet(packet))
+            return len(packet)
+
+        # Exercise the production serialization and batch filtering in flush().
+        tap = object.__new__(feed.RecorderFeed)
+        tap.peer, tap.batch = NS(send=record, close=lambda: None), []
+        tap.listener, tap.next_accept = None, float('inf')
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            cfg = dict(lock_file=tmp+'/lock', local_events_socket=tmp+'/events',
+                       can_channel='test', control_port=config['control_port'])
+            stack.enter_context(patch.dict(sys.modules, can_record_feed=NS(RecorderFeed=lambda path: tap)))
+            stack.enter_context(patch.multiple(cat,
+                config=lambda: cfg, configured_gripper_limit=lambda: 500,
+                endpoint_profiles=lambda cfg: [route], assert_wired=Mock(), interface_metadata=lambda cfg: {},
+                key_bytes=lambda cfg: key, GuardState=lambda ctx: state, mp=processes,
+                os=Mock(), socket=Mock(), signal=signals, can_socket=Mock(), damping_stop=Mock(),
+                time=NS(monotonic=lambda: self.now+self.offset),
+                raw_time=lambda: self.now+self.offset, clock_pair=lambda: (self.now+self.offset,)*2,
+                endpoint_socket=lambda port: sock, select=NS(select=cat_select), receive_endpoint=cat_read,
+                send_can=lambda bus, frames: self.writes.append(frames),
+                udp_send=lambda sock, data, *args: self.rx.append(data)))
+            stack.enter_context(patch.multiple(arm,
+                config=lambda: config, assert_wired=Mock(), udp_socket=Mock(), request_realtime=Mock(),
+                time=NS(monotonic=lambda: self.now), raw_time=lambda: self.now,
+                clock_pair=lambda: (self.now,)*2, key_bytes=lambda cfg: key,
+                select=NS(select=arm_select), udp_receive=arm_read,
+                udp_send=lambda sock, data, *args: self.tx.append(data)))
+            with patch.object(threading.Thread, 'start'):
+                self.link = arm.Link()
+            script = scenario()
+            stack.enter_context(patch('builtins.print'))
+            cat.main()
+
+    def pump(self):
+        self.link.route_checked = self.now
+        if self.link.actor:
+            self.link.actor[0].value = self.link.actor[1].value = self.now
+        self.link.run()
+        self.link.closed.clear()
+        self.assertIsNone(self.link.error)
+
+    def connect(self):
+        self.pump()  # HELLO, then enough PING/PONG exchanges for the RAW clock fit.
+        for _ in range(6):
+            self.now += .0005
+            yield
+            self.now += .0005
+            self.pump()
+        self.assertTrue(self.link.healthy())
+        self.stop = threading.Event()
+        self.link.actor = (NS(value=self.now), NS(value=self.now), threading.Event(), self.stop)
+        self.link.operation = '1'*32
+        self.link.send('CLAIM', request='2'*32)
+        cid, data = cat.FOLLOW_MODE_FRAME
+        self.link.send('CMD', request='3'*32, frames=[[cid, data.hex()]])
+        yield
+        self.pump()
+        self.assertEqual(self.writes, [[cat.FOLLOW_MODE_FRAME]])
+        self.writes.clear()
+        self.assertTrue(self.link.start_async_follow())
+
+    def test_lost_ack_and_coalesced_burst(self):
+        def scenario():
+            yield from self.connect()
+            first, old, latest = (target(i, mit) for i in range(1, 4))
+            self.assertEqual(self.link.submit_target(first, 'mit' if mit else False), 1)
+            yield
+            initial = [cat.MIT_MODE_FRAME] + first if mit else first
+            self.assertEqual(self.writes, [initial])
+            delayed = list(self.rx)
+            self.rx.clear()
+            self.assertFalse(self.link.drain_targets())
+
+            self.now += 1/120
+            self.assertEqual(self.link.submit_target(old), 2)
+            duplicate = self.tx[-1]
+            self.now += 1/120
+            self.assertEqual(self.link.submit_target(latest, 'mit' if mit else True), 3)
+            self.tx.append(duplicate)
+            yield
+            refresh = cat.MIT_MODE_FRAME if mit else cat.FOLLOW_MODE_FRAME
+            self.assertEqual(self.writes, [initial, [refresh] + latest])
+            self.now += .002
+            self.pump()
+            confirmed = self.link.drain_targets()
+            self.assertEqual([c.seq for c in confirmed], [1, 3])
+            self.assertEqual(len(self.records), 2)
+            for ack, (stamp, kind, payload), frames in zip(confirmed, self.records, (first, latest)):
+                self.assertEqual(ack.sent, stamp)
+                self.assertAlmostEqual(ack.local, stamp-self.offset)
+                self.assertEqual(kind, frames[0][0])
+                self.assertEqual(payload, b''.join(data for _, data in frames))
+            self.rx.extend(delayed)  # Late ACK for #1 must not double-count.
+            self.pump()
+            self.assertFalse(self.link.drain_targets())
+            self.assertFalse(self.stop.is_set())
+
+        for mit in (False, True):
+            with self.subTest(mit=mit):
+                self.exercise(scenario)
+
+    def test_120_virtual_ticks_with_only_every_twelfth_ack_delivered(self):
+        def scenario():
+            yield from self.connect()
+            start = self.now
+            accepted = []
+            for n in range(1, 121):
+                self.now = start + n/120
+                self.assertEqual(self.link.submit_target(target(n, True), 'mit' if n % 12 == 1 else False), n)
+                self.now += .0005
+                yield
+                self.now += .0005
+                if n % 12:
+                    self.rx = deque(p for p in self.rx if arm.decode(p, self.link.key)['type'] != 'ACK')
+                self.pump()
+                accepted.extend(self.link.drain_targets())
+                self.assertEqual(len(accepted), n//12*12)
+            self.assertFalse(self.stop.is_set())
+            self.assertEqual(len(self.writes), 120)
+            self.assertEqual([c.seq for c in accepted], list(range(1, 121)))
+            self.assertEqual([c.sent for c in accepted], [r[0] for r in self.records])
+            self.assertGreater(max(c.rtt_ms for c in accepted), 75)
+
+        self.exercise(scenario)
+
+    def test_clock_resync_ignores_inflight_target_and_recovers_lost_resume_ack(self):
+        def scenario():
+            yield from self.connect()
+            self.link.submit_target(target(1, False))
+            yield
+            self.pump()
+            self.assertEqual([c.seq for c in self.link.drain_targets()], [1])
+
+            # Make the second target look 0.5 ms beyond the normal age gate.
+            self.now += 1/120
+            clock = self.link.clock
+            t, rtt, offset = clock._sample
+            clock._sample = t, rtt, offset + clock.uncertainty + .0015
+            self.link.submit_target(target(2, False))
+            yield
+            self.now += 1/120
+            self.link.submit_target(target(3, False))  # Retry token not yet received.
+            self.pump()
+            self.assertIsNotNone(self.link.clock_recovery)
+            self.assertIsNone(self.link.submit_target(target(4, False)))
+            for _ in range(4):
+                self.now += .0005
+                yield
+                self.now += .0005
+                self.pump()
+            self.assertEqual(self.writes, [target(1, False)])
+            self.assertEqual(self.link.submit_target(target(5, False)), 4)
+            yield
+            self.rx.clear()
+            self.now += 1/120
+            self.assertEqual(self.link.submit_target(target(6, False)), 5)
+            yield
+            self.pump()
+            self.assertIsNone(self.link.clock_recovery)
+            self.assertFalse(self.stop.is_set())
+            self.assertEqual(self.writes, [target(n, False) for n in (1, 5, 6)])
+            self.assertEqual([c.seq for c in self.link.drain_targets()], [4, 5])
+
+        self.exercise(scenario)
+
+    def test_expired_target_and_stop_in_same_batch_as_new_target(self):
+        def scenario():
+            yield from self.connect()
+            first = target(1, False)
+            self.link.submit_target(first)
+            yield
+            self.pump()
+            self.assertEqual([c.seq for c in self.link.drain_targets()], [1])
+            self.link.submit_target(target(2, False))
+            self.now += .070  # Outside the WiFi command age, inside the loss budget.
+            yield
+            self.pump()
+            self.assertFalse(self.link.drain_targets())
+            self.assertFalse(self.stop.is_set())
+            self.now += .025
+            self.link.submit_target(target(3, False))
+            self.link.send('STOP', request='4'*32)
+            yield
+            self.pump()
+            self.assertTrue(self.stop.is_set())
+            self.assertEqual(self.writes, [first])
+            self.assertEqual(len(self.records), 1)
+
+        self.exercise(scenario)
+
+
+if __name__ == '__main__':
+    unittest.main()

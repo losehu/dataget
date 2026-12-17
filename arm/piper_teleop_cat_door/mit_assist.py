@@ -175,6 +175,7 @@ class MitAssist:
         self._prior_checks = []
         self._confirm = None
         self.tau = np.zeros(6)
+        self.stream_tau_bounds = None
         self.vel_f = np.zeros(6)
         self.ref = None           # filtered position target (state)
         self.ref_t = None
@@ -231,6 +232,8 @@ class MitAssist:
             vel = self.vel_f.copy()
         vel = np.clip(vel, -self.vel_max, self.vel_max)
         self.tau = self.tau + np.clip(desired - self.tau, -self.slew*dt, self.slew*dt)
+        if self.stream_tau_bounds is not None:
+            self.tau = np.clip(self.tau, *self.stream_tau_bounds)
         self.prev = (now, np.asarray(target[:6], float).copy())
         self.last = dict(tau=self.tau.copy(), desired=desired, force=force)
         return self.tau.copy(), vel
@@ -270,7 +273,10 @@ class MitAssist:
             for cid, data in frames:
                 transmit(bus, cid, data)
         self.last['sent_tau'] = self.last.pop('encoded_tau')
-        if self.ramp is None and self._confirm is not None:
+        # For streaming, only a receipt for this gain generation may acknowledge
+        # retuning. The control thread holds that callback with its sample.
+        if (self.ramp is None and self._confirm is not None
+                and getattr(bus, 'async_enabled', False) is not True):
             self._confirm()  # queue only, watcher owns file I/O
             self._confirm = None
         return np.r_[sent_pos, grip / 1e6]

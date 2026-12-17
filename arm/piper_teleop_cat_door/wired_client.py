@@ -75,9 +75,99 @@ class FollowClockRecovery:
         self.clock = LinkClock(timing['clock_uncertainty'])
 
 
+TargetReceipt = collections.namedtuple(
+    'TargetReceipt', 'seq sent local rtt_ms uncertainty_ms offset refreshed')
+_Outstanding = collections.namedtuple(
+    '_Outstanding', 'request submitted offset uncertainty_ms refreshed resume')
+
+
+class TargetStream:
+    """One WiFi CLAIM. Only the Cat's record of completed CAN writes advances it.
+
+    Protected by Link.lock. Pending stores metadata, never a command to replay.
+    """
+    def __init__(self, operation):
+        self.operation = operation
+        self.seq = self.confirmed = 0
+        self.last_sent = 0.
+        self.deadline = None
+        self.pending = {}
+        self.ready = collections.deque()
+
+    def check(self, link, now):
+        if not link.actor or link.actor[3].is_set() or self.operation != link.operation:
+            raise RuntimeError('跟随会话已结束')
+        if self.deadline is not None and now >= self.deadline:
+            raise RuntimeError('WiFi 跟随指令确认超时，停止保护')
+        if link.clock_recovery is not None and now >= link.clock_recovery.deadline:
+            raise RuntimeError('跟随重新校时超时，停止保护')
+
+    def acknowledge(self, link, message, arrived):
+        number = message.get('target_seq')
+        if (message.get('operation') != self.operation or type(number) is not int
+                or number <= self.confirmed):
+            return
+        entry = self.pending.get(number)
+        if not entry or message.get('request') != entry.request:
+            return
+        self.check(link, arrived)
+        recovery = link.clock_recovery
+        if message.get('ok') is not True:
+            if message.get('retry') == 'stale_skip':
+                return
+            token = message.get('resume_token')
+            if (message.get('retry') == 'clock_resync' and isinstance(token, str)
+                    and len(token) == 32 and all(c in '0123456789abcdef' for c in token)):
+                if recovery is None:
+                    link.clock_recovery = FollowClockRecovery(token, entry.submitted, link.timing)
+                elif recovery.token != token:
+                    raise RuntimeError('跟随重新校时令牌发生变化')
+                return
+            raise RuntimeError('从臂拒绝指令: ' + (message.get('stop_reason')
+                               or message.get('error') or '未知原因'))
+        tail = message.get('applied')
+        if (not isinstance(tail, list) or not 1 <= len(tail) <= 32
+                or tail[-1] != [number, message.get('sent')]):
+            raise RuntimeError('从臂确认缺少实际下发时间')
+        # Each ACK includes a short rolling log. Recover a lost response, but
+        # never fill gaps with guesses: superseded targets have no CAN stamp.
+        receipts = []
+        prev, stamp = 0, 0.
+        for pair in tail:
+            if (not isinstance(pair, list) or len(pair) != 2 or type(pair[0]) is not int
+                    or not finite_number(pair[1]) or not prev < pair[0] <= number
+                    or pair[1] <= stamp):
+                raise RuntimeError('从臂下发记录顺序异常')
+            prev, stamp = pair
+            if prev <= self.confirmed:
+                continue
+            origin = self.pending.get(prev)
+            if not origin or stamp <= self.last_sent or arrived < origin.submitted:
+                raise RuntimeError('从臂确认与本轮目标不匹配')
+            receipts.append(TargetReceipt(prev, stamp, stamp-origin.offset,
+                                          (arrived-origin.submitted)*1000,
+                                          origin.uncertainty_ms, origin.offset, origin.refreshed))
+        if len(self.ready)+len(receipts) > 64:
+            raise RuntimeError('主机未及时处理跟随确认')
+        if recovery is not None:
+            if entry.resume != recovery.token:
+                raise RuntimeError('跟随重新校时确认不匹配')
+            link.clock = recovery.clock
+            link.clock_recovery = None
+        self.ready.extend(receipts)
+        self.confirmed, self.last_sent = number, stamp
+        # A delayed datagram must not buy another full watchdog window.
+        self.deadline = entry.submitted + link.timing['miss_budget']
+        link.last_follow_ok = entry.submitted
+        link.last_rpc_rtt_ms = receipts[-1].rtt_ms
+        while self.pending and next(iter(self.pending)) <= number:
+            self.pending.pop(next(iter(self.pending)))
+
+
 class Link:
     timing = WIRED_TIMING
     follow_deadline = None
+    stream = None
 
     def __init__(self):
         self.cfg = config()
@@ -117,7 +207,7 @@ class Link:
         self.thread.start()
 
     def send(self, kind, *, clock_map=None, **fields):
-        timing = current_cycle() if kind == 'CMD' else None
+        timing = current_cycle() if kind in ('CMD', 'TARGET') else None
         if timing is not None:
             timing.mark('tx_lock_wait')
         with self.tx_lock:
@@ -142,6 +232,8 @@ class Link:
                 # Existing passive monitors read the original MONOTONIC fields.
                 message.update(offset=clock.data_offset(sent, raw, offset),
                                raw_offset=offset, uncertainty=uncertainty)
+                if kind == 'TARGET':
+                    estimate.update(target_offset=message['offset'], target_uncertainty=uncertainty)
             packet = encode(message, self.key)
             if timing is not None:
                 timing.mark('udp_encoded')
@@ -157,6 +249,64 @@ class Link:
             if timing is not None:
                 timing.mark('udp_sent')
             return sent, estimate
+
+    def start_async_follow(self):
+        """Called only after synchronous claiming, homing and enabling."""
+        with self.lock:
+            if self.cfg.get('connection_profile') != 'wifi':
+                return False
+            meta = self.metadata or {}
+            if meta.get('async_follow_v1') is not True:
+                return False  # older paired boards keep the synchronous protocol
+            if (not self.operation or not self.actor or self.actor[3].is_set()
+                    or self.stream is not None or self.clock_recovery is not None
+                    or meta.get('follow_mode_with_target') is not True
+                    or not self.timing['miss_budget']):
+                raise RuntimeError('WiFi 异步跟随会话尚未就绪')
+            self.stream = TargetStream(self.operation)
+            return True
+
+    def submit_target(self, frames, refresh_mode=False):
+        """Send one new target without waiting for its ACK. Never retransmit it."""
+        fields = dict(frames=[[cid, bytes(data).hex()] for cid, data in frames], follow=True)
+        with self.lock:
+            stream = self.stream
+            if stream is None:
+                raise RuntimeError('尚未启动异步跟随')
+            stream.check(self, time.monotonic())
+            recovery = self.clock_recovery
+            clock = self.clock if recovery is None else recovery.clock
+            if recovery is not None:
+                if clock.uncertainty > self.timing['clock_uncertainty']:
+                    return None
+                fields['resume_token'] = recovery.token
+                refresh_mode = False
+            if refresh_mode:
+                fields['refresh_follow_mode'] = refresh_mode
+            if len(stream.pending) >= 64:
+                raise RuntimeError('WiFi 未确认目标过多，停止保护')
+            request = uuid.uuid4().hex
+            stream.seq += 1
+            cycle = current_cycle()
+            if cycle is not None:
+                cycle.request(request)
+            sent, estimate = self.send('TARGET', request=request, target_seq=stream.seq,
+                                       clock_map=clock, **fields)
+            stream.pending[stream.seq] = _Outstanding(
+                request, sent, estimate['target_offset'], estimate['target_uncertainty']*1000,
+                bool(refresh_mode), fields.get('resume_token'))
+            if stream.deadline is None:
+                stream.deadline = sent + self.timing['miss_budget']
+            return stream.seq
+
+    def drain_targets(self):
+        with self.lock:
+            if self.stream is None:
+                return []
+            self.stream.check(self, time.monotonic())
+            ready = list(self.stream.ready)
+            self.stream.ready.clear()
+            return ready
 
     def require_ready(self, timeout=3):
         with self.lock:
@@ -329,6 +479,8 @@ class Link:
         self.require_ready()
         with self.lock:
             self.operation = uuid.uuid4().hex
+            self.stream = None
+            self.clock_recovery = None
             self.last_follow_ok = float('-inf')
             self.follow_deadline = None
             self._last_stop_reason = None
@@ -353,6 +505,10 @@ class Link:
         while not self.closed.is_set():
             now = time.monotonic()
             try:
+                if self.stream is not None:
+                    with self.lock:
+                        if self.stream is not None and self.actor and not self.actor[3].is_set():
+                            self.stream.check(self, now)
                 if now-hello_at >= .2 and (self.boot is None or now-self.peer_seen.value > self.timing['hello_after']):
                     self.send('HELLO')
                     hello_at = now
@@ -425,6 +581,10 @@ class Link:
                             self.stop_actor('LubanCat 已锁停：' + (message.get('stop_reason') or '未返回详细原因'))
                     elif kind == 'ACK':
                         with self.lock:
+                            if 'target_seq' in message:
+                                if self.stream is not None and self.actor and not self.actor[3].is_set():
+                                    self.stream.acknowledge(self, message, arrived)
+                                continue
                             pending = self.pending.get(message.get('request'))
                             if pending:
                                 pending[1].update(message)
@@ -483,6 +643,9 @@ def get_link():
 
 
 class RemoteBus:
+    async_enabled = False
+    last_target_seq = None
+
     def __init__(self):
         self.receiver = None
         self.last_send_monotonic = None
@@ -514,6 +677,10 @@ class RemoteBus:
         timing = current_cycle() if follow else None
         if timing is not None:
             timing.mark('command_framed_and_link_checked')
+        if follow and self.async_enabled:
+            self.last_send_monotonic = None
+            self.last_target_seq = link.submit_target(frames, refresh_mode)
+            return self.last_target_seq is not None
         fields = {'refresh_follow_mode': refresh_mode} if refresh_mode else {}  # True or 'mit'
         result = link.rpc('CMD', follow=follow, frames=[[cid, bytes(data).hex()] for cid, data in frames],
                           **fields)

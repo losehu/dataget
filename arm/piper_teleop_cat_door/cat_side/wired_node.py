@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """NVIDIA CAN endpoint. Passive until a new operator-authorized control lease."""
+from collections import deque
 import errno
 import fcntl
 import json
@@ -28,6 +29,7 @@ FOLLOW_MODE_FRAME = (0x151, bytes([1, 1, 100, 0xAD, 0, 0, 0, 0]))
 MIT_MODE_FRAME = (0x151, bytes([1, 6, 0, 0xAD, 0, 0, 0, 0]))  # V3 MOVE M
 MIT_IDS = list(range(0x15A, 0x160))
 GUARD_POLL_S = .005
+TARGET_HISTORY = 32  # 267 ms at 120 Hz, including the newest applied packet.
 
 
 def route_timing(route):
@@ -44,6 +46,9 @@ class GuardState:
         self.peer_until = ctx.Value('d', 0, lock=False)
         self.control_until = ctx.Value('d', 0, lock=False)
         self.ui_until = ctx.Value('d', 0, lock=False)
+        # Only successful TARGET writes move this deadline. A live heartbeat
+        # or camera stream must not keep the last joint target alive.
+        self.target_until = ctx.Value('d', math.inf, lock=False)
         self.progress = ctx.Value('d', time.monotonic(), lock=False)
         self.closed = ctx.Event()
 
@@ -79,6 +84,62 @@ class RejectedCommandTime(ValueError):
         self.checked_at = checked_at
         self.lock_started = lock_started
         self.age_at = age_at
+
+
+class LatestTarget:
+    """Single slot for the active CLAIM. Never replay a skipped target."""
+    def __init__(self):
+        self.pending = None
+        self.highest = 0
+        self.first_id = None
+        self.applied = deque(maxlen=TARGET_HISTORY)
+        self.resumed_token = None
+
+    def offer(self, message, received_at, state, recovery, timing, gripper_limit):
+        # The dispatcher already checked the authenticated peer, ingress,
+        # operation, and global sequence. Skipped sequence numbers are normal.
+        number = message['target_seq']
+        if type(number) is not int or not 1 <= number < 2**31:
+            raise ValueError('无效的跟随目标序号')
+        if number <= self.highest:
+            return
+        if (message.get('follow') is not True or not message.get('request')
+                or message.get('clock_domain') != RAW_CLOCK or not timing['miss_budget']):
+            raise ValueError('无效的异步跟随目标')
+        # Reject invalid batches even when a newer packet would overwrite
+        # them. The final chosen packet still goes through apply_command.
+        frames = validate_frames(message['frames'], gripper_limit=gripper_limit)
+        ids = [cid for cid, _ in frames]
+        if ids not in ([0x155, 0x156, 0x157, 0x159], MIT_IDS + [0x159]):
+            raise ValueError('跟随目标必须包含六个关节和夹爪')
+        if self.first_id is not None and self.first_id != ids[0]:
+            raise ValueError('本轮跟随中不能切换从臂运动模式')
+        if not self.highest:
+            with state.lock:
+                if not state.armed.value or state.latched.value:
+                    raise ValueError('从臂未进入跟随准备状态')
+                state.target_until.value = received_at + timing['miss_budget']
+            self.first_id = ids[0]
+        self.highest = number
+        token = message.get('resume_token')
+        if recovery.token is not None:
+            # Before learning of the resync the host may have sent more
+            # targets. They cannot substitute for a fresh post-resync one.
+            if token != recovery.token:
+                return
+        elif token is not None and token != self.resumed_token:
+            return
+        if ids[0] == MIT_IDS[0] and not self.applied and message.get('refresh_follow_mode') != 'mit':
+            raise ValueError('首次 MIT 跟随目标缺少模式切换')
+        self.pending = message, received_at
+
+    def confirm(self, message, reply, resumed):
+        if resumed:
+            self.resumed_token = message['resume_token']
+        self.applied.append((message['target_seq'], reply['sent']))
+        # Re-publish exact CAN timestamps for joining host metadata when an
+        # earlier ACK was lost. These are receipts, never queued commands.
+        reply['applied'] = list(self.applied)
 
 
 def age_inputs(message, mono):
@@ -123,6 +184,15 @@ def apply_command(bus, state, recovery, operation, message, timing=WIRED_TIMING,
     with state.lock:
         at = time.monotonic()
         lease_until = min(state.peer_until.value, state.control_until.value, state.ui_until.value)
+        streaming = message.get('type') == 'TARGET'
+        if streaming:
+            if (not state.armed.value or not timing['miss_budget'] or not follow_target
+                    or ids[-1] != 0x159 or message.get('clock_domain') != RAW_CLOCK):
+                raise ValueError('从臂未准备好接收异步目标')
+            reason = guard_reason(state, at)
+            if reason:
+                raise ValueError(reason)
+            lease_until = min(lease_until, state.target_until.value)
         if not readonly and (operation is None or message.get('operation') != operation
                              or state.latched.value or at > lease_until):
             raise ValueError('Control lease is absent, expired or latched')
@@ -160,6 +230,8 @@ def apply_command(bus, state, recovery, operation, message, timing=WIRED_TIMING,
             frames.insert(0, MIT_MODE_FRAME if refresh_mode == 'mit' else FOLLOW_MODE_FRAME)
         send_can(bus, frames)
         sent_at = time.monotonic()
+        if streaming:
+            state.target_until.value = sent_at + timing['miss_budget']
         if resumed:
             recovery.finish()
         return {'ok': True, 'sent': sent_at}, None, resumed
@@ -183,6 +255,8 @@ def guard_reason(state, now, parent_alive=True):
         return 'endpoint process died'
     if state.latched.value:
         return 'latched stop'
+    if now >= state.target_until.value:
+        return '从臂未及时收到有效跟随目标，停止保护'
     if now > state.peer_until.value:
         return 'Transport peer heartbeat expired'
     if now > state.control_until.value:
@@ -392,6 +466,7 @@ def main():
     last_time_rejection = {}
     last_damping_failure = float('-inf')
     clock_recovery = FollowClockRecovery()
+    targets = LatestTarget()
 
     def terminate(*unused):
         nonlocal running
@@ -417,6 +492,7 @@ def main():
     def trip(force=False, reason='ARM 请求停止'):
         nonlocal last_damping_failure
         failure = None
+        targets.pending = None
         with state.lock:
             record_latch(state, reason)
             if state.armed.value or force:
@@ -446,6 +522,44 @@ def main():
                           'armed': bool(state.armed.value), 'latched': bool(state.latched.value),
                           **timing_log_fields(message, checked_at, received_at, lock_started, age_at)}, allow_nan=False), flush=True)
 
+    def reject(message, address, route, error):
+        if not message:
+            return
+        if message.get('type') in ('CMD', 'TARGET') and state.armed.value:
+            trip(reason=str(error) or type(error).__name__)
+        if message.get('request'):
+            fields = {}
+            if message.get('type') == 'TARGET':
+                fields.update(operation=operation, target_seq=message.get('target_seq'))
+            emit('ACK', address, route=route, request=message['request'], ok=False,
+                 error=str(error), stop_reason=state.stop_reason.value.decode('utf-8', 'replace'), **fields)
+
+    def dispatch_command(message, received_at):
+        streaming = message['type'] == 'TARGET'
+        try:
+            if not streaming and targets.highest and any(cid != 0x4AF for cid, _ in message['frames']):
+                raise ValueError('跟随中禁止混用同步运动指令')
+            reply, rejection, resumed = apply_command(
+                bus, state, clock_recovery, operation, message, link, gripper_limit=gripper_limit)
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            reject(message, subscriber, subscriber_cfg, error)
+            if isinstance(error, RejectedCommandTime):
+                report_time_rejection(message, subscriber_cfg, error.checked_at, str(error),
+                                      received_at, error.lock_started, error.age_at)
+            return
+        if streaming:
+            reply.update(operation=operation, target_seq=message['target_seq'])
+            if reply['ok']:
+                targets.confirm(message, reply, resumed)
+        emit('ACK', request=message.get('request'), **reply)
+        if feed.batch is not None and reply['ok'] and message.get('follow') is True:
+            feed.batch.append((reply['sent'], None, message['frames']))
+        if rejection:
+            report_time_rejection(message, subscriber_cfg, *rejection)
+        if resumed:
+            print(json.dumps({'event': 'follow_clock_resumed', 'sequence': message['seq'],
+                              'pause_ms': round((reply['sent']-clock_recovery.last_started)*1000, 2)}), flush=True)
+
     print(json.dumps({'ready': metadata, 'boot': boot, 'motion': 'passive'}), flush=True)
     readers = [sock, bus, local_sock]
     if can_events is not None:
@@ -455,7 +569,7 @@ def main():
         while running:
             now = time.monotonic()
             state.progress.value = now
-            ready, _, _ = select.select(readers, [], [], .002)
+            ready, _, _ = select.select(readers, [], [], 0 if targets.pending else .002)
             if can_events in ready:
                 check_can_event(can_events, cfg['can_channel'], can_index)
             if local_sock in ready:
@@ -499,12 +613,19 @@ def main():
                     elif 0x251 <= cid <= 0x256 and stamp - high_speed_sent.get(cid, 0.0) >= .009:
                         high_speed_sent[cid] = stamp   # joint current feedback, ~100 Hz each
                         pending.append([cid, data[:length].hex(), stamp])
-            if sock in ready:
+            if sock in ready or targets.pending:
                 for _ in range(64):
                     try:
                         packet, address, arrived_cfg = receive_endpoint(sock, profiles)
                         received_at = time.monotonic()
                     except BlockingIOError:
+                        # Only flush on EAGAIN. The 64-packet fairness limit
+                        # yields to CAN and STOP events, never plays back the
+                        # tail of each chunk of a larger kernel backlog.
+                        if running and targets.pending is not None:
+                            chosen, stamp = targets.pending
+                            targets.pending = None
+                            dispatch_command(chosen, stamp)
                         break
                     except ValueError:
                         continue
@@ -541,16 +662,24 @@ def main():
                                 link = route_timing(arrived_cfg)
                                 client_seq = -1
                                 operation = None
+                                targets = LatestTarget()
                             client_id, subscriber = message['client'], address
                             subscriber_cfg = arrived_cfg
                             subscriber_clock = domain
+                            features = {}
+                            if arrived_cfg.get('connection_profile') == 'wifi' and domain == RAW_CLOCK:
+                                features['async_follow_v1'] = True
                             emit('HELLO', metadata=dict(metadata, interface=arrived_cfg['interface'],
                                  ip=arrived_cfg['local_ip'], connection_profile=arrived_cfg.get('connection_profile','ethernet'),
                                  clock_domain=subscriber_clock, follow_mode_with_target=True, mit_follow=True,
-                                 high_speed_feedback=True))
+                                 high_speed_feedback=True, **features))
                             continue
                         if (arrived_cfg is not subscriber_cfg or address != subscriber or message['client'] != client_id
                                 or message['boot'] != boot or message['seq'] <= client_seq):
+                            continue
+                        if kind == 'TARGET' and (operation is None or operation != message.get('operation')
+                                                 or subscriber_clock != RAW_CLOCK
+                                                 or arrived_cfg.get('connection_profile') != 'wifi'):
                             continue
                         client_seq = message['seq']
                         if message.get('clock_domain') != subscriber_clock:
@@ -577,6 +706,8 @@ def main():
                                 state.peer_until.value = time.monotonic()+link['peer_lease']
                                 state.control_until.value = time.monotonic()+link['control_lease']
                                 state.ui_until.value = time.monotonic()+link['ui_lease']
+                                state.target_until.value = math.inf
+                                targets = LatestTarget()
                                 clock_recovery = FollowClockRecovery(link)
                             emit('ACK', request=message['request'], ok=True)
                         elif kind == 'HB':
@@ -591,26 +722,11 @@ def main():
                             else:
                                 renew_lease(state, clock_recovery, at, message, link)
                         elif kind == 'CMD':
-                            try:
-                                reply, rejection, resumed = apply_command(
-                                    bus, state, clock_recovery, operation, message, link, gripper_limit=gripper_limit)
-                            except RejectedCommandTime as error:
-                                time_failure = (error.checked_at, str(error), received_at, error.lock_started, error.age_at)
-                                raise
-                            emit('ACK', request=message.get('request'), **reply)
-                            if feed.batch is not None and reply['ok'] and message.get('follow') is True:
-                                feed.batch.append((reply['sent'], None, message['frames']))
-                            if rejection:
-                                report_time_rejection(message, arrived_cfg, *rejection)
-                            if resumed:
-                                print(json.dumps({'event': 'follow_clock_resumed', 'sequence': message['seq'],
-                                                  'pause_ms': round((reply['sent']-clock_recovery.last_started)*1000, 2)}), flush=True)
+                            dispatch_command(message, received_at)
+                        elif kind == 'TARGET':
+                            targets.offer(message, received_at, state, clock_recovery, link, gripper_limit)
                     except (ValueError, KeyError, TypeError, OSError) as error:
-                        if message and message.get('type') == 'CMD' and state.armed.value:
-                            trip(reason=str(error) or type(error).__name__)
-                        if message and message.get('request'):
-                            emit('ACK', address, route=arrived_cfg, request=message['request'], ok=False,
-                                 error=str(error), stop_reason=state.stop_reason.value.decode('utf-8', 'replace'))
+                        reject(message, address, arrived_cfg, error)
                         if time_failure is not None:
                             report_time_rejection(message, arrived_cfg, *time_failure)
             now = time.monotonic()

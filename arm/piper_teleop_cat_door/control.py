@@ -63,6 +63,78 @@ def freeze_remote_timing(sample, bus, link):
         sample['cat_sent'] = cat_sent
 
 
+class FollowSamples:
+    """Hold original observations until Cat identifies the actual CAN writes.
+
+    The control thread owns both sides of this buffer. No I/O or callbacks
+    into the controller are performed on the network receive thread.
+    """
+    def __init__(self, initial, mode_at):
+        self.confirmed = initial
+        self.confirmed_tau = np.zeros(6)
+        self.mode_at = mode_at
+        self.pending = {}
+        self.last_seq = 0
+
+    @staticmethod
+    def _bounds(values, step):
+        # Under one-way packet loss ANY unconfirmed target may be the last
+        # CAN write. A direction reversal must be safe from each possibility.
+        if len(values) == 1:
+            return values[0]-step, values[0]+step
+        lo = np.maximum.reduce(values)-step
+        hi = np.minimum.reduce(values)+step
+        if np.any(lo > hi):
+            raise RuntimeError('未确认目标的变化超出单周期限制，停止保护')
+        return lo, hi
+
+    def constrain(self, target, cfg, mit):
+        positions = [self.confirmed]
+        torques = [self.confirmed_tau]
+        for sample, _, tau, _ in self.pending.values():
+            positions.append(sample['action'])
+            if mit is not None:
+                torques.append(tau)
+        if mit is not None:
+            mit.stream_tau_bounds = self._bounds(torques, mit.slew * .03)
+        step = np.r_[joint_speed_limits(cfg), cfg['max_gripper_speed_m_s']] * .03
+        return np.clip(target, *self._bounds(positions, step))
+
+    def stage(self, seq, sample, effort, mit):
+        if seq <= self.last_seq or len(self.pending) >= 64:
+            raise RuntimeError('跟随目标编号或待确认样本数量异常')
+        self.last_seq = seq
+        receipt = mit._confirm if mit is not None and mit.ramp is None else None
+        tau = mit.last['sent_tau'].copy() if mit is not None else None
+        self.pending[seq] = (sample, effort.copy(), tau, receipt)
+
+    def accept(self, controller, receipts):
+        for ack in receipts:
+            if ack.seq not in self.pending:
+                raise RuntimeError('缺少已下发目标对应的主机样本')
+            # Earlier entries not included in the board log were not confirmed.
+            # Never synthesize a control row for them, even on recording stop.
+            while next(iter(self.pending)) < ack.seq:
+                self.pending.pop(next(iter(self.pending)))
+            sample, effort, tau, confirm = self.pending.pop(ack.seq)
+            sample.update(t_send=ack.local, cat_sent=ack.sent, _cat_mono_offset=ack.offset,
+                          network_rtt_ms=ack.rtt_ms, network_clock_uncertainty_ms=ack.uncertainty_ms)
+            self.confirmed = sample['action']
+            if tau is not None:
+                self.confirmed_tau = tau
+            if ack.refreshed:
+                self.mode_at = sample['t']
+            if confirm is not None and controller.mit._confirm is confirm:
+                controller.mit._confirm = None
+                confirm()
+            controller.tracking.record(self.confirmed, ack.local)
+            if controller.telemetry is not None:
+                controller.telemetry.add(sample['t'], self.confirmed, sample['state'], effort,
+                                         tau if tau is not None else np.zeros(6), tau is not None,
+                                         sent_at=ack.local)
+            controller.publish_sample(sample)
+
+
 class HomingFeedbackGuard:
     """Keep startup transients out of progress and zero-settling decisions.
 
@@ -378,6 +450,13 @@ class Controller:
         if not candidates:
             raise RuntimeError('没有图像之前的完整控制样本')
         return candidates[-1]
+
+    def publish_sample(self, sample):
+        with self.lock:
+            self.history.append(sample)
+        ep = self.episode
+        if ep is not None and not ep.stop.is_set():
+            ep.append_raw(sample)
 
     def desired(self):
         q, ts = self.leader.vector(leader=True)
@@ -867,6 +946,10 @@ class Controller:
                                        '或把 config.json 里 mit_assist.enabled 改成 false')
                 if self.mit is not None:
                     self.mit.reset()
+                remote = isinstance(bus, RemoteBus)
+                link = get_link() if remote else None
+                if remote:
+                    bus.async_enabled = link.start_async_follow()
                 self.ready = True
                 self.phase = ('跟随已启动（MIT 助力）· 回车记录，空格保存，Esc 停止' if self.mit is not None
                               else '跟随已启动 · 回车记录，空格保存，Esc 停止')
@@ -874,6 +957,8 @@ class Controller:
                 following_since = previous
                 deadline = previous
                 mode_at = previous - 1 if self.mit is not None else previous   # MIT: send MOVE M at once
+                stream = FollowSamples(command, mode_at) if remote and bus.async_enabled else None
+                planned = command
                 partial_since = None
                 timing = ControlTiming(self.cfg['control_hz'])
                 control_gap = get_link().timing['control_gap'] if isinstance(bus, RemoteBus) else .1
@@ -882,6 +967,10 @@ class Controller:
                     cycle = timing.begin(now, getattr(self.episode, 'episode_id', None))
                     if now - previous > control_gap:
                         raise RuntimeError('控制循环延迟超过 %.0f ms' % (control_gap*1000))
+                    if stream is not None:
+                        stream.accept(self, link.drain_targets())
+                        command, mode_at = stream.confirmed, stream.mode_at
+                        cycle.mark('target_confirmations')
                     require_capture(self.cameras)
                     cycle.mark('camera_health')
                     status, _ = self.follower.status(require_enabled=True)
@@ -925,13 +1014,24 @@ class Controller:
                     if self.mit is not None:
                         self.oscillation.update(now, effort)   # motor chatter -> stop (damping)
                     dt = min(max(now - previous, .0001), .03)
-                    target = command if partial_input else bounded_target(desired, command, dt, self.cfg)
+                    if stream is None:
+                        target = command if partial_input else bounded_target(desired, command, dt, self.cfg)
+                    else:
+                        # Integrate from the last submitted reference at the normal
+                        # rate, but never run further ahead of confirmed CAN than
+                        # the existing maximum one-cycle slew allowance (30 ms).
+                        target = command if partial_input else bounded_target(desired, planned, dt, self.cfg)
+                        target = stream.constrain(target, self.cfg, self.mit)
+                        if (self.mit is not None and mode_at < following_since
+                                and bus.follow_recovering()):
+                            raise RuntimeError('首次 MIT 模式未确认，停止保护')
                     if self.stop.is_set():
                         break
-                    remote = isinstance(bus, RemoteBus)
                     mode_due = now - mode_at > .1 and not (remote and bus.follow_recovering())
                     refresh_mode = mode_due and remote and bus.supports_follow_mode_batch()
                     cycle.mark('target_and_mode')
+                    if stream is not None and mode_due and not refresh_mode:
+                        raise RuntimeError('板端不再支持随目标刷新跟随模式')
                     if mode_due and not refresh_mode:
                         mode = MIT_MODE_FRAME[1] if self.mit is not None else bytes([1, 1, 100, 0xAD, 0, 0, 0, 0])
                         if remote:
@@ -948,18 +1048,8 @@ class Controller:
                                             refresh_mode=refresh_mode)
                     cycle.mark('command_return')
                     if applied is not None:
-                        if refresh_mode:
-                            mode_at = now
-                        command = applied
-                        sent_at = bus.last_send_monotonic if remote else time.monotonic()
-                        self.tracking.record(command, sent_at)
-                        if self.telemetry is not None:
-                            tau = self.mit.last['sent_tau'] if self.mit is not None else np.zeros(6)
-                            self.telemetry.add(now, command, state, effort, tau,
-                                               self.mit is not None, sent_at=sent_at)
-                            cycle.mark('mit_telemetry')
-                        sample = {'t': now, 't_send': sent_at, 'state': state.copy(),
-                                  'action': command.copy(), 'leader': desired.copy(),
+                        sample = {'t': now, 'state': state.copy(),
+                                  'action': applied.copy(), 'leader': desired.copy(),
                                   'state_times': state_times, 'leader_times': leader_times,
                                   'leader_hold': self.leader_holding, 'leader_link_response': link_response,
                                   'leader_raw': last_leader_raw.copy(), 'gripper_saturated': self.gripper_saturated}
@@ -967,14 +1057,24 @@ class Controller:
                             # Every sample carries both keys (NaN when the link is down):
                             # the writer picks its columns from the first sample of a batch.
                             sample['base_cmd'], sample['base_cmd_t'] = base_sample(self.base, now)
-                        if remote:
-                            freeze_remote_timing(sample, bus, get_link())
-                        with self.lock:
-                            self.history.append(sample)
-                        cycle.mark('tracking_and_history')
-                        ep = self.episode
-                        if ep is not None and not ep.stop.is_set():
-                            ep.append_raw(sample)
+                        if stream is not None:
+                            planned = applied
+                            stream.stage(bus.last_target_seq, sample, effort, self.mit)
+                        else:
+                            if refresh_mode:
+                                mode_at = now
+                            command = applied
+                            sent_at = bus.last_send_monotonic if remote else time.monotonic()
+                            self.tracking.record(command, sent_at)
+                            if self.telemetry is not None:
+                                tau = self.mit.last['sent_tau'] if self.mit is not None else np.zeros(6)
+                                self.telemetry.add(now, command, state, effort, tau,
+                                                   self.mit is not None, sent_at=sent_at)
+                                cycle.mark('mit_telemetry')
+                            sample['t_send'] = sent_at
+                            if remote:
+                                freeze_remote_timing(sample, bus, link)
+                            self.publish_sample(sample)
                         cycle.mark('record_sample_enqueue')
                     self.heartbeat.value = time.monotonic()
                     previous = now

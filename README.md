@@ -328,6 +328,16 @@ MIT 参数来自 `mit_assist.json` 和 `mit_assist_filtered.json`，边录边传
 
 在新录制的 HDF5 中检查 `local_can_version=1` 和质检报告的 `local_can`，其中 `host_metadata_matched_frames` 应等于保存帧数。无动作的诊断试录不启用本地订阅。升级和回退都要同步主机、Cat 控制服务和视频服务。停止跟随、退出采集并确认两臂已断电或可靠支撑后才能重启控制服务。旧数据保持原有语义。
 
+### WiFi 异步跟随
+
+两端升级后，开门版通过 WiFi 握手中的 `async_follow_v1` 自动启用。认领、回位和使能仍需逐条确认。正常跟随按配置频率（默认 120 Hz）发送新目标，主机不等待上一拍回执。千兆网线、USB RNDIS 及未声明该能力的旧板端继续走原同步流程。
+
+板端按操作会话和序号筛选目标，每次只把接收队列中最新的有效目标交给 CAN。已覆盖、过期或被拒绝的目标不补发。只有完整写入 CAN 的命令才进入本地动作记录。关节反馈仍来自独立的从臂 CAN 实测。主机按回执中的实际下发时间匹配主臂和手柄数据，最近 32 次写入的回执可以覆盖短时丢包。缺失匹配仍按原标准判为不合格。
+
+主机保留 250 ms 确认时限，板端在异步跟随期间独立检查 250 ms 目标更新时限。心跳不能代替新目标。主机原有 120 ms 链路看门狗、控制循环、界面、两端时效和机械臂反馈保护仍可提前停止跟随。停止后需要操作员重新启动。
+
+在 `arm/piper_teleop_cat_door` 运行 `python3 -m unittest test_async_follow_offline test_async_follow_integration`，在 `cat/piper_wired_node` 运行 `python3 -m unittest test_async_target_offline`。测试使用模拟总线，不驱动机械臂。
+
 ### 手柄传输诊断
 
 手柄传输异常默认记入主机的 `~/.cache/piper-base-feed/base-timing.jsonl`，单文件上限 2 MiB，保留一份轮转备份。每半秒按异常类型记录次数和最严重的一次。50 Hz 下，间隔或额外延迟达到 60 ms 触发诊断，手柄质检阈值仍默认 300 ms。按异常发生时间对照采集记录，查看以下字段。
