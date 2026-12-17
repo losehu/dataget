@@ -1,8 +1,5 @@
-"""Validate mount selection and the first homing frames without opening CAN."""
-import json
+"""Validate fixed right-side mounting and homing without opening CAN."""
 import threading
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 import numpy as np
@@ -12,59 +9,42 @@ from hardware import CanReader, FramesUnavailable
 
 class MountTests(TestCase):
     def setUp(self):
-        folder = TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
         self.cfg = dict(leader='can0', follower='netcan0',
                         adapter_serials={'can0': 'leader-id', 'netcan0': 'follower-id'})
 
-    def setup_file(self, position, adapter='leader-id', filename='leader_mount.json'):
-        (self.root / filename).write_text(json.dumps(
-            dict(adapter_serial=adapter, position=position)))
+    def test_accepts_deployed_adapter_names(self):
+        for channel in ('can0', 'can2', 'piper_leader'):
+            control.validate_leader_binding(dict(self.cfg, leader=channel,
+                adapter_serials={channel: 'local', 'netcan0': 'remote'}))
 
-    def test_defaults_and_pending_are_passive(self):
-        self.assertEqual(control.read_leader_mount(self.root, self.cfg), 0)
-        self.setup_file('right', filename='leader_mount.pending.json')
-        self.assertEqual(control.read_leader_mount(self.root, self.cfg), 0)
-
-    def test_selection(self):
-        for name, code in (('right', 3), ('left', 2), ('upright', 1), ('inverted', 4)):
-            self.setup_file(name)
-            self.assertEqual(control.read_leader_mount(self.root, self.cfg), code)
-
-    def test_bad_configuration_blocks_start(self):
-        for value in (None, 3, True, 'up', '', 'RIGHT'):
-            self.setup_file(value)
-            with self.assertRaises(ValueError):
-                control.read_leader_mount(self.root, self.cfg)
-        self.setup_file('right', adapter='follower-id')
-        with self.assertRaises(ValueError):
-            control.read_leader_mount(self.root, self.cfg)
-        self.setup_file('right')
-        with self.assertRaises(ValueError):
-            control.read_leader_mount(self.root, dict(self.cfg, follower='can0'))
+    def test_invalid_bindings_block_before_control_begins(self):
+        for change in (dict(follower='can0'), dict(leader='netcan0'), dict(leader=''),
+                       dict(adapter_serials=None), dict(adapter_serials={'can0': 'local'}),
+                       dict(adapter_serials={'can0': ' ', 'netcan0': 'remote'}),
+                       dict(adapter_serials={'can0': 'same', 'netcan0': 'same'})):
+            with self.subTest(change=change), patch.object(control, 'get_link') as link:
+                with self.assertRaisesRegex(ValueError, 'CAN'):
+                    control.Controller(dict(self.cfg, **change), None, None, None)
+                link.assert_not_called()
 
     def test_homing_never_sets_installation(self):
-        for mount in (0, 3):
-            c = object.__new__(control.Controller)
-            c.cfg, c.home_plan = self.cfg, None
-            c.leader_mount = mount
-            c.leader, c.follower = Mock(), Mock()
-            c.leader.vector.return_value = c.follower.vector.return_value = (np.zeros(7), np.zeros(4))
-            c.send = Mock()
-            c.pause = Mock(side_effect=InterruptedError)
-            with patch.object(control, 'HomingFeedbackGuard'), self.assertRaises(InterruptedError):
-                c.home_arms('remote', 'local', None)
-            msgs = [call.args[1:] for call in c.send.call_args_list
-                    if call.args[0] is control.transmit and call.args[2] == 0x151]
-            self.assertEqual(msgs, [('local', 0x151, [1,1,5,0,0,0,0,0]),
-                                    ('remote', 0x151, [1,1,5,0,0,0,0,0])])
+        c = object.__new__(control.Controller)
+        c.cfg, c.home_plan = self.cfg, None
+        c.leader, c.follower = Mock(), Mock()
+        c.leader.vector.return_value = c.follower.vector.return_value = (np.zeros(7), np.zeros(4))
+        c.send = Mock()
+        c.pause = Mock(side_effect=InterruptedError)
+        with patch.object(control, 'HomingFeedbackGuard'), self.assertRaises(InterruptedError):
+            c.home_arms('remote', 'local', None)
+        msgs = [call.args[1:] for call in c.send.call_args_list
+                if call.args[0] is control.transmit and call.args[2] == 0x151]
+        self.assertEqual(msgs, [('local', 0x151, [1,1,5,0,0,0,0,0]),
+                                ('remote', 0x151, [1,1,5,0,0,0,0,0])])
 
 
 class MountSequenceTests(TestCase):
     def setUp(self):
         c = self.c = object.__new__(control.Controller)
-        c.leader_mount = 3
         c.cameras = Mock()
         c.send = Mock()
         c.follower = Mock(channel='netcan0')
@@ -90,12 +70,6 @@ class MountSequenceTests(TestCase):
 
     def run_setup(self):
         self.c.prepare_leader_mount('local', self.probe)
-
-    def test_no_mount_does_not_touch_either_arm(self):
-        self.c.leader_mount = 0
-        self.run_setup()
-        self.c.send.assert_not_called()
-        self.c.follower.status.assert_not_called()
 
     def test_only_one_setting_then_wait_for_all_driver_reports(self):
         self.withheld = lambda i, t: i in (0x261, 0x266) and .08 < t < .41
@@ -190,7 +164,7 @@ class BeforeMountTests(TestCase):
         c = self.c = object.__new__(control.Controller)
         c.stop, c.armed, c.heartbeat = threading.Event(), threading.Event(), Mock()
         c.home_cfg, c.cfg = {}, dict(leader='can0')
-        c.leader_mount, c.mount_check = 3, None
+        c.mount_check = None
         c.leader, c.follower = self.reader('can0'), self.reader('netcan0')
         c.cameras, c.send = Mock(), Mock()
         c.home_arms = Mock(side_effect=InterruptedError('reached home'))
@@ -247,15 +221,18 @@ class BeforeMountTests(TestCase):
         self.assertEqual(c.mount_check['netcan0_enabled_seen'],[2])
         c.home_arms.assert_not_called()
 
-    def test_no_installation_keeps_original_start_sequence(self):
+    def test_no_mount_file_or_legacy_value_can_skip_right_side_setup(self):
         c = self.c
-        c.leader_mount = 0
-        self.on_update = lambda: c.follower.frames.update({0x262:(bytes(5)+b'\x40\0\0',self.now)})
-        with self.assertRaisesRegex(InterruptedError,'reached home'):
-            self.prepare()
-        self.assertEqual(self.sent(),[(False,0x150),(True,0x470),(False,0x470)])
-        self.assertIsNone(c.mount_check)
-        self.assertLess(self.now-10,.1)
+        for value in (0, 1, 2, 4):
+            with self.subTest(value=value):
+                c.cfg['leader_mount'] = value
+                c.send.reset_mock()
+                with self.assertRaisesRegex(InterruptedError,'reached home'):
+                    self.prepare()
+                self.assertEqual(self.sent(),[(False,0x150),(True,0x470),(False,0x470),(False,0x151)])
+                self.assertEqual(c.send.call_args.args[-1], [1,1,0,0,0,3,0,0])
+                self.assertEqual(c.mount_check['position'],3)
+                self.assertGreaterEqual(c.mount_check['wait_ms'],500)
 
     def test_cancel_and_heartbeat_fail_before_mount(self):
         c = self.c

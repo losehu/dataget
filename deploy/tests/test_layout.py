@@ -71,6 +71,16 @@ class LayoutTests(unittest.TestCase):
             output[rel] = content, mode
         return output
 
+    def test_legacy_mount_files_are_not_installed(self):
+        stage = self.work / 'stage'
+        door = stage / layout.DOOR
+        door.mkdir(parents=True)
+        for name in ('leader_mount.json', 'leader_mount.pending.json'):
+            self.assertFalse(layout.runtime_source(Path(name)))
+            (door / name).write_text('{"position": "left", "adapter_serial": "old"}')
+        out = list(layout.application('arm', self.plan, self.work / 'home', stage))
+        self.assertFalse(any(p.match('leader_mount*.json') for p, _, _ in out))
+
     def test_both_endpoints_use_selected_hardware(self):
         arm, cat = self.render('arm'), self.render('cat')
         a, c = arm[layout.DOOR + '/config.json'], cat[layout.NODE + '/config.json']

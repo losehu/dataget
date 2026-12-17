@@ -220,6 +220,8 @@ class DoorTests(unittest.TestCase):
             cfg = json.loads((ROOT / 'config.json').read_text())
             cfg.update(data_root=d, storage_host='test', require_usb3=False)
             write_config(path, cfg)
+            (Path(d) / 'leader_mount.json').write_text(json.dumps(
+                dict(adapter_serial=cfg['adapter_serials'][cfg['leader']], position='left')))
             link = NS(healthy=lambda: True, cfg={'connection_profile':'usb_rndis',
                       'local_ip':'local', 'peer_ip':'peer'}, rtts=[.001])
             with patch.object(teleop, 'ROOT', Path(d)), patch.object(teleop, 'Cameras'), \
@@ -229,6 +231,8 @@ class DoorTests(unittest.TestCase):
                     patch.object(teleop, 'Controller') as motion, patch.object(teleop.signal, 'signal'):
                 app = teleop.App(cfg, path)
                 app.window.withdraw()
+                self.assertIn('主臂固定右侧装', app.window.title())
+                motion.assert_not_called()
                 errors = []
                 app.window.report_callback_exception = lambda *args: errors.append(str(args))
                 def until(test, seconds=5):

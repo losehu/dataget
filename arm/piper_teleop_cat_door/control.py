@@ -182,41 +182,32 @@ class TrackingGuard:
             raise RuntimeError('can1 J%d 目标明显超前且 1 秒未有效运动，停止' % (stalled[0]+1))
 
 
-# The optional override is specific to this station and its leader adapter.
-# The V3 installation_pos byte is independent of MOVE J speed and follow preset.
-LEADER_MOUNTS = {'upright': 1, 'left': 2, 'right': 3, 'inverted': 4}
+# Fixed V3 installation_pos for the door collector, independent of the follow preset.
+LEADER_MOUNT_RIGHT = 3
 
 
-def read_leader_mount(root, cfg):
-    path = root / 'leader_mount.json'
-    try:
-        raw = path.read_text()
-    except FileNotFoundError:
-        return 0  # No installation command on an unconfigured station.
-    setup = json.loads(raw)
-    if not isinstance(setup, dict) or set(setup) != {'adapter_serial', 'position'}:
-        raise ValueError('主臂安装配置格式有误，请检查 leader_mount.json')
-    name = setup['position']
-    if not isinstance(name, str) or name not in LEADER_MOUNTS:
-        raise ValueError('主臂安装方向无效，请检查 leader_mount.json')
-    channel = cfg['leader']
-    expected = cfg['adapter_serials'].get(channel)
-    if (not isinstance(expected, str) or not expected or expected != setup['adapter_serial']
-            or channel in ('netcan0', cfg['follower'])
-            or expected == cfg['adapter_serials'].get(cfg['follower'])):
-        raise ValueError('主臂安装方向和当前 USB-CAN 绑定不匹配，请重新核对主臂底座')
-    return LEADER_MOUNTS[name]
+def validate_leader_binding(cfg):
+    """Validate the deployed pair before check_interfaces verifies the live adapters."""
+    leader, follower = cfg.get('leader'), cfg.get('follower')
+    adapters = cfg.get('adapter_serials')
+    if (not isinstance(leader, str) or not leader.strip() or leader == 'netcan0'
+            or follower != 'netcan0' or not isinstance(adapters, dict)):
+        raise ValueError('主从臂 CAN 通道配置异常，请重新核对设备配对')
+    local, remote = adapters.get(leader), adapters.get(follower)
+    if (not all(isinstance(s, str) and s.strip() for s in (local, remote))
+            or local.strip() == remote.strip()):
+        raise ValueError('主从臂 USB-CAN 序列号缺失或重复，请重新核对设备配对')
 
 
 class Controller:
     def __init__(self, cfg, leader, follower, cameras):
         self.cfg, self.leader, self.follower, self.cameras = dict(cfg), leader, follower, cameras
+        validate_leader_binding(self.cfg)
         joint_speed_limits(cfg)
         self.tracking = TrackingGuard(cfg)
         # Choose once, while stopped. The standard preset uses the original
         # position controller; it never instantiates the live MIT gain watcher.
         here = Path(__file__).resolve().parent
-        self.leader_mount = read_leader_mount(here, self.cfg)
         self.mount_check = None
         mit_file, mit_cfg = follow_settings(cfg, here)
         self.cfg['mit_assist'] = mit_cfg
@@ -452,9 +443,7 @@ class Controller:
 
     def prepare_leader_mount(self, leader_bus, probe):
         """Apply the V3 installation preset separately, strictly before enabling."""
-        if not self.leader_mount:
-            return
-        self.phase = '设置主臂安装方向，等待关节反馈稳定 · Esc 取消'
+        self.phase = '设置主臂右侧装，等待关节反馈稳定 · Esc 取消'
 
         def require_disabled(reader):
             _, enabled = reader.status()
@@ -467,13 +456,13 @@ class Controller:
         require_disabled(self.leader)
         # V3/V2_piper_set_installation_pos.py uses zero speed. Do not mix
         # this mode change with a pose target or with the periodic MOVE J.
-        self.send(transmit, leader_bus, 0x151, [1, 1, 0, 0, 0, self.leader_mount, 0, 0])
+        self.send(transmit, leader_bus, 0x151, [1, 1, 0, 0, 0, LEADER_MOUNT_RIGHT, 0, 0])
         start = time.monotonic()
         ids = [0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8] + list(range(0x261, 0x267))
         previous = [start] * len(ids)
         stable = None
         stats = self.mount_check = dict(getattr(self, 'mount_check', None) or {},
-                                        position=self.leader_mount, wait_ms=0, max_gap_ms=0)
+                                        position=LEADER_MOUNT_RIGHT, wait_ms=0, max_gap_ms=0)
         while time.monotonic() - start < 3:
             self.pause(.02)
             probe.check()
@@ -793,11 +782,10 @@ class Controller:
         # Plan + operator confirmation happen before any command: arms untouched, watchdog not armed.
         self.home_plan = self.plan_follower_home(probe) if self.home_cfg.get('enabled') else None
         status, enabled = self.follower.status(allow_estop=True)
-        if self.leader_mount:
-            self.mount_check = dict(position=self.leader_mount, leader_reset_sent=False,
-                                    follower_reset_sent=False, follower_initial_status=status[1],
-                                    follower_initial_enabled=[i for i, on in enumerate(enabled, 1) if on],
-                                    disabled_wait_ms=0)
+        self.mount_check = dict(position=LEADER_MOUNT_RIGHT, leader_reset_sent=False,
+                                follower_reset_sent=False, follower_initial_status=status[1],
+                                follower_initial_enabled=[i for i, on in enumerate(enabled, 1) if on],
+                                disabled_wait_ms=0)
         require_capture(self.cameras)
         self.heartbeat.value = time.monotonic()
         self.armed.set()
@@ -806,12 +794,10 @@ class Controller:
             self.leader.invalidate_leader()
             # Reset is needed after a previous stop; leader mode hides its status.
             self.send(transmit, leader_bus, 0x150, [2, 0, 0, 0, 0, 0, 0, 0])
-            if self.leader_mount:
-                self.mount_check['leader_reset_sent'] = True
+            self.mount_check['leader_reset_sent'] = True
             if status[1] == 1:
                 self.send(transmit, bus, 0x150, [2, 0, 0, 0, 0, 0, 0, 0])
-                if self.leader_mount:
-                    self.mount_check['follower_reset_sent'] = True
+                self.mount_check['follower_reset_sent'] = True
             # The remote send waits for an acknowledgement. Reports queued during
             # that round trip cannot establish the resulting drive state.
             self.wait_setup_feedback(time.monotonic(), probe, self.follower)
@@ -820,11 +806,7 @@ class Controller:
             # Temporarily use ordinary MOVE J on both independent buses.
             self.send(transmit, leader_bus, 0x470, [0xFC, 0, 0, 0, 0, 0, 0, 0])
             role_at = time.monotonic()
-            if self.leader_mount:
-                self.wait_setup_feedback(role_at, probe, self.follower, self.leader, require_disabled=True)
-            else:
-                self.wait_setup_feedback(role_at, probe, self.follower)
-                self.wait_setup_feedback(role_at, probe, self.leader)
+            self.wait_setup_feedback(role_at, probe, self.follower, self.leader, require_disabled=True)
             self.prepare_leader_mount(leader_bus, probe)
             self.home_arms(bus, leader_bus, probe)
             raw, ts = self.restore_leader_after_pose(leader_bus, probe)

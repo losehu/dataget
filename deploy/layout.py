@@ -76,6 +76,8 @@ def configs(role, plan, existing):
 
 def runtime_source(rel):
     """Whitelist only shipped source. No logs, recordings, model, caches or credentials."""
+    if rel.match('leader_mount*.json'):
+        return False
     if any(part.startswith('.') or part in ('__pycache__', 'cat_side', 'logs', 'robot_model')
            for part in rel.parts):
         return False
@@ -111,7 +113,7 @@ def application(role, plan, home, stage):
             if any(s.startswith('.') for s in rel.parts):
                 continue
             target = home / folder / rel
-            if rel.name in ('link.key', 'config.json', 'network.json'):
+            if rel.name in ('link.key', 'config.json', 'network.json') or rel.match('leader_mount*.json'):
                 continue
             if rel.name == 'home_plan.json':
                 continue

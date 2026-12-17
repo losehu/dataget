@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from control import Controller, PassiveSampler, read_leader_mount
+from control import Controller, PassiveSampler, LEADER_MOUNT_RIGHT
 from hardware import Cameras, CanReader, FramesUnavailable, arm_locks, check_interfaces, emergency, transmit, query_firmware, restore_leader_drag
 from recorder import Episode
 from library import Library
@@ -88,14 +88,7 @@ class App:
         self.gc_was_enabled = gc.isenabled()
         gc.disable()
         self.last_idle_gc = time.monotonic()
-        title = 'PiPER 遥操采集 · 开门版 · ARM → LubanCat'
-        try:
-            mount = read_leader_mount(ROOT, cfg)
-            if mount:
-                title += ' · 主臂配置 ' + {1: '水平正装', 2: '左侧装', 3: '右侧装', 4: '水平倒装'}[mount]
-        except (OSError, ValueError, KeyError):
-            title += ' · 主臂安装配置异常'  # Allow preview. Controller revalidates before startup.
-        self.window.title(title)
+        self.window.title('PiPER 遥操采集 · 开门版 · ARM → LubanCat · 主臂固定右侧装')
         screen_width = self.window.winfo_screenwidth()
         screen_height = self.window.winfo_screenheight()
         preferred_width, preferred_height = (1500, 980) if len(cfg['cameras']) > 2 else (1220, 940)
@@ -765,7 +758,7 @@ class App:
                             self.log('config_error', reason=describe(error))
                     self.jobs.submit(lambda: write_config(self.config_path, snapshot), saved)
                     self.log('follow_ready', preset=selected_preset(self.cfg), gripper_closed_raw=self.control.initial_gripper_raw,
-                             leader_installation_requested=getattr(self.control, 'leader_mount', 0),
+                             leader_installation_requested=LEADER_MOUNT_RIGHT,
                              mount_check=getattr(self.control, 'mount_check', None),
                              leader_anchor_source=self.control.leader_anchor_source)
         texts = []
