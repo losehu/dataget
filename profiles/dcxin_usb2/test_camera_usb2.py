@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-import ghn_camera_usb2 as m
+import camera_usb2 as m
 
 
 def attrs(folder, **items):
@@ -54,10 +54,10 @@ class CameraPorts(unittest.TestCase):
 
     def camera(self, name, port):
         device = (m.USB/name).resolve()/f'{name}.{port}'
-        attrs(device, idVendor='1bcf', idProduct='2d50', speed='480' if name == '1-1' else '5000',
+        attrs(device, idVendor='1bcf', idProduct='2d50', speed='480' if name == m.HS else '5000',
               product='DCXIN Camera', dev=f'189:{port+int(name[0])*128}')
         (m.USB/device.name).symlink_to(device)
-        if name == '6-1':
+        if name == m.SS:
             iface = device/(device.name+':1.0')
             iface.mkdir()
             video = m.VIDEO/f'video{port}'
@@ -65,8 +65,8 @@ class CameraPorts(unittest.TestCase):
             (video/'device').symlink_to(iface)
 
     def switch(self, port):
-        (m.USB/f'6-1.{port}').unlink()
-        self.camera('1-1', port)
+        (m.USB/f'{m.SS}.{port}').unlink()
+        self.camera(m.HS, port)
 
     def transfer(self, fd, ioctl, packet, mutate):
         self.assertEqual((fd, ioctl, len(packet), mutate), (42, 0xC0185500, 24, True))
@@ -90,6 +90,25 @@ class CameraPorts(unittest.TestCase):
         m.run(check=True)
         self.os.open.assert_not_called()
         self.assertEqual(self.usb.ioctl.call_count, 3)
+
+    def test_duyidong_ports(self):
+        ss, hs = m.PAIRS['duyidong']
+        with patch.object(m, 'SS', ss), patch.object(m, 'HS', hs):
+            for name, pid, speed, bus, num in [(ss, '0626', '5000', 8, 32), (hs, '0610', '480', 7, 21)]:
+                hub = self.root/f'usb{bus}'/name
+                attrs(hub, idVendor='05e3', idProduct=pid, speed=speed, bcdDevice='0663',
+                      bDeviceClass='09', maxchild='4', busnum=bus, devnum=num,
+                      dev=f'189:{(bus-1)*128 + num-1}')
+                (m.USB/name).symlink_to(hub)
+            self.os.fstat.return_value.st_rdev = os.makedev(189, 7*128+31)
+            for port in (2,3,4):
+                (m.VIDEO/f'video{port}'/'device').unlink()
+                self.camera(ss, port)
+            m.run()
+            self.assertEqual(self.transfers, [2,3,4])
+            self.assertEqual(self.os.open.call_args.args[0], '/dev/bus/usb/008/032')
+            m.run(check=True)
+            self.assertTrue((m.USB/'6-1.2').exists())
 
     def test_mixed_and_read_only(self):
         self.switch(3)

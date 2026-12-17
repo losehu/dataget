@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Boot-time USB 2.0 selection for the three fixed Ghn camera connectors."""
+"""Boot-time USB 2.0 selection for the three paired DCXIN camera connectors."""
 import argparse
 import ctypes
 import fcntl
@@ -14,7 +14,8 @@ import time
 USB = Path('/sys/bus/usb/devices')
 VIDEO = Path('/sys/class/video4linux')
 PROC = Path('/proc')
-SS, HS = '6-1', '1-1'
+PAIRS = {'ghn': ('6-1', '1-1'), 'duyidong': ('8-1', '7-1')}
+SS, HS = PAIRS['ghn']
 PORTS = (2, 3, 4)  # Never address port 1.
 CTRL = struct.Struct('@BBHHHIP')
 USBDEVFS_CONTROL = 0xC0185500  # _IOWR('U', 0, struct usbdevfs_ctrltransfer), arm64
@@ -143,7 +144,7 @@ def run(check=False):
     pending = [n for n in PORTS if expected[n][0] == SS]
     if check or not pending:
         require(not pending, f'尚未切换至 USB 2.0 的相机端口 {pending}')
-        print('三台 DCXIN 相机已在 1-1.2/3/4 以 480M 连接，无需切换')
+        print(f'三台 DCXIN 相机已在 {HS}.2/3/4 以 480M 连接，无需切换')
         return
     idle(nodes(expected))
     path, addr, dev = hubs[0]
@@ -170,10 +171,10 @@ def run(check=False):
                     continue
                 if target:
                     expected[port] = HS, target
-                    print(f'6-1.{port} → 1-1.{port} DCXIN 480M', flush=True)
+                    print(f'{SS}.{port} → {HS}.{port} DCXIN 480M', flush=True)
                     break
             else:
-                raise Unsafe(f'未确认 1-1.{port} 相机以 480M 重连，停止后续操作')
+                raise Unsafe(f'未确认 {HS}.{port} 相机以 480M 重连，停止后续操作')
         require(topology() == (hubs, expected), '最终相机拓扑不匹配')
     finally:
         os.close(fd)
@@ -182,8 +183,11 @@ def run(check=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='只读核验三台 USB 2.0 相机')
+    parser.add_argument('--profile', required=True, choices=tuple(PAIRS))
+    args = parser.parse_args()
+    SS, HS = PAIRS[args.profile]
     try:
-        run(parser.parse_args().check)
+        run(args.check)
     except (Unsafe, OSError, ValueError) as exc:
-        print(f'Ghn 相机 USB 2.0 检查失败，{exc}', file=sys.stderr)
+        print(f'{args.profile} 相机 USB 2.0 检查失败，{exc}', file=sys.stderr)
         sys.exit(1)

@@ -28,8 +28,9 @@ def fitted_size(image_size, viewport_size):
 
 
 class CameraPane(tk.Frame):
-    def __init__(self, parent, camera):
+    def __init__(self, parent, camera, *, expected_mbps=None):
         super().__init__(parent, bg='#172338')
+        self.expected_mbps = expected_mbps
         self.camera = camera
         self.image = None
         self.photo = None
@@ -62,7 +63,7 @@ class CameraPane(tk.Frame):
         self.update_usb(None)
 
     def update_usb(self, speed, delayed=False):
-        text, colour = usb_title(speed)
+        text, colour = usb_title(speed, expected_mbps=self.expected_mbps)
         if delayed and speed is not None and speed >= 5000:
             text, colour = '预览有延迟', '#ffbf66'
         if self.shown_usb != (text, colour):
@@ -126,7 +127,7 @@ def build_media_layout(parent, cfg, arm_view_class):
     media.rowconfigure(1, weight=1, minsize=170)
     panes = {}
     for column, camera in enumerate(display_cameras(cfg)):
-        pane = CameraPane(media, camera)
+        pane = CameraPane(media, camera, expected_mbps=cfg.get('camera_usb_mbps'))
         pane.grid(row=0, column=column, sticky='nsew', padx=6, pady=(0, 8))
         panes[camera['name']] = pane
     arm_box = tk.Frame(media, bg='#172338')

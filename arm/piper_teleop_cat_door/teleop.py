@@ -1056,8 +1056,9 @@ def main():
     args = parser.parse_args()
     cfg = json.loads(args.config.read_text())
     if not args.check and not args.diagnostic:
-        from wired_client import use_motion_process
-        use_motion_process()
+        if cfg.get('use_motion_process') is True:
+            from wired_client import use_motion_process
+            use_motion_process()
         ensure_startup_connection(cfg)
     check_interfaces(cfg)
     if args.check:

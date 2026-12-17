@@ -328,6 +328,12 @@ MIT 参数来自 `mit_assist.json` 和 `mit_assist_filtered.json`，边录边传
 
 在新录制的 HDF5 中检查 `local_can_version=1` 和质检报告的 `local_can`，其中 `host_metadata_matched_frames` 应等于保存帧数。无动作的诊断试录不启用本地订阅。升级和回退都要同步主机、Cat 控制服务和视频服务。停止跟随、退出采集并确认两臂已断电或可靠支撑后才能重启控制服务。旧数据保持原有语义。
 
+### 独立控制进程
+
+开门版主机可在本机的 `piper_teleop_cat_door/config.json` 设置 `"use_motion_process": true`，重新打开采集窗口生效。适用于已配对、在 Cat 本地录制的双机系统。未设置时保留原启动流程。独立进程接管机械臂控制、CAN 反馈与 UDP 收发，界面保留预览和录像操作。按钮和真实界面心跳仍来自 Tk。退出、断链或超时仍会停止跟随，恢复连接后需手动启动。
+
+三路 USB 2.0 是单独的相机配置。Ghn 与 duyidong 的开机服务、端口映射、验收方法和恢复说明见 [DCXIN 相机配置](profiles/dcxin_usb2/README.md)。通用安装不会自动切换相机端口。
+
 ### WiFi 异步跟随
 
 两端升级后，开门版通过 WiFi 握手中的 `async_follow_v1` 自动启用。认领、回位和使能仍需逐条确认。正常跟随按配置频率（默认 120 Hz）发送新目标，主机不等待上一拍回执。千兆网线、USB RNDIS 及未声明该能力的旧板端继续走原同步流程。

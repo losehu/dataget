@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure concurrent DCXIN USB payload, using the actual Cat capture binary.
 Run as cat, with the collection window closed. No output frames are saved.
-E.g. timeout -k 4 100 python3 ghn_usb_meter.py 60 /dev/video0 /dev/video2 /dev/video4
+E.g. timeout -k 4 100 python3 usb_meter.py 60 /dev/video0 /dev/video2 /dev/video4
 """
 import argparse, ctypes, json, os, pathlib, queue, re, shutil, signal, subprocess as sp
 import sys, tempfile, threading, time
