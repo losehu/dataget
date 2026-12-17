@@ -24,6 +24,7 @@ class DeviceRecovery:
         self.retry_at = {}
         self.failures = {}
         self.stream = None
+        self.preview_generation = 0
         self.last_frame_set = None
         self.first_numbers = None
         self.confirmed = False
@@ -33,8 +34,10 @@ class DeviceRecovery:
     def observe(self, stream, frames, now):
         # Require fresh frames from the replacement socket itself. A prior
         # session's UDP acquisition status alone cannot confirm recovery.
-        if self.stream is not stream:
+        generation = getattr(stream, 'preview_generation', 0)
+        if self.stream is not stream or self.preview_generation != generation:
             self.stream = stream
+            self.preview_generation = generation
             self.last_frame_set = now
             self.confirmed = False
             self.first_numbers = None
@@ -74,7 +77,10 @@ class DeviceRecovery:
                  and now - self.last_frame_set > (3 if self.confirmed else 9))
         lost = {name for name in ('leader', 'follower')
                 if reader_needs_reopen(getattr(app, name))}
-        if stream.errors or stream.closed.is_set() or not stream.thread.is_alive() or stale:
+        # The split preview worker has a bounded receive deadline and retries
+        # on its own. Missing thumbnails must not tear down the recorder.
+        separate = getattr(stream, 'split_preview', False) is True
+        if stream.errors or stream.closed.is_set() or not stream.thread.is_alive() or (stale and not separate):
             lost.add('cameras')
         online = link is not None and link.healthy()
         if not online:
@@ -92,8 +98,13 @@ class DeviceRecovery:
         for name in sorted(lost - self.waiting):
             self.waiting.add(name)
             app._clear_next_recording()
-            app.log('device_disconnected', device=name, profile=app.transport_name,
-                    detail=str(stream.errors)[:300] if name == 'cameras' else '')
+            detail = ''
+            if name == 'cameras':
+                detail = (str(stream.errors)[:300] if stream.errors else
+                          '视频连接已关闭' if stream.closed.is_set() else
+                          '视频接收线程已退出' if not stream.thread.is_alive() else
+                          '完整预览未刷新 %.1f 秒' % (now - self.last_frame_set))
+            app.log('device_disconnected', device=name, profile=app.transport_name, detail=detail)
         for name in sorted(self.waiting - lost):
             if name == 'cameras' and not app.cameras_ready:
                 continue

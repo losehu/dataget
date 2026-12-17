@@ -165,7 +165,7 @@ class CatalogTest(unittest.TestCase):
         self.assertTrue(partial.path.exists())
         ep = self.episode(lib.reserve())
         entry = lib.pending(ep)
-        with patch.object(library.h5py, 'File', side_effect=OSError('disk')):
+        with patch.object(library, '_run_review', side_effect=OSError('disk')):
             with self.assertRaises(OSError):
                 lib.decide(entry, True)
         self.assertEqual(entry['status'], 'pending')

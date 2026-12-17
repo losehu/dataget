@@ -139,6 +139,21 @@ class RecoveryTests(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.tasks), 1)
 
+    def test_preview_only_retry_preserves_capture_and_checks_new_frames(self):
+        stream = self.app.cameras
+        stream.split_preview = True
+        stream.preview_generation = 1
+        self.now += 10
+        self.tick()
+        self.assertFalse(self.tasks)
+        self.assertFalse(self.recovery.waiting)
+        self.assertFalse(self.recovery.observe(stream, frames(50), self.now))
+        self.assertFalse(self.recovery.observe(stream, frames(50), self.now))
+        self.assertTrue(self.recovery.observe(stream, frames(51), self.now))
+        stream.errors['recording_connection'] = 'EOF'
+        self.tick()
+        self.assertEqual(len(self.tasks), 1)
+
     def test_arm_side_wire_needs_new_feedback_without_resetting_adapter(self):
         self.app.follower.status_frames.side_effect = hardware.FramesUnavailable('missing')
         self.tick()

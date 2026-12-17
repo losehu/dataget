@@ -505,6 +505,8 @@ class App:
         """Never queue an operator's click for a future device generation."""
         from hardware import reader_needs_reopen
         if (not recovery_idle(self) or self.recovery.waiting or not self.cameras_ready
+                or (getattr(self.cameras, 'split_preview', False) is True and
+                    self.recovery.preview_generation != self.cameras.preview_generation)
                 or self.cameras.errors or self.cameras.closed.is_set()
                 or any(reader_needs_reopen(r) for r in (self.leader, self.follower))):
             self.status.set('等待设备重连和画面更新，请就绪后重新点击启动。')
@@ -809,20 +811,25 @@ class App:
             now = time.monotonic()
             # Never carry an image across a socket replacement. A stream
             # error goes straight to the explicit clear in the handler below.
-            same_stream = self.recovery.stream is self.cameras or self.diagnostic_seconds
+            same_stream = (self.recovery.stream is self.cameras or self.diagnostic_seconds) and (
+                getattr(self.cameras, 'split_preview', False) is not True or
+                self.recovery.preview_generation == self.cameras.preview_generation)
             for name, pane in self.camera_panes.items():
                 pane.update_preview(frames.get(name), now=now if same_stream else None)
             if len(frames) != len(self.cfg['cameras']):
                 missing = [c['name'] for c in self.cfg['cameras'] if c['name'] not in frames]
                 holding = (self.cameras_ready or self.preview_held) and all(
                     self.camera_panes[name].shown_frame is not None for name in missing)
+                if getattr(self.cameras, 'preview_error', '') and getattr(self.cameras, 'split_preview', False) is True:
+                    raise RuntimeError('预览连接中断，正在单独重连画面。录制状态请看指示灯。')
                 raise RuntimeError('等待相机预览 ' + '、'.join(missing))
             if not self.diagnostic_seconds and not self.recovery.observe(self.cameras, frames, now):
                 raise RuntimeError('正在确认各路相机连续出帧…')
             if not self.cameras_ready and not self.preview_held:
                 fmt = 'MJPEG' if self.cfg['cameras'][0].get('pixel_format') == 'MJPG' else 'RGB'
-                self.status.set('%d 路相机在线，%d×%d %s / %d FPS。采集要求每台均为 USB 3，红色名称表示连接未达标。' %
-                                (len(self.cfg['cameras']), self.cfg['width'], self.cfg['height'], fmt, self.cfg['fps']))
+                usb = 'USB 2.0 · 480 Mbps' if self.cfg.get('camera_usb_mbps') == 480 else 'USB 3'
+                self.status.set('%d 路相机在线，%d×%d %s / %d FPS。当前要求 %s，红色名称表示连接未达标。' %
+                                (len(self.cfg['cameras']), self.cfg['width'], self.cfg['height'], fmt, self.cfg['fps'], usb))
             self.cameras_ready = True
             self.preview_held = False
             if self.diagnostic_seconds and self.episode is None:

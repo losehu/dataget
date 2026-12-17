@@ -1,5 +1,4 @@
-"""Exclusive dataset catalog. Writes run serially on the app's storage worker."""
-from contextlib import contextmanager
+"""Exclusive catalog. The single writer delegates HDF5 calls to a fresh process."""
 import datetime
 import errno
 import fcntl
@@ -8,11 +7,12 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 
-import h5py
 from storage import MOUNT, require_nvidia_path
 from transport_profiles import current_profile
 
@@ -133,6 +133,70 @@ def _review_quality(attrs, reported):
                                   or quality.get('quality_only') or not quality.get('quality_checked', True)):
         quality['issues'].append('质检未通过，禁止训练导出')
     return quality
+
+
+def _review_hdf5(job):
+    """One attempt. Only an open that failed before returning a handle can retry."""
+    import h5py
+
+    source = Path(job['source'])
+    idx, keep = job['id'], job['keep']
+    original = os.fstat(job['source_fd'])
+    if not stat.S_ISREG(original.st_mode) or not os.path.samestat(original, source.lstat()):
+        raise RuntimeError('待审录制文件已替换，未提交')
+    started = time.monotonic()
+    try:
+        handle = h5py.File(source, 'r+')
+    except OSError as error:
+        match = SHORT_EOF.search(str(error))
+        if match and int(match[1]) < int(match[2]):
+            return {'short_open': str(error)}
+        raise
+    opened = time.monotonic()
+    with handle as f:
+        if not os.path.samestat(original, os.fstat(f.id.get_vfd_handle())):
+            raise RuntimeError('打开的录制文件已替换，未提交')
+        if int(f.attrs.get('episode_id', idx)) != idx:
+            raise RuntimeError('HDF5 内部编号冲突，已保留原文件')
+        quality = _review_quality(f.attrs, job['quality'])
+        issues = quality['issues']
+        if '.aborted.' in source.name or not f.attrs.get('complete', False):
+            if not issues:
+                issues.append('录制未正常完成，禁止训练')
+        f.attrs['quality_json'] = json.dumps(quality, ensure_ascii=False, allow_nan=False)
+        if 'quality_checked' in quality:
+            f.attrs['quality_checked'] = quality['quality_checked']
+        f.attrs['retained_with_issues'] = bool(issues and keep)
+        f.attrs['review_status'] = 'accepted' if keep else 'discarded'
+        f.attrs['episode_id'] = idx
+        frames = len(f.get('action', []))
+        updated = time.monotonic()
+    closed = time.monotonic()
+    if closed - started >= .2:
+        print('第 %06d 条审查进程 %d，打开 %.0f ms，读写 %.0f ms，关闭 %.0f ms' %
+              (idx, os.getpid(), (opened-started)*1000, (updated-opened)*1000,
+               (closed-updated)*1000), file=sys.stderr, flush=True)
+    return dict(quality=quality, frames=frames)
+
+
+def _run_review(job, lock_fd):
+    # Exec a clean interpreter. A blocking HDF5 call can hold Python's GIL for
+    # seconds on SSHFS. Inherit the catalog lock and source pin only, never CAN
+    # or video handles. Even if the UI dies, keep the lock until HDF5 closes.
+    # Don't kill the writer on a timeout or automatically repeat a lost reply.
+    process = subprocess.run(
+        [sys.executable, '-B', __file__, '--review-hdf5'],
+        input=_encode(job), stdout=subprocess.PIPE, pass_fds=(lock_fd, job['source_fd']))
+    if process.returncode:
+        raise RuntimeError('审查进程异常退出（%d），请核对待审文件' % process.returncode)
+    try:
+        result = json.loads(process.stdout)
+    except ValueError as error:
+        raise RuntimeError('审查进程未返回有效结果，已保留待审') from error
+    if 'error' in result:
+        cls = {'OSError': OSError, 'ValueError': ValueError}.get(result['kind'], RuntimeError)
+        raise cls(result['error'])
+    return result
 
 
 class Library:
@@ -366,42 +430,47 @@ class Library:
                 and path.parent in (self.root / 'raw', self.root / 'discarded')
                 and not path.is_symlink())
 
-    @contextmanager
-    def _review_file(self, entry, source, target):
-        """Retry only a short HDF5 open, never a write, close or review commit."""
-        # Pin this directory entry for the duration of the retry. Cached lengths
-        # may grow, and SSHFS inode numbers are not stable across separate opens.
+    def _review_and_move(self, entry, keep, source, target):
+        # Pin this directory entry across exec and retries. Cached lengths may
+        # grow and SSHFS inode numbers are not stable across separate opens.
         fd = os.open(source, getattr(os, 'O_PATH', os.O_RDONLY) | os.O_NOFOLLOW)
         try:
             original = os.fstat(fd)
             if not stat.S_ISREG(original.st_mode):
                 raise RuntimeError('录制文件类型异常，已停止审查')
-            for attempt in range(len(REVIEW_OPEN_DELAYS) + 1):
-                if attempt:
-                    time.sleep(REVIEW_OPEN_DELAYS[attempt - 1])
-                    self._check_version()
-                    if (self._entry(entry['id']) is not entry or entry['status'] != 'pending'
-                            or source != self.root / entry['file']
-                            or not os.path.samestat(original, source.lstat())):
-                        raise RuntimeError('重试时待审记录已变更，未提交')
+
+            def verify():
+                self._check_version()
+                if (self._entry(entry['id']) is not entry or entry['status'] != 'pending'
+                        or source != self.root / entry['file']
+                        or not os.path.samestat(original, source.lstat())):
+                    raise RuntimeError('待审记录已变更，未提交')
                 if source != target and os.path.lexists(target):
                     raise FileExistsError('禁止覆盖已有数据: ' + str(target))
-                try:
-                    handle = h5py.File(source, 'r+')
+
+            job = dict(source=str(source.absolute()), source_fd=fd, id=entry['id'],
+                       keep=keep, quality=entry.get('quality', {}))
+            for delay in (0, *REVIEW_OPEN_DELAYS):
+                if delay:
+                    time.sleep(delay)
+                verify()
+                result = _run_review(job, self.lock.fileno())
+                if 'short_open' not in result:
                     break
-                except OSError as error:
-                    match = SHORT_EOF.search(str(error))
-                    if not match or int(match[1]) >= int(match[2]):
-                        raise
-                    if attempt == len(REVIEW_OPEN_DELAYS):
-                        raise OSError('第 %06d 条文件长度仍不足，已保留待审：%s' %
-                                      (entry['id'], error)) from error
-                    if not attempt:
-                        print('第 %06d 条读取长度不足，后台重试：%s' % (entry['id'], error), flush=True)
-            with handle as f:
-                if not os.path.samestat(original, os.fstat(f.id.get_vfd_handle())):
-                    raise RuntimeError('打开的录制文件已替换，未提交')
-                yield f
+                if not delay:
+                    print('第 %06d 条读取长度不足，后台重试：%s' %
+                          (entry['id'], result['short_open']), flush=True)
+            else:
+                raise OSError('第 %06d 条文件长度仍不足，已保留待审：%s' %
+                              (entry['id'], result['short_open']))
+
+            # Only the owner of the catalog can publish a decision. Recheck
+            # after the potentially slow HDF5 close, before publishing anything.
+            quality, frames = result['quality'], result['frames']
+            _write(target.with_suffix('.quality.json'), _encode(quality), verify)
+            if source != target:
+                source.rename(target)
+            return quality, frames
         finally:
             os.close(fd)
 
@@ -415,25 +484,8 @@ class Library:
         folder = 'raw' if keep else 'discarded'
         target = self.root / folder / ('episode_%06d.hdf5' % entry['id'])
         target.parent.mkdir(exist_ok=True)
-        with self._review_file(entry, source, target) as f:
-            if int(f.attrs.get('episode_id', entry['id'])) != entry['id']:
-                raise RuntimeError('HDF5 内部编号冲突，已保留原文件')
-            quality = _review_quality(f.attrs, entry.get('quality', {}))
-            issues = quality['issues']
-            if '.aborted.' in source.name or not f.attrs.get('complete', False):
-                if not issues:
-                    issues.append('录制未正常完成，禁止训练')
-            f.attrs['quality_json'] = json.dumps(quality, ensure_ascii=False, allow_nan=False)
-            if 'quality_checked' in quality:
-                f.attrs['quality_checked'] = quality['quality_checked']
-            f.attrs['retained_with_issues'] = bool(issues and keep)
-            f.attrs['review_status'] = 'accepted' if keep else 'discarded'
-            f.attrs['episode_id'] = entry['id']
-            frames = len(f.get('action', []))
-        _write(target.with_suffix('.quality.json'), _encode(quality))
-        if source != target:
-            source.rename(target)
-        status = ('retained_issues' if issues else 'accepted') if keep else 'discarded'
+        quality, frames = self._review_and_move(entry, keep, source, target)
+        status = ('retained_issues' if quality['issues'] else 'accepted') if keep else 'discarded'
         result = dict(entry, file=str(target.relative_to(self.root)), status=status,
                       quality=quality, frames=frames)
         try:
@@ -461,3 +513,12 @@ class Library:
         except OSError as error:
             if error.errno not in (errno.ENOTCONN, errno.ESTALE, errno.EIO):
                 raise
+
+
+if __name__ == '__main__' and sys.argv[1:] == ['--review-hdf5']:
+    try:
+        reply = _review_hdf5(json.load(sys.stdin.buffer))
+    except Exception as exc:
+        reply = dict(error=str(exc) or type(exc).__name__,
+                     kind='OSError' if isinstance(exc, OSError) else type(exc).__name__)
+    sys.stdout.buffer.write(_encode(reply))

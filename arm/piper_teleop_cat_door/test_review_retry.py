@@ -1,8 +1,10 @@
 """Exercise review of a newly closed recording without a live SSHFS mount."""
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -17,7 +19,7 @@ TRUNCATED = ('Unable to synchronously open file (truncated file: eof = 21189382,
              'sblock->base_addr = 0, stored_eof = 21195526)')
 
 
-class ReviewRetryTest(unittest.TestCase):
+class ReviewFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -46,16 +48,62 @@ class ReviewRetryTest(unittest.TestCase):
         self.assertEqual(json.loads((self.root / 'manifest.json').read_bytes())['episodes'],
                          [self.entry])
 
-    def test_stale_eof_then_success(self):
-        with patch.object(h5py, 'File', wraps=h5py.File,
-                          side_effect=[OSError(TRUNCATED), OSError(TRUNCATED), DEFAULT]):
+
+class ReviewProcessTest(ReviewFixture):
+    def test_decision_opens_hdf5_only_in_child(self):
+        with patch.object(h5py, 'File', side_effect=AssertionError('HDF5 in parent')), \
+                patch.object(subprocess, 'run', wraps=subprocess.run) as launch:
             result = self.lib.decide(self.entry, True)
+        launch.assert_called_once()
+        request = launch.call_args.kwargs
+        job = json.loads(request['input'])
+        self.assertEqual(set(request['pass_fds']), {self.lib.lock.fileno(), job['source_fd']})
+        with self.assertRaises(OSError):
+            os.fstat(job['source_fd'])
         self.assertEqual(result['status'], 'accepted')
-        self.assertFalse(self.lib.pending_entries())
-        self.assertFalse(self.source.exists())
         with h5py.File(self.target, 'r') as f:
             self.assertEqual(f.attrs['review_status'], 'accepted')
-            self.assertEqual(len(f['action']), 3)
+
+    def test_worker_crash_preserves_pending_without_automatic_replay(self):
+        with patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], -9, stdout=b'')) as launch:
+            with self.assertRaisesRegex(RuntimeError, '审查进程异常退出'):
+                self.lib.decide(self.entry, True)
+        launch.assert_called_once()
+        self.sleep.assert_not_called()
+        self.assertPending()
+
+    def test_lost_reply_after_write_has_to_be_retried_explicitly(self):
+        run = subprocess.run
+
+        def lose(*args, **kwargs):
+            result = run(*args, **kwargs)
+            result.stdout = b''
+            return result
+
+        with patch.object(subprocess, 'run', side_effect=lose) as launch:
+            with self.assertRaisesRegex(RuntimeError, '未返回有效结果'):
+                self.lib.decide(self.entry, True)
+        launch.assert_called_once()
+        self.assertPending()
+        self.assertEqual(self.lib.decide(self.entry, True)['status'], 'accepted')
+        self.assertEqual(self.lib.counts()['collected'], 1)
+
+    def test_destination_created_during_review_is_not_overwritten(self):
+        run = library._run_review
+
+        def race(job, lock_fd):
+            result = run(job, lock_fd)
+            self.target.write_bytes(b'previous')
+            return result
+
+        with patch.object(library, '_run_review', side_effect=race):
+            with self.assertRaises(FileExistsError):
+                self.lib.decide(self.entry, True)
+        self.assertEqual(self.target.read_bytes(), b'previous')
+        self.assertTrue(self.source.exists())
+        self.assertFalse(self.target.with_suffix('.quality.json').exists())
+        self.assertEqual(self.lib.pending_entries(), [self.entry])
 
     def test_real_short_file_recovers_when_tail_becomes_visible(self):
         payload = self.source.read_bytes()
@@ -68,6 +116,28 @@ class ReviewRetryTest(unittest.TestCase):
         self.sleep.assert_called_once()
         self.assertEqual(result['status'], 'accepted')
         self.assertEqual(result['frames'], 3)
+
+
+class ReviewRetryTest(ReviewFixture):
+    def setUp(self):
+        super().setUp()
+        # Inject exact open/write/close faults in the single-attempt function.
+        # The process boundary and real truncated-file path are tested above.
+        worker = patch.object(library, '_run_review',
+                              lambda job, lock_fd: library._review_hdf5(job))
+        worker.start()
+        self.addCleanup(worker.stop)
+
+    def test_stale_eof_then_success(self):
+        with patch.object(h5py, 'File', wraps=h5py.File,
+                          side_effect=[OSError(TRUNCATED), OSError(TRUNCATED), DEFAULT]):
+            result = self.lib.decide(self.entry, True)
+        self.assertEqual(result['status'], 'accepted')
+        self.assertFalse(self.lib.pending_entries())
+        self.assertFalse(self.source.exists())
+        with h5py.File(self.target, 'r') as f:
+            self.assertEqual(f.attrs['review_status'], 'accepted')
+            self.assertEqual(len(f['action']), 3)
 
     def test_target_appearing_during_retry_is_preserved(self):
         self.sleep.side_effect = lambda _: self.target.write_bytes(b'previous')
