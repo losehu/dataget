@@ -17,7 +17,7 @@ import time
 from wired_common import ROOT,assert_wired,config,key_bytes
 from transport_profiles import endpoint_profiles
 from camera_modes import verify_mode
-from local_capture import LocalCameras,local_event
+from local_capture import CameraFailure, CameraNotReady, LocalCameras, local_event
 from local_recorder import LocalRecorder
 
 # Preview and control share the direct link. This cap covers all cameras together.
@@ -133,8 +133,27 @@ def session(conn,address,profiles,key,shutdown):
         stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg)
 
 
+def send_camera_failure(conn, key, error):
+    """Terminal, signed header only. Never wait for a slow or disconnected viewer."""
+    body = json.dumps({'error': str(error)[:300]}, separators=(',', ':')).encode()
+    packet = struct.pack('!I', len(body)) + body + hmac.digest(key, body, 'sha256')
+    try:
+        conn.setblocking(False)
+        conn.sendall(packet)
+        conn.shutdown(socket.SHUT_WR)
+    except OSError:
+        # The link may be full or already closed. No second write on this stream.
+        pass
+
+
 def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg):
-    cameras=LocalCameras(cameras_cfg);recorder=LocalRecorder(cameras,profile)
+    try:
+        cameras=LocalCameras(cameras_cfg)
+    except CameraFailure as error:
+        if not shutdown.is_set():
+            send_camera_failure(conn, key, error)
+        raise
+    recorder=LocalRecorder(cameras,profile)
     stopped=threading.Event();threads=[]
     last_command=time.monotonic()
     def receive_commands():
@@ -163,13 +182,17 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg):
     def publish_health():
         while not stopped.wait(.025):
             try:
-                error=None
+                error=detail=None
                 try:frames=cameras.latest()
-                except RuntimeError as caught:frames={};error=str(caught)
+                except RuntimeError as caught:
+                    frames={};error=str(caught)
+                    detail=getattr(caught, 'camera_detail', None)
                 status=dict(type='ACQUISITION',t=time.monotonic(),profile=profile,
                     width=cameras_cfg['width'],height=cameras_cfg['height'],fps=cameras_cfg['fps'],error=error,
                     cameras={name:{k:f.get(k) for k in ['t','arrival_t','number','usb_speed_mbps','factory_serial']} for name,f in frames.items()},
                     record=recorder.status())
+                if detail:
+                    status['camera_detail'] = detail
                 local_event(status)
             except OSError:pass
             except Exception as error:
@@ -179,6 +202,7 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg):
     names = [camera['name'] for camera in cameras_cfg['cameras']]
     max_skew = cameras_cfg.get('max_camera_skew_ms', 25) / 1000
     previous={};preview_drops={};deadline=time.monotonic()
+    closed_reason = 'Preview session closed'
     try:
         while not stopped.is_set() and not shutdown.is_set():
             # Ten display updates per second; capture and disk writing stay at 30.
@@ -186,8 +210,15 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg):
             if delay>0 and stopped.wait(delay):break
             deadline=time.monotonic()+.1
             try:cameras.latest()
-            except RuntimeError:
-                if cameras.errors:raise
+            except CameraFailure as error:
+                # This thread is the sole writer, at a packet boundary. Never
+                # append a diagnostic to an interrupted JPEG or failed send.
+                closed_reason = str(error)
+                if not stopped.is_set() and not shutdown.is_set():
+                    stopped.set()
+                    send_camera_failure(conn, key, error)
+                raise
+            except CameraNotReady:
                 continue
             frames = synchronized_preview_set(cameras, names, previous, max_skew, time.monotonic())
             if frames is None:
@@ -222,7 +253,7 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg):
         conn.close()
         for worker in threads:worker.join(.3)
         recorder.close();cameras.close()
-        try:local_event(dict(type='ACQUISITION',t=time.monotonic(),profile=profile,error='Preview session closed',cameras={},record=None))
+        try:local_event(dict(type='ACQUISITION',t=time.monotonic(),profile=profile,error=closed_reason,cameras={},record=None))
         except OSError:pass
 
 

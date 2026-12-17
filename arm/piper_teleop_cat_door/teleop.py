@@ -27,6 +27,8 @@ from wired_client import open_bus, get_link
 from collector_layout import build_collector_layout
 from recording_lamp import episode_phase
 from collector_support import PRESETS, selected_preset, write_config, describe, SerialJobs
+from device_recovery import DeviceRecovery, idle as recovery_idle
+from operator_messages import device_names, explain
 from camera_usb import require_usb3
 from storage import require_storage
 import live_archive_ui
@@ -59,6 +61,7 @@ class App:
         self.saved_control = None
         self.config_pending = False
         self.cameras_ready = False
+        self.recovery = DeviceRecovery()
         self.diagnostic_seconds = diagnostic_seconds
         self.diagnostic_ready_at = None
         require_storage(cfg)
@@ -258,7 +261,7 @@ class App:
                 except OSError as caught:self.status.set('连接已切换，配置保存失败：'+str(caught))
             else:
                 self.transport_failed=any(getattr(self,n,None) is None for n in ('cameras','follower','library'))
-                self.status.set('连接切换失败：'+str(error))
+                self.status.set('连接切换失败：'+explain(error, self.cfg))
             self.control=None;self.saved_control=None;self.last_ctrl_error=None
             self.episode=None;self.last_ep=None;self.cameras_ready=False
             self.follow_status.set('未启动跟随')
@@ -320,7 +323,7 @@ class App:
                 except OSError as caught:
                     self.status.set('预览已切换，配置保存失败：'+str(caught))
             else:
-                self.status.set('相机切换失败，请检查连接：'+str(error))
+                self.status.set('相机切换失败：'+explain(error, self.cfg))
             self.mode_label.set(self.camera_modes[self.mode_name]['label'])
         if not self.closing:
             self.window.after(0,complete)
@@ -369,7 +372,7 @@ class App:
                     text = fn()
                 self.window.after(0, lambda: self.status.set(text))
             except Exception as e:
-                error = str(e)
+                error = explain(e, self.cfg)
                 self.window.after(0, lambda: self.status.set(error))
             finally:
                 self.busy = False
@@ -483,12 +486,14 @@ class App:
             self.log('software_gripper_baseline', raw=self.cfg['leader_gripper_closed_raw'])
             self.status.set('主夹爪闭合基准已保存；记录单位仍为米。请检查开合预览数值。')
         except Exception as e:
-            self.status.set(str(e))
+            self.status.set(explain(e, self.cfg))
 
     def start_motion(self):
         if not self.idle_for_setup():
             return
         if self.diagnostic_seconds:
+            return
+        if not self.motion_connection_ready():
             return
         self.setup_cancelled.clear()
         if any(reader.error for reader in (self.leader, self.follower)):
@@ -497,6 +502,23 @@ class App:
             threading.Thread(target=self.recover_can_for_retry, daemon=True).start()
             return
         self.start_controller()
+
+    def motion_connection_ready(self):
+        """Never queue an operator's click for a future device generation."""
+        from hardware import reader_needs_reopen
+        if (not recovery_idle(self) or self.recovery.waiting or not self.cameras_ready
+                or self.cameras.errors or self.cameras.closed.is_set()
+                or any(reader_needs_reopen(r) for r in (self.leader, self.follower))):
+            self.status.set('等待设备重连和画面更新，请就绪后重新点击启动。')
+            return False
+        try:
+            self.cameras.require_capture_ready()
+            if not self.follower.error:
+                self.follower.status_frames()
+        except (OSError, RuntimeError) as error:
+            self.status.set(explain(error, self.cfg) + ' 就绪后请重新点击启动。')
+            return False
+        return True
 
     def recover_can_for_retry(self):
         """An operator retry probes health; receipt of new frames never rearms."""
@@ -511,9 +533,7 @@ class App:
                     if not reader.error:
                         continue
                     if not reader.thread.is_alive():
-                        reader.close()
-                        reader = CanReader(reader.channel)
-                        setattr(self, attribute, reader)
+                        raise RuntimeError(reader.channel + ' 正在等待自动重连，请稍后重新点击启动。')
                     sequence = reader.fault_sequence
                     firmware = query_firmware(reader.channel)
                     check_interfaces(self.cfg)
@@ -530,8 +550,8 @@ class App:
             if self.closing or self.setup_cancelled.is_set():
                 return
             if error:
-                self.status.set('CAN 检查未通过，未启动：'+error)
-            else:
+                self.status.set('机械臂检查未通过，未启动：'+explain(error, self.cfg))
+            elif self.motion_connection_ready():
                 self.start_controller()
         if not self.closing:
             try:
@@ -550,7 +570,7 @@ class App:
             self.control = Controller(self.cfg, self.leader, self.follower, self.cameras)
         except Exception as error:
             self.log('follow_start_failed', reason=describe(error), preset=selected_preset(self.cfg))
-            self.status.set('未启动：' + describe(error))
+            self.status.set('未启动：' + explain(error, self.cfg))
             return
         self.status.set('自动准备与双臂回位：先规划从臂回零轨迹并弹窗确认（确认前不使能、不动）。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。'
                         if self.control.home_cfg.get('enabled') else
@@ -593,7 +613,7 @@ class App:
             require_usb3(snapshot, self.cfg)
         except RuntimeError as error:
             self._record_notice('录制失败', '未开始录制')
-            self.status.set(str(error))
+            self.status.set(explain(error, self.cfg))
             return
         blocked = base_feed_ui.record_block_reason(self)
         if blocked:
@@ -689,7 +709,7 @@ class App:
         self.window.after(100, self.tick)
         live_archive_ui.tick(self)
         base_feed_ui.tick(self)
-        if self.switching_transport or getattr(self, 'switching_views', False):
+        if self.switching_transport or getattr(self, 'switching_views', False) or self.recovery.running:
             return
         self.collect_while_idle()
         can_switch = not (self.diagnostic_seconds or self.busy or self.config_pending or self.transport_failed
@@ -699,6 +719,7 @@ class App:
         if hasattr(self, 'views_button'):
             guard = getattr(self.control, 'guard', None)
             self.views_button.configure(state='normal' if can_switch and not (guard and guard.is_alive()) else 'disabled')
+        link = None
         if hasattr(self, 'network_status'):
             try:
                 link = get_link()
@@ -729,7 +750,8 @@ class App:
                                             text='跟随中' if self.control.ready else ('准备/回位中…' if active else '回位并启动跟随'))
                 self.follow_status.set(('跟随中 · 主臂静默，追到最后位置后保持；在线检查正常'
                                         if self.control.leader_holding else '跟随中 · ARM → %s → LubanCat · 120 Hz' % transport_label())
-                                       if self.control.ready else (self.control.phase if active else '已停止：' + (self.control.error or '未取得停机原因，请检查日志')))
+                                       if self.control.ready else (device_names(self.control.phase, self.cfg) if active else
+                                       '已停止：' + explain(self.control.error or '未取得停机原因，请检查日志', self.cfg)))
                 if self.control.ready and self.saved_control is not self.control:
                     self.cfg['leader_gripper_closed_raw'] = self.control.initial_gripper_raw
                     self.saved_control = self.control
@@ -760,9 +782,9 @@ class App:
                     row += '  状态=%d' % stat[1]
                 except RuntimeError:
                     pass
-                texts.append(row)
+                texts.append(device_names(row, self.cfg))
             except Exception as e:
-                texts.append(str(e))
+                texts.append(explain(e, self.cfg))
         self.summary.set('\n'.join(texts))
         self.arm_view.draw({name: vectors[channel]
                             for name, channel in (('can0', self.cfg['leader']),
@@ -778,6 +800,7 @@ class App:
                 self.counter.set('LubanCat 数据目录离线')
         else:
             self.counter.set('LubanCat 数据目录未就绪' if self.transport_failed else '只读试录 · 不计入正式数据集 · 不控制机械臂')
+        frames = None
         try:
             frames = self.cameras.previews()
             for name, pane in self.camera_panes.items():
@@ -785,6 +808,8 @@ class App:
             if len(frames) != len(self.cfg['cameras']):
                 missing = [c['name'] for c in self.cfg['cameras'] if c['name'] not in frames]
                 raise RuntimeError('等待相机预览 ' + '、'.join(missing))
+            if not self.diagnostic_seconds and not self.recovery.observe(self.cameras, frames, time.monotonic()):
+                raise RuntimeError('正在确认各路相机连续出帧…')
             if not self.cameras_ready:
                 self.cameras_ready = True
                 fmt = 'MJPEG' if self.cfg['cameras'][0].get('pixel_format') == 'MJPG' else 'RGB'
@@ -803,12 +828,17 @@ class App:
                     self.control.episode = self.episode
         except Exception as e:
             self.cameras_ready = False
-            self.status.set(str(e))
+            self.recovery.observe(self.cameras, None, time.monotonic())
+            if frames is None:
+                for pane in self.camera_panes.values():
+                    pane.update_preview(None)
+            self.status.set(explain(e, self.cfg))
         if self.control and self.control.error and self.control.error != self.last_ctrl_error:
             self._clear_next_recording()
             self.last_ctrl_error = self.control.error
-            self.status.set('跟随停止：' + self.control.error)
-            self.follow_status.set('已停止：' + self.control.error)
+            reason = explain(self.control.error, self.cfg)
+            self.status.set('跟随停止：' + reason)
+            self.follow_status.set('已停止：' + reason)
             if not self.diagnostic_seconds:
                 self.log('follow_stopped', reason=self.control.error, phase=self.control.phase,
                          preset=selected_preset(self.cfg), **getattr(self.control, 'stop_context', {}))
@@ -831,6 +861,10 @@ class App:
                     self._report_episode(ep)
                     if self.diagnostic_seconds:
                         self.window.after(300, self.close)
+        if recovery_idle(self):
+            self.recovery.poll(self, link, time.monotonic())
+            blocked = self.recovery.running or self.recovery.waiting or not self.cameras_ready
+            self.start_button.configure(state='disabled' if blocked else 'normal')
 
     def _report_episode(self, ep):
         self.task_entry.configure(state='normal')
@@ -848,7 +882,7 @@ class App:
         self._report_episode(ep)
         if entry['status'] != 'pending':
             self._record_notice('录制失败', '第 %06d 条文件缺失或未封口，已隔离待核' % entry['id'])
-            self.status.set(ep.error or '待核数据不参与训练和自动搬运')
+            self.status.set(explain(ep.error, self.cfg) if ep.error else '待核数据不参与训练和自动搬运')
         elif ep.discard_requested:
             self._commit_review(entry, False)
         else:
@@ -867,7 +901,7 @@ class App:
                 dialog.transient(self.window)
                 chosen = {'keep': None}
                 tk.Label(dialog, text='第 %06d 条，%d 帧\n\n%s\n\n保留：标记问题，默认不导出训练。\n丢弃：移入 discarded 目录。' %
-                         (entry['id'], entry.get('frames', 0), '\n'.join(issues)),
+                         (entry['id'], entry.get('frames', 0), '\n'.join(explain(issue, self.cfg) for issue in issues)),
                          wraplength=650, justify='left', font=('Sans', 12), padx=20, pady=20).pack()
                 def decide(keep_value):
                     if chosen['keep'] is not None:
@@ -946,6 +980,10 @@ class App:
 
     def close(self):
         self._clear_next_recording()
+        if self.recovery.running:
+            self.recovery.close_requested = True
+            self.status.set('正在结束设备重连并关闭…')
+            return
         if getattr(self, 'switching_views', False):
             self.close_after_views = True
             self.status.set('正在完成相机视角切换后关闭…')

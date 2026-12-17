@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """NVIDIA CAN endpoint. Passive until a new operator-authorized control lease."""
+import errno
 import fcntl
 import json
 import math
@@ -201,12 +202,56 @@ def record_latch(state, reason):
     state.latched.value = True
 
 
-def guard_process(parent, channel, state):
+class CanDetached(RuntimeError):
+    """Stop both SocketCAN owners. Only the service preflight can rebind."""
+
+
+def check_can_index(channel, expected):
+    try:
+        current = socket.if_nametoindex(channel)
+    except OSError as error:
+        # CPython reports an unknown interface as OSError without an errno.
+        if error.errno not in (None, errno.ENODEV, errno.ENXIO):
+            raise
+        raise CanDetached(f'{channel} 已断开，原 ifindex={expected}') from error
+    if current != expected:
+        raise CanDetached(f'{channel} 已重新枚举，ifindex={expected} -> {current}')
+
+
+def watch_can_link(channel, expected):
+    """Subscribe before validating the socket's generation to close the bind race."""
+    events = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, socket.NETLINK_ROUTE)
+    try:
+        events.bind((0, 1))  # RTMGRP_LINK
+        events.setblocking(False)
+        check_can_index(channel, expected)
+        return events
+    except BaseException:
+        events.close()
+        raise
+
+
+def check_can_event(events, channel, expected):
+    # Treat notifications only as hints. Losing carrier, a WiFi change or
+    # dropped notifications cannot prove that our CAN device was replaced.
+    try:
+        events.recv(1)
+    except BlockingIOError:
+        return
+    except OSError as error:
+        if error.errno != errno.ENOBUFS:
+            raise
+    check_can_index(channel, expected)
+
+
+def guard_process(parent, channel, state, can_index=None):
     bus = can_socket(channel)
     last_stop = 0.0
     last_failure = float('-inf')
     orphan_started = None
     try:
+        if can_index is not None:
+            check_can_index(channel, can_index)
         while not state.closed.wait(GUARD_POLL_S):
             now = time.monotonic()
             alive = os.getppid() == parent
@@ -259,7 +304,7 @@ def interface_metadata(cfg):
                    if x.startswith('ID_SERIAL_SHORT=')), None)
     if serial != cfg['can_serial'] or 'UP' not in data['flags'] or info.get('bittiming', {}).get('bitrate') != 1000000:
         raise RuntimeError('Follower USB-CAN identity or bitrate does not match configuration')
-    return {'channel': cfg['can_channel'], 'serial': serial, 'bitrate': 1000000,
+    return {'channel': cfg['can_channel'], 'serial': serial, 'bitrate': 1000000, 'ifindex': data['ifindex'],
             'interface': cfg['interface'], 'ip': cfg['local_ip']}
 
 
@@ -312,10 +357,12 @@ def main():
     if len(profiles) == 1:
         assert_wired(profiles[0])
     metadata = interface_metadata(cfg)
+    can_index = metadata.pop('ifindex', None)
     metadata['gripper_limit'] = gripper_limit
     lockfile = open(cfg['lock_file'], 'a')
     fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
     bus = can_socket(cfg['can_channel'])
+    can_events = watch_can_link(cfg['can_channel'], can_index) if can_index is not None else None
     sock = endpoint_socket(cfg['control_port'])
     local_path=cfg.get('local_events_socket',str(Path(__file__).resolve().parent/'local-events.sock'))
     Path(local_path).unlink(missing_ok=True)
@@ -327,7 +374,7 @@ def main():
     boot = uuid.uuid4().hex
     ctx = mp.get_context('spawn')
     state = GuardState(ctx)
-    guard = ctx.Process(target=guard_process, args=(os.getpid(), cfg['can_channel'], state))
+    guard = ctx.Process(target=guard_process, args=(os.getpid(), cfg['can_channel'], state, can_index))
     guard.start()
     running = True
     subscriber = None
@@ -400,11 +447,17 @@ def main():
                           **timing_log_fields(message, checked_at, received_at, lock_started, age_at)}, allow_nan=False), flush=True)
 
     print(json.dumps({'ready': metadata, 'boot': boot, 'motion': 'passive'}), flush=True)
+    readers = [sock, bus, local_sock]
+    if can_events is not None:
+        readers.append(can_events)
+    detached = None
     try:
         while running:
             now = time.monotonic()
             state.progress.value = now
-            ready, _, _ = select.select([sock, bus, local_sock], [], [], .002)
+            ready, _, _ = select.select(readers, [], [], .002)
+            if can_events in ready:
+                check_can_event(can_events, cfg['can_channel'], can_index)
             if local_sock in ready:
                 for _ in range(8):
                     try:local=json.loads(local_sock.recv(16384))
@@ -422,6 +475,10 @@ def main():
                         raw, ancillary, flags, _ = bus.recvmsg(16, 128)
                     except BlockingIOError:
                         break
+                    except OSError as error:
+                        if error.errno in (errno.ENODEV, errno.ENXIO):
+                            raise CanDetached(f"{cfg['can_channel']} 已断开: {error}") from error
+                        raise
                     cid, length, data = CAN_FRAME.unpack(raw)
                     if cid & 0x20000000:
                         if state.armed.value and not state.latched.value:
@@ -577,10 +634,15 @@ def main():
                 feed.flush()
             if now >= feed.next_accept:
                 feed.accept(now)
+    except CanDetached as error:
+        # Leave via the normal stop path, never rebind a live operation.
+        # systemd runs the serial/bitrate preflight and creates a new boot
+        # nonce, a fresh guard and an unclaimed, passive endpoint.
+        detached = str(error)
     finally:
         try:
             if state.armed.value:
-                trip()
+                trip(reason=detached or 'ARM 请求停止')
         finally:
             state.closed.set()
             guard.join(2)
@@ -590,8 +652,12 @@ def main():
             sock.close()
             local_sock.close();Path(local_path).unlink(missing_ok=True)
             feed.close()
+            if can_events is not None:
+                can_events.close()
             bus.close()
             lockfile.close()
+    if detached:
+        print(json.dumps(dict(event='CAN_DETACHED', reason=detached), ensure_ascii=False), flush=True)
 
 
 if __name__ == '__main__':

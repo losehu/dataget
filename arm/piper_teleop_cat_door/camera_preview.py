@@ -48,7 +48,8 @@ class CameraPane(tk.Frame):
         self.canvas.itemconfigure(self.image_id, image='')
         self.image = self.photo = self.shown_frame = self.shown_usb = None
         self.camera = camera
-        self.title_text = camera.get('label', camera['name']) + '  ·  ' + camera['name']
+        from operator_messages import camera_label
+        self.title_text = camera_label(camera)
         if camera.get('identity_method') == 'uvc_port':
             self.title_text += '  ·  ' + camera['usb_path']
         self.update_usb(None)

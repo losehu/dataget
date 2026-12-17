@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import struct
 import subprocess
 import threading
@@ -42,21 +43,29 @@ def check_gripper_effort(cfg, remote):
                            f'{limit / 1000:g} N·m，请检查两端的 gripper_effort 配置')
 
 
-def check_interfaces(cfg):
-    for channel in (cfg['leader'],):
-        props = subprocess.check_output(['udevadm', 'info', '-q', 'property', '-p',
-                                         '/sys/class/net/' + channel], text=True)
-        if 'ID_SERIAL=' + cfg['adapter_serials'][channel] not in props.splitlines():
-            raise RuntimeError(channel + ' USB-CAN 序列号不匹配，拒绝控制。')
-        info = json.loads(subprocess.check_output(['ip', '-j', '-details', 'link', 'show', channel]))[0]
-        if 'UP' not in info['flags'] or info['linkinfo']['info_data']['bittiming']['bitrate'] != 1000000:
-            raise RuntimeError(channel + ' 必须已启用且为 1 Mbps。')
-        if info['linkinfo']['info_data']['state'] != 'ERROR-ACTIVE':
-            raise RuntimeError(channel + ' CAN 总线处于异常状态，请先检查连接后重新启动 CAN 接口。')
+def _check_leader(cfg):
+    channel = cfg['leader']
+    props = subprocess.check_output(['udevadm', 'info', '-q', 'property', '-p',
+                                     '/sys/class/net/' + channel], text=True)
+    if 'ID_SERIAL=' + cfg['adapter_serials'][channel] not in props.splitlines():
+        raise RuntimeError(channel + ' USB-CAN 序列号不匹配，拒绝控制。')
+    info = json.loads(subprocess.check_output(['ip', '-j', '-details', 'link', 'show', channel]))[0]
+    if 'UP' not in info['flags'] or info['linkinfo']['info_data']['bittiming']['bitrate'] != 1000000:
+        raise RuntimeError(channel + ' 必须已启用且为 1 Mbps。')
+    if info['linkinfo']['info_data']['state'] != 'ERROR-ACTIVE':
+        raise RuntimeError(channel + ' CAN 总线处于异常状态，请先检查连接后重新启动 CAN 接口。')
+
+
+def _check_follower(cfg):
     remote = get_link().require_ready()
     if (remote['serial'] != cfg['remote_adapter_serial'] or remote['bitrate'] != 1000000):
         raise RuntimeError('LubanCat 从臂 USB-CAN 身份不匹配，拒绝控制')
     check_gripper_effort(cfg, remote)
+
+
+def check_interfaces(cfg):
+    _check_leader(cfg)
+    _check_follower(cfg)
 
 
 @contextlib.contextmanager
@@ -218,6 +227,8 @@ class CanReader:
 
     def __init__(self, channel):
         self.channel = channel
+        # SocketCAN binds to an interface index. Replugging can reuse the name.
+        self.ifindex = None if channel == 'netcan0' else socket.if_nametoindex(channel)
         if channel == 'netcan0':
             # Readers are rebuilt on idle transport switches. Local CAN and
             # explicit limits such as the MIT effort check stay unchanged.
@@ -227,6 +238,7 @@ class CanReader:
         self.lock = threading.Lock()
         self.closed = threading.Event()
         self.error = None
+        self.fault_latched = False
         self.fault_sequence = 0
         self.last_fault_at = 0.0
         self.error_history = collections.deque(maxlen=64)
@@ -251,7 +263,7 @@ class CanReader:
                 with self.lock:
                     self.frames[m.arbitration_id] = (bytes(m.data), stamp)
         except Exception as e:
-            self.error = str(e)
+            self.error = self.error or str(e) or type(e).__name__
 
     def handle_error_frame(self, can_id, data):
         now = time.monotonic()
@@ -260,6 +272,7 @@ class CanReader:
         with self.lock:
             self.error_history.append(event)
             if event['fatal']:
+                self.fault_latched = True
                 self.fault_sequence += 1
                 self.last_fault_at = now
                 self.error = self.error or describe_can_error(self.channel, event)
@@ -287,6 +300,7 @@ class CanReader:
                     or time.monotonic()-self.last_fault_at < quiet_seconds):
                 raise RuntimeError(self.error or self.channel+' CAN 仍不稳定，暂不恢复')
             self.frames.clear()
+            self.fault_latched = False
             self.error = None
 
     def get(self, ids, max_age=None):
@@ -365,8 +379,11 @@ class CanReader:
             raise RuntimeError(self.channel + ' 夹爪为角度模式，需要行程模式。')
         return np.r_[q, grip / 1e6], np.array([t for _, t in frames], dtype=np.float64)
 
+    def status_frames(self):
+        return self.get([0x2A1] + list(range(0x261, 0x267)) + [0x2A8], max_age=max(.25, self.max_age))
+
     def status(self, require_enabled=False, allow_estop=False):
-        frames = self.get([0x2A1] + list(range(0x261, 0x267)) + [0x2A8], max_age=max(.25, self.max_age))
+        frames = self.status_frames()
         status = frames[0][0]
         enabled = [bool(d[5] & 0x40) for d, _ in frames[1:7]]
         faults = [d[5] & 0xBF for d, _ in frames[1:7]]
@@ -382,6 +399,52 @@ class CanReader:
         self.closed.set()
         self.thread.join(1)
         self.bus.shutdown()
+
+
+def reader_needs_reopen(reader) -> bool:
+    """Only detect transport loss. A silent arm or a latched fault is not a disconnect."""
+    if reader.closed.is_set():
+        return False
+    if not reader.thread.is_alive():
+        return True
+    if isinstance(reader.bus, RemoteBus):
+        return False
+    try:
+        return socket.if_nametoindex(reader.channel) != reader.ifindex
+    except OSError:
+        return True
+
+
+def reopen_reader(cfg, reader) -> CanReader:
+    """Idle worker only. The caller owns the old reader until the swap completes."""
+    channel = reader.channel
+    if channel == cfg['leader'] and channel != 'netcan0':
+        index = socket.if_nametoindex(channel)
+        check = _check_leader
+    elif channel == cfg['follower'] == 'netcan0':
+        index = None
+        check = _check_follower
+    else:
+        raise RuntimeError('CAN 接口与配置不符，拒绝重连')
+    if reader.closed.is_set() or (index == reader.ifindex and reader.thread.is_alive()):
+        raise RuntimeError(channel + ' 接收接口无需重开')
+    check(cfg)
+    new = CanReader(channel)
+    try:
+        if new.ifindex != index or reader_needs_reopen(new):
+            raise RuntimeError(channel + ' 重连时设备发生变化或接收线程退出')
+        # A transport exception after a fatal frame must not clear that latch.
+        # On the same interface the old worker is already stopped.
+        if index == reader.ifindex and reader.fault_latched:
+            with new.lock:
+                new.error = new.error or reader.error
+                new.fault_latched = True
+                new.fault_sequence += reader.fault_sequence
+                new.last_fault_at = max(new.last_fault_at, reader.last_fault_at)
+        return new
+    except Exception:
+        new.close()
+        raise
 
 
 def joint_speed_limits(cfg):

@@ -307,6 +307,31 @@ def _confirmed_abort(attrs, episode_id, frames, status, report):
     return True
 
 
+def _unjoined_local_can(attrs, status, aborted):
+    """Only an interrupted or explicitly discarded local-CAN recording may skip join_host."""
+    version = attrs.get('local_can_version')
+    if (attrs.get('recording_host') != 'cat' or not isinstance(version, (int, np.integer))
+            or isinstance(version, bool) or version != 1 or 'host_metadata_matched_frames' in attrs
+            or not isinstance(attrs.get('complete'), (bool, np.bool_)) or attrs['complete']):
+        return False
+    if aborted:
+        # _confirmed_abort already checked the evidence. Never authorize a move.
+        return True
+
+    # A complete recording discarded *at review* still requires all host data.
+    # Backspace skips the join before closing the file and records that decision.
+    if (status != 'discarded' or attrs.get('diagnostic') or attrs.get('quality_only_abort')
+            or attrs.get('retained_with_issues') or 'recording_aborted' not in attrs
+            or not all(isinstance(attrs.get(k), (bool, np.bool_)) and attrs[k]
+                       for k in ('operator_discarded', 'quality_checked'))):
+        return False
+    quality = json.loads(attrs.get('quality_json', '{}'))
+    local = quality.get('local_can', {})
+    return (quality.get('operator_discarded') is True and not quality.get('fatal_error')
+            and not quality.get('recording_aborted') and local.get('version') == 1
+            and local.get('host_metadata_matched_frames') == 0)
+
+
 def verify_cat(path, episode_id, frames, status, *, abort_report=None):
     """Verify Cat-native MP4s before the archive may delete their only source.
 
@@ -344,7 +369,11 @@ def verify_cat(path, episode_id, frames, status, *, abort_report=None):
         cams = [c['name'] for c in cfg['cameras']]
         _check(cams and len(set(cams)) == len(cams) and set(f[IMAGES]) == set(cams),
                'Cat camera set mismatch')
-        for name in ['timestamp', 'observations/qpos', 'leader/qpos', 'timing/anchor_monotonic'] + [
+        if 'leader/qpos' in f:
+            _check(len(f['leader/qpos']) == frames, 'unaligned leader/qpos')
+        else:
+            _check(_unjoined_local_can(attrs, status, aborted), 'missing leader/qpos')
+        for name in ['timestamp', 'observations/qpos', 'timing/anchor_monotonic'] + [
                 'timing/' + cam + '/capture_monotonic' for cam in cams]:
             _check(len(f[name]) == frames, 'unaligned ' + name)
         if 'base/command' in f:

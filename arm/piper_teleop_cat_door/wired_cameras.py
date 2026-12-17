@@ -62,6 +62,8 @@ class Cameras:
         try:
             link = get_link()
             link.require_ready()
+            if self.closed.is_set():
+                return
             stream_cfg=link.cfg
             profile = stream_cfg.get('connection_profile', 'ethernet')
             self.link_label = 'WiFi' if profile == 'wifi' else '有线'
@@ -73,6 +75,9 @@ class Cameras:
             oldest = CAPTURE_MAX_AGE + self.network_slack
             earliest = -.005 - (timing['clock_uncertainty'] if self.network_slack else 0.)
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if self.closed.is_set():
+                self.socket.close()
+                return
             compact_preview = (self.cfg.get('record_on_nvidia')
                                and profile in ('usb_rndis', 'ethernet', 'wifi'))
             if compact_preview:
@@ -160,7 +165,7 @@ class Cameras:
                     previous[name] = item['number']
         except Exception as error:
             if not self.closed.is_set():
-                self.errors['wired'] = str(error)
+                self.errors['wired'] = str(error) or type(error).__name__
 
     def previews(self):
         """A stale thumbnail must not freeze other panes or count as live video."""
@@ -168,7 +173,8 @@ class Cameras:
 
     def latest(self, *, preview_only=False):
         if self.errors:
-            raise RuntimeError(self.link_label + '摄像头: ' + str(self.errors))
+            raise RuntimeError(self.errors.get('wired') or self.errors.get('recording_connection')
+                               or str(self.errors))
         with self.lock:
             result = {name: values[-1] for name, values in self.buffers.items() if values}
         limit = CAPTURE_MAX_AGE + self.network_slack
@@ -199,7 +205,8 @@ class Cameras:
             stamp = status.get('t')
             if status.get('error'):
                 if status['error'] == 'LubanCat 本地相机尚未就绪或采集超时':
-                    raise CaptureNotReady('LubanCat 相机采集端异常：' + status['error'])
+                    raise CaptureNotReady('LubanCat 相机采集端异常：' +
+                                          str(status.get('camera_detail') or status['error']))
                 raise RuntimeError('LubanCat 相机采集端异常：' + str(status['error']))
             if not finite_number(stamp) or now - link.clock.local(stamp) > limit:
                 raise RuntimeError('LubanCat 本地采集状态心跳中断')

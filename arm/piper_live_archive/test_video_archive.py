@@ -73,6 +73,22 @@ def interrupted_payload(i, *, status='discarded', legacy=False, finalized=False,
     return buf.getvalue()
 
 
+def unjoined_payload(*, aborted=False, corrupt=False):
+    """The RK3588 has sealed the MP4s but never reached join_host()."""
+    data = (interrupted_payload(1, finalized=True, corrupt=corrupt) if aborted
+            else cat_payload(corrupt=corrupt))
+    buf = io.BytesIO(data)
+    with h5py.File(buf, 'r+') as f:
+        del f['leader']
+        f.attrs.update(recording_host='cat', local_can_version=1, complete=False,
+                       review_status='discarded', operator_discarded=not aborted,
+                       recording_aborted=aborted, video_finalized=True,
+                       quality_checked=not aborted, quality_json=json.dumps(dict(
+                           operator_discarded=not aborted, recording_aborted=aborted,
+                           local_can=dict(version=1, host_metadata_matched_frames=0))))
+    return buf.getvalue()
+
+
 class ArchivePackingTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -277,6 +293,57 @@ class ArchivePackingTests(unittest.TestCase):
         self.move(1, 'discarded', payload=buf.getvalue())
         self.assertEqual(self.client.status['cat_hevc_verified'], 1)
         self.assertFalse(self.client.status['diagnostic_ids'])
+
+    def test_local_can_backspace_without_leader_moves_after_verification(self):
+        self.client.verify_errors['1'] = 'previous verification failure'
+        data = unjoined_payload()
+        source, job = self.move(1, 'discarded', payload=data)
+        self.assertEqual(source.read_bytes(), data)
+        self.assertFalse(job.exists())
+        self.assertEqual(self.client.status['cat_hevc_verified'], 1)
+        self.assertFalse(self.client.status['video_verify_errors'])
+        self.assertEqual(self.client.status['by_status'], {'discarded': 1})
+
+    def test_local_can_sealed_abort_without_leader_keeps_source_once(self):
+        report = dict(recording_host='cat', path='/raw/episode_000001.aborted.hdf5',
+                      frames=3, error='控制停止')
+        self.move(1, 'discarded', payload=unjoined_payload(aborted=True),
+                  report=report, diagnostic=True)
+        self.peer.rpc.assert_not_called()
+        self.assertEqual(self.client.eligible(self.snapshot), ([], 0))
+        self.assertEqual(self.client.status['diagnostic_ids'], [1])
+        self.assertFalse(self.client.rows)
+
+    def test_unjoined_video_still_requires_all_camera_streams(self):
+        for aborted in (False, True):
+            with self.subTest(aborted=aborted), self.assertRaisesRegex(live.RemoteError, 'SHA-256'):
+                self.move(1, 'discarded', payload=unjoined_payload(aborted=aborted, corrupt=True))
+            self.peer.rpc.assert_not_called()
+        self.assertFalse((self.client.root/'diagnostics').exists())
+
+    def test_unjoined_exception_requires_matching_discard_or_abort(self):
+        path = self.batch/'discarded'/'episode_000001.hdf5'
+        data = unjoined_payload()
+        for changes in (dict(review_status='accepted'), dict(operator_discarded=False),
+                        dict(complete=True), dict(quality_checked=False),
+                        dict(host_metadata_matched_frames=3), dict(local_can_version=2),
+                        dict(recording_host='arm'), dict(quality_json='{"operator_discarded":false}')):
+            with self.subTest(changes=changes):
+                path.write_bytes(data)
+                with h5py.File(path, 'r+') as f:
+                    f.attrs.update(changes)
+                with self.assertRaisesRegex(ValueError, 'leader/qpos'):
+                    codec.verify_cat(path, 1, 3, changes.get('review_status', 'discarded'))
+        for field in ('leader/qpos', 'timestamp', 'observations/qpos',
+                      'timing/anchor_monotonic', 'timing/cam2/capture_monotonic'):
+            with self.subTest(field=field):
+                path.write_bytes(data)
+                with h5py.File(path, 'r+') as f:
+                    if field in f:
+                        del f[field]
+                    f.create_dataset(field, shape=(2,))
+                with self.assertRaisesRegex(ValueError, 'unaligned ' + field):
+                    codec.verify_cat(path, 1, 3, 'discarded')
 
     def test_verification_backoff_is_not_a_drained_queue(self):
         opts = self.client.o

@@ -9,11 +9,51 @@ import threading
 import time
 
 from wired_common import ROOT
+from camera_roles import ROLE_DEFAULTS
 from camera_usb import dcxin_port, usb_status
 
 PIPE_BYTES = 1 << 20
 
 EVENT_SOCKET=str(ROOT/'local-events.sock')
+
+
+class CameraFailure(RuntimeError):
+    """One capture stream failed and this preview session must close."""
+
+
+class CameraNotReady(RuntimeError):
+    def __init__(self, detail):
+        # Older ARM clients use the exact message to allow startup warmup.
+        super().__init__('LubanCat 本地相机尚未就绪或采集超时')
+        self.camera_detail = detail
+
+
+def camera_label(camera):
+    name = camera['name']
+    role = camera.get('role', ROLE_DEFAULTS.get(name, {}).get('role'))
+    label = {'wrist': '腕部相机', 'top_left': '左上相机', 'top_right': '右上相机'}.get(
+        role, camera.get('label') or '相机')
+    port = camera.get('usb_path')
+    return f'{label}（{name}' + (f'，USB {port}' if port else '') + '）'
+
+
+def camera_reason(error, process=None):
+    if isinstance(error, EOFError):
+        if process is not None and process.poll() is not None:
+            return '采集进程已退出'
+        return '采集进程已停止输出画面'
+    if isinstance(error, FileNotFoundError):
+        if Path(error.filename or '').name == 'v4l2_capture':
+            return '找不到采集程序'
+        return '未识别，请检查相机连接'
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        return '等待相机响应超时'
+    if isinstance(error, PermissionError):
+        return '没有访问相机的权限'
+    if isinstance(error, ValueError):
+        return '采集数据格式异常'
+    action = '无法启动' if process is None else '采集中断'
+    return action + '，' + (' '.join(str(error).split()) or type(error).__name__)[:125]
 
 
 def local_event(message):
@@ -29,6 +69,7 @@ class LocalCameras:
         selected_mode(cfg)
         self.cfg=cfg;self.lock=threading.Lock();self.closed=threading.Event()
         self.errors={};self.processes=[];self.threads=[]
+        self.labels={c['name']:camera_label(c) for c in cfg['cameras']}
         self.buffers={c['name']:deque(maxlen=120) for c in cfg['cameras']}
         self.counters={c['name']:dict(frames=0,skipped=0,backwards=0) for c in cfg['cameras']}
         cameras = cfg['cameras']
@@ -40,14 +81,17 @@ class LocalCameras:
         try:
             for camera in cameras:
                 native = camera.get('identity_method') == 'uvc_port'
-                device = camera_device(camera, identities)
-                usb = usb_status(device, camera=camera)
-                # Buffer the JPEG pipe so parsing the frame header does not read one byte at a time.
-                process = subprocess.Popen(
-                    [str(ROOT/'v4l2_capture'), device, str(cfg['width']), str(cfg['height']),
-                     str(cfg['fps']), '--mjpeg' if native else '--jpeg'],
-                    stdout=subprocess.PIPE, bufsize=64 * 1024,
-                )
+                try:
+                    device = camera_device(camera, identities)
+                    usb = usb_status(device, camera=camera)
+                    # Buffer the JPEG pipe to avoid reading the frame header one byte at a time.
+                    process = subprocess.Popen(
+                        [str(ROOT/'v4l2_capture'), device, str(cfg['width']), str(cfg['height']),
+                         str(cfg['fps']), '--mjpeg' if native else '--jpeg'],
+                        stdout=subprocess.PIPE, bufsize=64 * 1024,
+                    )
+                except Exception as error:
+                    raise CameraFailure(self.labels[camera['name']] + camera_reason(error)) from error
                 self.processes.append(process)
                 # A 64 KiB pipe holds a quarter of a 720p JPEG, so every frame needed
                 # 4-5 reads (each re-taking the GIL) and the encoder blocked whenever
@@ -82,15 +126,30 @@ class LocalCameras:
                                     count['skipped']+=max(0,number-previous-1);count['backwards']+=int(number<=previous)
                                 previous=number
                     except Exception as error:
-                        if not self.closed.is_set():self.errors[camera['name']]=str(error)
+                        if not self.closed.is_set():
+                            reason = camera_reason(error, process)
+                            with self.lock:self.errors[camera['name']]=reason
                 thread=threading.Thread(target=capture,daemon=True);thread.start();self.threads.append(thread)
         except Exception:
             self.close();raise
     def latest(self):
-        if self.errors:raise RuntimeError('LubanCat 本地相机异常：'+str(self.errors))
-        with self.lock:frames={name:values[-1] for name,values in self.buffers.items() if values}
-        if len(frames)!=len(self.buffers) or any(time.monotonic()-f['arrival_t']>.2 or not f['clock_valid'] for f in frames.values()):
-            raise RuntimeError('LubanCat 本地相机尚未就绪或采集超时')
+        labels = getattr(self, 'labels', {})
+        with self.lock:
+            if self.errors:
+                raise CameraFailure('；'.join(labels.get(n,n)+why for n,why in self.errors.items()))
+            frames={name:values[-1] for name,values in self.buffers.items() if values}
+        now = time.monotonic()
+        pending = []
+        for name in self.buffers:
+            frame = frames.get(name)
+            if frame is None:
+                pending.append(labels.get(name,name)+'尚未收到首帧')
+            elif now-frame['arrival_t']>.2:
+                pending.append(labels.get(name,name)+'超过 200 毫秒未更新')
+            elif not frame['clock_valid']:
+                pending.append(labels.get(name,name)+'图像时间戳异常')
+        if pending:
+            raise CameraNotReady('；'.join(pending))
         return frames
     def counter_snapshot(self):
         with self.lock:return {name:dict(count) for name,count in self.counters.items()}
