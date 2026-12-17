@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 import uuid
+import wifi_trace
 
 from control_timing import current_cycle, request_realtime
 from link_timing import WIRED_TIMING, timing as link_timing
@@ -175,6 +176,7 @@ class TargetStream:
 
 
 class Link:
+    trace = None
     timing = WIRED_TIMING
     follow_deadline = None
     stream = None
@@ -187,6 +189,7 @@ class Link:
         self.last_follow_ok = float('-inf')
         self.key = key_bytes(self.cfg)
         self.sock = udp_socket(self.cfg)
+        self.trace = wifi_trace.attach(self.sock, 'host', self.cfg.get('connection_profile') == 'wifi')
         self.peer = (self.cfg['peer_ip'], self.cfg['control_port'])
         self.client = uuid.uuid4().hex
         self.operation = None
@@ -247,15 +250,20 @@ class Link:
             packet = encode(message, self.key)
             if timing is not None:
                 timing.mark('udp_encoded')
-            try:
-                udp_send(self.sock, packet, self.peer, self.cfg)
-            except OSError as exc:
-                # ENOBUFS: nothing was queued. One immediate retry only, with
-                # the original timestamp, sequence number and authorization.
-                if exc.errno != errno.ENOBUFS:
-                    raise
-                self.tx_retries += 1
-                udp_send(self.sock, packet, self.peer, self.cfg)
+            for attempt in range(2):
+                try:
+                    udp_send(self.sock, packet, self.peer, self.cfg)
+                except OSError as exc:
+                    if self.trace:
+                        self.trace.write(0, message, len(packet), exc.errno or errno.EIO)
+                    # No packet queued. Retry ENOBUFS once with identical bytes.
+                    if attempt or exc.errno != errno.ENOBUFS:
+                        raise
+                    self.tx_retries += 1
+                else:
+                    if self.trace:
+                        self.trace.write(0, message, len(packet))
+                    break
             if timing is not None:
                 timing.mark('udp_sent')
             return sent, estimate
@@ -295,6 +303,10 @@ class Link:
                 fields['refresh_follow_mode'] = refresh_mode
             if len(stream.pending) >= 64:
                 raise RuntimeError('WiFi 未确认目标过多，停止保护')
+            # Only acknowledge verified CAN receipts from this operation.
+            # A submitted or superseded sequence is never a receipt.
+            if stream.confirmed and (self.metadata or {}).get('target_ack_tail_v1') is True:
+                fields['ack_through'] = stream.confirmed
             request = uuid.uuid4().hex
             stream.seq += 1
             cycle = current_cycle()
@@ -369,6 +381,8 @@ class Link:
                 fail(reason)
         finally:
             actor[3].set()
+        if self.trace:
+            self.trace.write(2, 'LINK_STOP')
         if reason != getattr(self, '_last_stop_reason', None):
             self._last_stop_reason = reason
             try:
@@ -511,10 +525,17 @@ class Link:
 
     def run(self):
         request_realtime('ack')
+        trace = self.trace
+        last_ended = None
         hello_at = ping_at = heartbeat_at = 0.0
         while not self.closed.is_set():
             now = time.monotonic()
             try:
+                if trace:
+                    actor = self.actor
+                    if actor and actor[3] is not last_ended and actor[3].is_set():
+                        trace.write(2, 'CONTROL_END')
+                        last_ended = actor[3]
                 if self.stream is not None:
                     with self.lock:
                         if self.stream is not None and self.actor and not self.actor[3].is_set():
@@ -539,18 +560,24 @@ class Link:
                     continue
                 for _ in range(128):
                     try:
-                        packet, address = udp_receive(self.sock, self.cfg)
+                        packet, address = udp_receive(trace or self.sock, self.cfg)
                     except BlockingIOError:
                         break
                     except ValueError:
+                        if trace:
+                            trace.write(1, result=-5)
                         continue
                     if address != self.peer:
+                        if trace:
+                            trace.write(1, result=-5)
                         continue
                     try:
                         message = decode(packet, self.key)
                     except ValueError:
                         # Rejected datagrams must never renew the peer lease.
                         self.invalid_packets += 1
+                        if trace:
+                            trace.write(1, result=-1)
                         continue
                     arrived = time.monotonic()
                     if message['type'] == 'HELLO':
@@ -569,7 +596,11 @@ class Link:
                                 self.clock_recovery = None
                         self.boot = message['boot']
                         self.metadata = message['metadata']
+                        if trace:
+                            trace.pair(self.client, self.boot)
                     if message.get('boot') != self.boot or message['seq'] <= self.remote_sequence:
+                        if trace:
+                            trace.write(1, message, result=-3 if message.get('boot') != self.boot else -2)
                         continue
                     if self.peer_seen.value and arrived-self.peer_seen.value > self.timing['peer_timeout']:
                         self.stop_actor('%.1f ms 未收到 LubanCat 报文' % ((arrived-self.peer_seen.value)*1000))
@@ -578,6 +609,8 @@ class Link:
                             self.clock_recovery = None
                     self.remote_sequence = message['seq']
                     self.peer_seen.value = arrived
+                    if trace:
+                        trace.write(1, message)
                     kind = message['type']
                     if kind == 'PONG':
                         if message.get('clock_domain') != RAW_CLOCK:
@@ -629,6 +662,8 @@ class Link:
         self.thread.join(2)
         self.route_thread.join(1)
         self.sock.close()
+        if self.trace:
+            self.trace.close()
         with self.lock:
             for done, result, _ in self.pending.values():
                 result.update(ok=False, error='连接方式已切换')

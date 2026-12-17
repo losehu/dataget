@@ -174,6 +174,12 @@ class FollowIntegration(unittest.TestCase):
                 self.now += .0005
                 yield
                 self.now += .0005
+                # Each intervening lost ACK adds one precise timestamp to
+                # the next receipt. Delivery of #12 resets the returned tail.
+                replies = (arm.decode(p, self.link.key) for p in self.rx)
+                reply, = (msg for msg in replies if msg.get('target_seq') == n)
+                self.assertEqual([pair[0] for pair in reply['applied']],
+                                 list(range(n - (n - 1) % 12, n + 1)))
                 if n % 12:
                     self.rx = deque(p for p in self.rx if arm.decode(p, self.link.key)['type'] != 'ACK')
                 self.pump()
@@ -186,6 +192,67 @@ class FollowIntegration(unittest.TestCase):
             self.assertGreater(max(c.rtt_ms for c in accepted), 75)
 
         self.exercise(scenario)
+
+    def test_ack_tail_negotiation_and_wire_size(self):
+        def scenario():
+            yield from self.connect()
+            self.assertIs(self.link.metadata.get('target_ack_tail_v1'), True)
+            start = self.now
+            sizes = {}
+            for n in range(1, 35):
+                self.now = start + n/120
+                # Emulate an old board that advertises asynchronous follow
+                # but has no support for receipt watermarks.
+                if n == 34:
+                    self.link.metadata.pop('target_ack_tail_v1')
+                self.assertEqual(self.link.submit_target(target(n, False)), n)
+                packet = self.tx[-1]
+                request = arm.decode(packet, self.link.key)
+                if n in (1, 34):
+                    self.assertNotIn('ack_through', request)
+                else:
+                    self.assertEqual(request['ack_through'], n-1)
+                self.now += .0005
+                yield
+                reply_packet, = (p for p in self.rx
+                                 if arm.decode(p, self.link.key).get('target_seq') == n)
+                reply = arm.decode(reply_packet, self.link.key)
+                self.assertEqual(len(reply['applied']), 32 if n == 34 else 1)
+                sizes[n] = len(packet) + len(reply_packet)
+                self.now += .0005
+                self.pump()
+                self.assertEqual([r.seq for r in self.link.drain_targets()], [n])
+            # Include the extra TARGET field when checking total wire savings.
+            self.assertLess(sizes[33] + 300, sizes[34])
+            self.assertEqual(len(self.writes), 34)
+            self.assertEqual(len(self.records), 34)
+            self.assertFalse(self.stop.is_set())
+
+        self.exercise(scenario)
+
+    def test_trace_does_not_repeat_latch_or_change_receipts(self):
+        logs = {'cat': Mock(), 'host': Mock()}
+
+        def scenario():
+            yield from self.connect()
+            self.link.submit_target(target(1, False))
+            yield
+            self.pump()
+            self.assertEqual([r.seq for r in self.link.drain_targets()], [1])
+            self.stop.set()
+            for _ in range(4):
+                self.now += .025
+                self.pump()
+                yield
+            self.assertEqual(len(self.records), 1)
+            self.assertEqual(len(self.writes), 1)
+
+        with patch.object(arm.wifi_trace, 'attach', side_effect=lambda sock, role, enabled: logs[role]):
+            self.exercise(scenario)
+        self.assertEqual(logs['cat'].pair.call_args, logs['host'].pair.call_args)
+        self.assertTrue(logs['cat'].pair.called)
+        self.assertEqual(sum(call.args == (2, 'TRIP') for call in logs['cat'].write.call_args_list), 1)
+        self.assertTrue(any(call.args == (2, 'CONTROL_END') for call in logs['host'].write.call_args_list))
 
     def test_clock_resync_ignores_inflight_target_and_recovers_lost_resume_ack(self):
         def scenario():

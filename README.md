@@ -350,7 +350,31 @@ WiFi 上三路缩略图合计限制为 320 KiB/s，按 3 KiB 分块发送，目�
 
 主机保留 250 ms 确认时限，板端在异步跟随期间独立检查 250 ms 目标更新时限。心跳不能代替新目标。主机原有 120 ms 链路看门狗、控制循环、界面、两端时效和机械臂反馈保护仍可提前停止跟随。停止后需要操作员重新启动。
 
+若 WiFi 握手同时声明 `target_ack_tail_v1`，主机在下一条目标中带上本次认领已核对的下发序号 `ack_through`。板端每次下发仍立即回执，只省略对方已经确认的历史时间戳。回包丢失时，下个回包会带上尚未确认的记录。板端仍保存最近 32 条真实写入记录。旧主机、异常序号或找不到对应记录时返回完整窗口。
+
 在 `arm/piper_teleop_cat_door` 运行 `python3 -m unittest test_async_follow_offline test_async_follow_integration`，在 `cat/piper_wired_node` 运行 `python3 -m unittest test_async_target_offline`。测试使用模拟总线，不驱动机械臂。
+
+### WiFi 控制链路排查
+
+主机和板端在 Linux 的 `/dev/shm/piper-wifi-<进程用户的 UID>/` 分别保存 `host.bin` 和 `cat.bin`，各自保留一份 `.previous.bin`。每份约 18 MiB，可容纳最近 262144 条事件，写满覆盖最旧记录，重启后清空。遇到停跟随请尽快复制两端文件，若已重开程序，可查找上一份。文件只含时间、报文种类、序号、长度、队列统计、会话摘要和事件码，不含密钥、原始指令、关节角或图像。分配失败时禁用诊断，原有控制与保护继续工作。
+
+在仓库根目录分析两份副本，可加 `--json` 查看详细数值。
+
+```sh
+python3 tools/wifi_trace_report.py --host host.bin --cat cat.bin
+```
+
+- 先核对两端会话是否重叠、日志是否有缺口、系统时间有无跳变。只比较同一端的时间差。
+- 对照发送端成功提交的时刻、对端内核收包时刻和程序验签时刻。发送连续但对端内核集中收到，说明延迟发生在应用收包之前。内核已收到而程序迟迟未处理，查本机队列、线程调度和解码。
+- 本地发送失败、UDP 套接字发送内存和收包队列溢出计数可帮助定位本机拥堵。驱动可能提前释放套接字内存。窗口内未见的包也可能丢在驱动或系统队列，单凭端点日志无法确认无线空口丢包。
+- `LINK_STOP` 是链路触发停止，`CONTROL_END` 记录检测到控制结束，`TRIP` 记录板端锁停，`REJECT_TIME` 表示时效拒绝。以控制日志核对具体原因。
+
+维护时可用 `tools/wifi_link_probe.py` 做无动作测试。先退出采集，确认没有跟随、回位、录像或归档。两端使用同一随机令牌（`openssl rand -hex 16`），先在板端启动，再在主机启动。探针仅用独立热点上的 UDP 46430 和 46431 发送模拟报文，既不接触机械臂，也不修改驱动。可选的 `--preview` 是 192 kB/s 的低优先级 UDP 模拟负载，现场真实预览使用 TCP。缩短驱动重排等待需要按设备对照验证，不随安装包更改默认值。
+
+```sh
+python3 tools/wifi_link_probe.py --role cat  --seconds 45 --token "$TOKEN" --preview
+python3 tools/wifi_link_probe.py --role host --seconds 45 --token "$TOKEN" --preview
+```
 
 ### 手柄传输诊断
 

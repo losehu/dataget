@@ -14,6 +14,7 @@ import socket
 import struct
 import time
 import uuid
+import wifi_trace
 
 from wired_common import (CAN_FRAME, age_rejection, assert_wired, can_socket, config, damping_stop,
                           LEGACY_GRIPPER_LIMIT, checked_gripper_effort,
@@ -93,6 +94,7 @@ class LatestTarget:
         self.highest = 0
         self.first_id = None
         self.applied = deque(maxlen=TARGET_HISTORY)
+        self.ack_through = 0
         self.resumed_token = None
 
     def offer(self, message, received_at, state, recovery, timing, gripper_limit):
@@ -137,9 +139,18 @@ class LatestTarget:
         if resumed:
             self.resumed_token = message['resume_token']
         self.applied.append((message['target_seq'], reply['sent']))
-        # Re-publish exact CAN timestamps for joining host metadata when an
-        # earlier ACK was lost. These are receipts, never queued commands.
-        reply['applied'] = list(self.applied)
+        # The authenticated dispatcher binds TARGET to this CLAIM. Trim only
+        # the wire copy, and only at an actual earlier CAN write. A skipped
+        # target, stale watermark or legacy peer gets the full rolling log.
+        tail = list(self.applied)
+        through = message.get('ack_through')
+        if type(through) is int and self.ack_through <= through < message['target_seq']:
+            for i in range(len(tail) - 2, -1, -1):
+                if tail[i][0] == through:
+                    self.ack_through = through
+                    tail = tail[i+1:]
+                    break
+        reply['applied'] = tail
 
 
 def age_inputs(message, mono):
@@ -450,6 +461,7 @@ def main():
     state = GuardState(ctx)
     guard = ctx.Process(target=guard_process, args=(os.getpid(), cfg['can_channel'], state, can_index))
     guard.start()
+    trace = wifi_trace.attach(sock, 'cat', any(p.get('connection_profile') == 'wifi' for p in profiles))
     running = True
     subscriber = None
     subscriber_cfg = None
@@ -458,6 +470,7 @@ def main():
     client_id = None
     operation = None
     used_operations = set()
+    last_traced_stop = None
     client_seq = -1
     sequence = 0
     pending = []
@@ -482,12 +495,23 @@ def main():
             return
         sequence += 1
         message = {'type': kind, 'boot': boot, 'seq': sequence, **fields}
+        endpoint = route or subscriber_cfg
+        # The independent watchdog sends STOP from a separate socket.
+        # Its one-off ACKs cannot be matched to the subscriber's RX stream.
+        log_tx = (trace if address == subscriber and endpoint is subscriber_cfg
+                  and endpoint and endpoint.get('connection_profile') == 'wifi' else None)
+        packet = b''
         try:
-            udp_send(sock, encode(message, key), address, route or subscriber_cfg)
-        except OSError:
+            packet = encode(message, key)
+            udp_send(sock, packet, address, endpoint)
+        except OSError as error:
             # A disconnected link must not stop the endpoint for the other
             # transport. Its control lease still expires in the watchdog.
-            pass
+            if log_tx:
+                log_tx.write(0, message, len(packet), error.errno or errno.EIO)
+        else:
+            if log_tx:
+                log_tx.write(0, message, len(packet))
 
     def trip(force=False, reason='ARM 请求停止'):
         nonlocal last_damping_failure
@@ -512,6 +536,8 @@ def main():
     def report_time_rejection(message, route, checked_at, reason, received_at=None, lock_started=None, age_at=None):
         profile = route.get('connection_profile', 'ethernet')
         kind = message['type']
+        if trace and profile == 'wifi':
+            trace.write(2, 'REJECT_TIME', result=-4)
         key = (profile, kind)
         now = time.monotonic()
         if now - last_time_rejection.get(key, float('-inf')) < 1:
@@ -616,7 +642,7 @@ def main():
             if sock in ready or targets.pending:
                 for _ in range(64):
                     try:
-                        packet, address, arrived_cfg = receive_endpoint(sock, profiles)
+                        packet, address, arrived_cfg = receive_endpoint(trace or sock, profiles)
                         received_at = time.monotonic()
                     except BlockingIOError:
                         # Only flush on EAGAIN. The 64-packet fairness limit
@@ -628,7 +654,10 @@ def main():
                             dispatch_command(chosen, stamp)
                         break
                     except ValueError:
+                        if trace and subscriber_cfg and subscriber_cfg.get('connection_profile') == 'wifi':
+                            trace.write(1, result=-5)
                         continue
+                    log_rx = trace if arrived_cfg.get('connection_profile') == 'wifi' else None
                     message = None
                     time_failure = None
                     try:
@@ -666,22 +695,36 @@ def main():
                             client_id, subscriber = message['client'], address
                             subscriber_cfg = arrived_cfg
                             subscriber_clock = domain
+                            if log_rx:
+                                log_rx.pair(client_id, boot)
+                                log_rx.write(1, message)
                             features = {}
                             if arrived_cfg.get('connection_profile') == 'wifi' and domain == RAW_CLOCK:
                                 features['async_follow_v1'] = True
+                                features['target_ack_tail_v1'] = True
                             emit('HELLO', metadata=dict(metadata, interface=arrived_cfg['interface'],
                                  ip=arrived_cfg['local_ip'], connection_profile=arrived_cfg.get('connection_profile','ethernet'),
                                  clock_domain=subscriber_clock, follow_mode_with_target=True, mit_follow=True,
                                  high_speed_feedback=True, **features))
                             continue
                         if (arrived_cfg is not subscriber_cfg or address != subscriber or message['client'] != client_id
-                                or message['boot'] != boot or message['seq'] <= client_seq):
+                                or message['boot'] != boot):
+                            if log_rx:
+                                log_rx.write(1, message, result=-3)
+                            continue
+                        if message['seq'] <= client_seq:
+                            if log_rx:
+                                log_rx.write(1, message, result=-2)
                             continue
                         if kind == 'TARGET' and (operation is None or operation != message.get('operation')
                                                  or subscriber_clock != RAW_CLOCK
                                                  or arrived_cfg.get('connection_profile') != 'wifi'):
+                            if log_rx:
+                                log_rx.write(1, message, result=-3)
                             continue
                         client_seq = message['seq']
+                        if log_rx:
+                            log_rx.write(1, message)
                         if message.get('clock_domain') != subscriber_clock:
                             raise ValueError('控制时钟与握手不一致')
                         if kind == 'PING':
@@ -726,6 +769,8 @@ def main():
                         elif kind == 'TARGET':
                             targets.offer(message, received_at, state, clock_recovery, link, gripper_limit)
                     except (ValueError, KeyError, TypeError, OSError) as error:
+                        if log_rx and message is None:
+                            log_rx.write(1, result=-1)
                         reject(message, address, arrived_cfg, error)
                         if time_failure is not None:
                             report_time_rejection(message, arrived_cfg, *time_failure)
@@ -745,6 +790,12 @@ def main():
                      stop_reason=state.stop_reason.value.decode('utf-8', 'replace'),
                      operation=operation, remote_time=now,acquisition=fresh)
                 last_status = now
+            # Include latches raised by the independent guard. Subsequent stop
+            # heartbeats for the same CLAIM must not flood the trace.
+            if (trace and operation and operation != last_traced_stop and state.latched.value
+                    and subscriber_cfg.get('connection_profile') == 'wifi'):
+                trace.write(2, 'TRIP')
+                last_traced_stop = operation
             # Never serialize or send recording data in the CAN/ACK path.
             if feed.batch:
                 feed.flush()
@@ -766,6 +817,8 @@ def main():
                 guard.terminate()
                 guard.join()
             sock.close()
+            if trace:
+                trace.close()
             local_sock.close();Path(local_path).unlink(missing_ok=True)
             feed.close()
             if can_events is not None:

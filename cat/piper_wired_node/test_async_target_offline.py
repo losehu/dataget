@@ -173,6 +173,27 @@ class LatestTests(unittest.TestCase):
                      applied=[[2**31-1, 1234567.8901234567]] * node.TARGET_HISTORY)
         self.assertLessEqual(len(node.encode(worst, b'test'))+28, 1500)
 
+    def test_ack_through_only_accepts_real_monotone_receipts_for_this_claim(self):
+        batches = [(.01, [target(1)]),
+                   (.02, [target(2), target(3, ack_through=1)]),
+                   (.03, [target(4, ack_through=2)]),
+                   (.04, [target(5, ack_through=3)])]
+        # #2 was coalesced away. A stale, malformed or impossible hint may
+        # not conceal past writes, clear history or affect motion itself.
+        for n, hint in enumerate((1, True, 4., '4', -1, 11, 9999), 6):
+            batches.append((n/100, [target(n, ack_through=hint)]))
+        batches.append((.13, [target(13, ack_through=12)]))
+        e = Endpoint(batches)
+        self.assertEqual(e.applied, [1, *range(3, 14)])
+        self.assertEqual([r[0] for r in e.acks[1]['applied']], [3])
+        self.assertEqual([r[0] for r in e.acks[2]['applied']], [1, 3, 4])
+        self.assertEqual([r[0] for r in e.acks[3]['applied']], [4, 5])
+        for ack in e.acks[4:-1]:
+            self.assertEqual([r[0] for r in ack['applied']], [1, *range(3, ack['target_seq']+1)])
+        self.assertEqual(e.acks[-1]['applied'], [[13, e.acks[-1]['sent']]])
+        self.assertEqual(len(e.rows), 12)
+        self.assertFalse(e.reason)
+
     def test_stale_latest_never_replays_predecessor_or_extends_deadline(self):
         e = Endpoint([(.01, [target(1)]),
                       (.12, [target(2), target(3, raw_sent=100.)]),
