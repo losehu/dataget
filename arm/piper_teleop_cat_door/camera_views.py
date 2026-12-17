@@ -4,7 +4,7 @@ import tkinter as tk
 from tkinter import ttk
 from PIL import ImageTk
 
-from camera_preview import fitted_size, preview_image
+from camera_preview import fitted_size, hold_preview, preview_image
 from collector_support import describe, write_config
 
 
@@ -96,6 +96,7 @@ class ViewDialog:
             tk.Label(card, text='USB  '+cam['usb_path'], fg='#83ecbd', bg='#19263a',
                      font=('Sans', 11, 'bold')).pack(pady=8)
             canvas = tk.Canvas(card, width=size, height=self.size[1], bg='#050b15', highlightthickness=0)
+            canvas.shown_frame = None
             canvas.pack(padx=6)
             role = tk.StringVar(win, LABELS[cam['name']])
             rotation = tk.StringVar(win, str(cam.get('preview_rotation_cw', 0))+'°')
@@ -120,15 +121,23 @@ class ViewDialog:
         self.refresh()
 
     def refresh(self):
+        cameras = self.app.cameras
         try:
-            cameras = self.app.cameras
             frames = getattr(cameras, 'previews', cameras.latest)()
+            now = time.monotonic()
         except RuntimeError:
             frames = {}
+            now = None
         for cam, canvas, _, rot in self.rows:
-            canvas.delete('all')
-            canvas.photo = None
             frame = frames.get(cam['name'])
+            if (frame is None and getattr(canvas, 'stream', None) is cameras
+                    and hold_preview(canvas.shown_frame, now)):
+                if not canvas.find_withtag('delay'):
+                    canvas.create_text(8, 8, anchor='nw', text='预览有延迟', fill='#ffbf66', tags='delay')
+                continue
+            canvas.delete('all')
+            canvas.shown_frame = None
+            canvas.photo = None
             x, y = self.size[0]//2, self.size[1]//2
             if not frame or frame.get('usb_path') != cam['usb_path']:
                 canvas.create_text(x, y, text='等待相机画面', fill='white')
@@ -137,6 +146,7 @@ class ViewDialog:
                 image = preview_image(frame['rgb'], int(rot.get()[:-1]))
                 canvas.photo = ImageTk.PhotoImage(image.resize(fitted_size(image.size, self.size)), master=canvas)
                 canvas.create_image(x, y, image=canvas.photo)
+                canvas.stream, canvas.shown_frame = cameras, frame
             except Exception as exc:
                 canvas.create_text(x, y, text='画面无法解码', fill='white')
                 self.note.set(describe(exc))

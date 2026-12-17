@@ -79,6 +79,44 @@ class ViewTests(unittest.TestCase):
                     self.assertEqual(write.call_count, int(not wrong_frames))
 
     @unittest.skipUnless(os.getenv('PIPER_TEST_TK') == '1', 'needs X session')
+    def test_preview_hold_is_bounded_and_never_survives_a_disconnect_or_remap(self):
+        import tkinter as tk
+        import numpy as np
+        from camera_preview import CameraPane
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        pane = CameraPane(root, camera(2))
+        pane.pack()
+        root.update()
+        frame = dict(rgb=np.zeros((32, 16, 3), dtype=np.uint8), usb_speed_mbps=5000, arrival_t=10.)
+        pane.update_preview(frame, now=10.1)
+        photo = pane.photo
+        self.assertIsNotNone(photo)
+        for now in (10.22, 10.32, 10.49):
+            pane.update_preview(None, now=now)
+            self.assertIs(pane.photo, photo)
+            self.assertEqual(pane.canvas.itemcget(pane.image_id, 'image'), str(photo))
+            self.assertIn('延迟', pane.title.cget('text'))
+        pane.update_preview(None, now=10.5)
+        self.assertIsNone(pane.shown_frame)
+        self.assertEqual(pane.canvas.itemcget(pane.image_id, 'image'), '')
+        pane.update_preview(dict(frame, arrival_t=11.), now=11.)
+        pane.update_preview(None, now=11.21)
+        fresh = dict(frame, arrival_t=11.3)
+        pane.update_preview(fresh, now=11.31)
+        self.assertIs(pane.shown_frame, fresh)
+        self.assertIsNotNone(pane.photo)
+        pane.update_preview(dict(frame, arrival_t=12.4), now=12.4)
+        self.assertNotIn('延迟', pane.title.cget('text'))
+        pane.update_preview(None, now=12.61)
+        pane.update_preview(None)
+        self.assertIsNone(pane.photo)
+        pane.update_preview(frame)
+        pane.bind_camera(camera(0))
+        pane.update_preview(None, now=10.2)
+        self.assertIsNone(pane.photo)
+
+    @unittest.skipUnless(os.getenv('PIPER_TEST_TK') == '1', 'needs X session')
     def test_dialog_save_and_relabel(self):
         import tkinter as tk
         import numpy as np
@@ -109,6 +147,18 @@ class ViewTests(unittest.TestCase):
         dialog = ViewDialog(app, FakeStream)
         dialog.win.withdraw()
         self.assertTrue(all(card[1].photo is not None for card in dialog.rows))
+        canvas = dialog.rows[0][1]
+        previous = canvas.photo
+        canvas.shown_frame['arrival_t'] = 10.
+        with patch('camera_views.time.monotonic', return_value=10.23), \
+                patch.object(self.stream, 'latest', side_effect=[{}, RuntimeError('视频连接断开')]):
+            dialog.win.after_cancel(dialog.timer)
+            dialog.refresh()
+            self.assertIs(canvas.photo, previous)
+            self.assertTrue(canvas.find_withtag('delay'))
+            dialog.win.after_cancel(dialog.timer)
+            dialog.refresh()
+            self.assertIsNone(canvas.photo)
         dialog.rows[0][2].set('右上')
         dialog.save()
         self.assertIn('重复', dialog.note.get())

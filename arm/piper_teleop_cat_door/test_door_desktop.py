@@ -24,6 +24,40 @@ ROOT = Path(__file__).resolve().parent
 
 
 class DoorTests(unittest.TestCase):
+    def test_held_preview_cannot_enable_follow_or_confirm_recovery(self):
+        names = ['cam0', 'cam1', 'cam2']
+        app = object.__new__(teleop.App)
+        app.cfg = dict(cameras=[dict(name=n) for n in names], leader='can0', follower='netcan0')
+        app.camera_panes = {n: Mock(shown_frame={'number': 9}) for n in names}
+        app.window = app.preset_selector = app.counter = app.summary = app.arm_view = Mock()
+        app.collect_while_idle, app.start_button, app.status = Mock(), Mock(), Mock()
+        app.control = app.episode = app.leader = app.follower = app.library = None
+        app.closing = app.busy = app.config_pending = app.switching_transport = False
+        app.diagnostic_seconds = app.switching_views = app.transport_failed = False
+        app.io_action = app.preview_held = False
+        app.cameras = Mock()
+        app.cameras_ready = True
+        app.recovery = Mock(stream=app.cameras, running=False, waiting=set())
+        complete = {n: dict(number=10) for n in names}
+        app.cameras.previews.side_effect = [dict(cam0=complete['cam0'], cam1=complete['cam1']),
+                                           {}, complete, RuntimeError('视频连接断开')]
+        with patch.object(teleop.live_archive_ui, 'tick'), patch.object(teleop.base_feed_ui, 'tick'):
+            for _ in range(2):
+                app.tick()
+                self.assertFalse(app.cameras_ready)
+                self.assertTrue(app.preview_held)
+                app.start_button.configure.assert_called_with(state='disabled')
+                self.assertIsNone(app.recovery.observe.call_args.args[1])
+            app.tick()
+            self.assertTrue(app.cameras_ready)
+            self.assertFalse(app.preview_held)
+            app.status.set.assert_not_called()
+            app.tick()
+            self.assertFalse(app.cameras_ready)
+            for pane in app.camera_panes.values():
+                pane.update_preview.assert_called_with(None)
+            app.status.set.assert_called_once()
+
     def test_presets(self):
         settings = json.loads((ROOT / 'mit_assist_filtered.json').read_text())
         self.assertEqual(follow_settings({}, ROOT)[1], settings)

@@ -180,7 +180,10 @@ class Cameras:
         limit = CAPTURE_MAX_AGE + self.network_slack
         now = time.monotonic()
         if preview_only and self.cfg.get('record_on_nvidia'):
-            result = {name: f for name, f in result.items() if now - f['arrival_t'] <= limit}
+            # Compact JPEGs arrive sequentially. A late thumbnail cannot
+            # invalidate the other views. Never return a held image here.
+            return {name: f for name, f in result.items()
+                    if f['clock_valid'] and now - f['arrival_t'] <= limit}
         elif len(result) != len(self.cfg['cameras']) or any(now-f['arrival_t'] > limit for f in result.values()):
             raise RuntimeError('等待 %d 台远程相机 / %s视频超时' % (len(self.cfg['cameras']), self.link_label))
         if any(not f['clock_valid'] for f in result.values()):

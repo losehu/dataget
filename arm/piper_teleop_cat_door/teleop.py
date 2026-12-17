@@ -61,6 +61,7 @@ class App:
         self.saved_control = None
         self.config_pending = False
         self.cameras_ready = False
+        self.preview_held = False
         self.recovery = DeviceRecovery()
         self.diagnostic_seconds = diagnostic_seconds
         self.diagnostic_ready_at = None
@@ -801,20 +802,28 @@ class App:
         else:
             self.counter.set('LubanCat 数据目录未就绪' if self.transport_failed else '只读试录 · 不计入正式数据集 · 不控制机械臂')
         frames = None
+        holding = False
         try:
             frames = self.cameras.previews()
+            now = time.monotonic()
+            # Never carry an image across a socket replacement. A stream
+            # error goes straight to the explicit clear in the handler below.
+            same_stream = self.recovery.stream is self.cameras or self.diagnostic_seconds
             for name, pane in self.camera_panes.items():
-                pane.update_preview(frames.get(name))
+                pane.update_preview(frames.get(name), now=now if same_stream else None)
             if len(frames) != len(self.cfg['cameras']):
                 missing = [c['name'] for c in self.cfg['cameras'] if c['name'] not in frames]
+                holding = (self.cameras_ready or self.preview_held) and all(
+                    self.camera_panes[name].shown_frame is not None for name in missing)
                 raise RuntimeError('等待相机预览 ' + '、'.join(missing))
-            if not self.diagnostic_seconds and not self.recovery.observe(self.cameras, frames, time.monotonic()):
+            if not self.diagnostic_seconds and not self.recovery.observe(self.cameras, frames, now):
                 raise RuntimeError('正在确认各路相机连续出帧…')
-            if not self.cameras_ready:
-                self.cameras_ready = True
+            if not self.cameras_ready and not self.preview_held:
                 fmt = 'MJPEG' if self.cfg['cameras'][0].get('pixel_format') == 'MJPG' else 'RGB'
                 self.status.set('%d 路相机在线，%d×%d %s / %d FPS。采集要求每台均为 USB 3，红色名称表示连接未达标。' %
                                 (len(self.cfg['cameras']), self.cfg['width'], self.cfg['height'], fmt, self.cfg['fps']))
+            self.cameras_ready = True
+            self.preview_held = False
             if self.diagnostic_seconds and self.episode is None:
                 if self.control is None:
                     self.control = PassiveSampler(self.cfg, self.leader, self.follower)
@@ -832,7 +841,9 @@ class App:
             if frames is None:
                 for pane in self.camera_panes.values():
                     pane.update_preview(None)
-            self.status.set(explain(e, self.cfg))
+            self.preview_held = holding
+            if not holding:
+                self.status.set(explain(e, self.cfg))
         if self.control and self.control.error and self.control.error != self.last_ctrl_error:
             self._clear_next_recording()
             self.last_ctrl_error = self.control.error

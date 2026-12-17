@@ -6,6 +6,12 @@ from camera_roles import display_cameras
 from camera_usb import usb_title
 
 
+def hold_preview(frame, now):
+    """Only keep an already displayed picture, measured from its original arrival."""
+    return (now is not None and frame is not None and 'arrival_t' in frame
+            and 0 <= now - frame['arrival_t'] < .5)
+
+
 def preview_image(rgb, rotation_cw):
     image = Image.fromarray(rgb)
     transform = {90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180,
@@ -47,6 +53,7 @@ class CameraPane(tk.Frame):
             self.resize_job = None
         self.canvas.itemconfigure(self.image_id, image='')
         self.image = self.photo = self.shown_frame = self.shown_usb = None
+        self.delay_until = 0.
         self.camera = camera
         from operator_messages import camera_label
         self.title_text = camera_label(camera)
@@ -54,8 +61,10 @@ class CameraPane(tk.Frame):
             self.title_text += '  ·  ' + camera['usb_path']
         self.update_usb(None)
 
-    def update_usb(self, speed):
+    def update_usb(self, speed, delayed=False):
         text, colour = usb_title(speed)
+        if delayed and speed is not None and speed >= 5000:
+            text, colour = '预览有延迟', '#ffbf66'
         if self.shown_usb != (text, colour):
             self.title.configure(text=self.title_text+'  ·  '+text, fg=colour)
             self.shown_usb = (text, colour)
@@ -65,14 +74,22 @@ class CameraPane(tk.Frame):
             self.after_cancel(self.resize_job)
         self.resize_job = self.after(60, self.paint)
 
-    def update_preview(self, frame):
+    def update_preview(self, frame, *, now=None):
+        # Missing thumbnail on an otherwise live stream. A disconnect,
+        # explicit clear or view switch must bypass this display-only hold.
         if frame is None:
+            if hold_preview(self.shown_frame, now):
+                self.delay_until = now + 1.
+                self.update_usb(self.shown_frame.get('usb_speed_mbps'), delayed=True)
+                return
             if self.shown_usb is not None:
                 self.canvas.itemconfigure(self.image_id, image='')
                 self.image = self.photo = self.shown_frame = self.shown_usb = None
+                self.delay_until = 0.
                 self.title.configure(text=self.title_text+'  ·  等待预览', fg='#ffbf66')
             return
-        self.update_usb(frame.get('usb_speed_mbps'))
+        # Debounce the label, never the picture or the readiness checks.
+        self.update_usb(frame.get('usb_speed_mbps'), now is not None and now < self.delay_until)
         if frame is not self.shown_frame:
             self.update_frame(frame['rgb'])
             self.shown_frame = frame
@@ -95,9 +112,10 @@ class CameraPane(tk.Frame):
         # Only this widget's image is resized; recorder buffers stay untouched.
         size = fitted_size(self.image.size, (width, height))
         fitted = self.image.resize(size, Image.Resampling.BILINEAR)
-        self.photo = ImageTk.PhotoImage(fitted, master=self.canvas)
+        photo = ImageTk.PhotoImage(fitted, master=self.canvas)
         self.canvas.coords(self.image_id, width/2, height/2)
-        self.canvas.itemconfigure(self.image_id, image=self.photo)
+        self.canvas.itemconfigure(self.image_id, image=photo)
+        self.photo = photo  # Release the old Tk image only after the swap.
 
 
 def build_media_layout(parent, cfg, arm_view_class):

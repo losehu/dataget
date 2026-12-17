@@ -182,6 +182,23 @@ class MjpegTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 viewer.latest()
 
+    def test_late_thumbnail_is_isolated_but_capture_and_hard_faults_stay_strict(self):
+        raw = self._preview_jpeg()
+        for profile in ('ethernet', 'usb_rndis', 'wifi'):
+            with self.subTest(profile=profile), patch.object(time, 'monotonic', return_value=10.):
+                viewer = self._receive_preview([(i, 2, raw) for i in range(3)], profile=profile)
+                self.assertEqual(len(viewer.previews()), 3)
+                viewer.buffers['cam2'][-1]['clock_valid'] = False
+                self.assertEqual(set(viewer.previews()), {'cam0', 'cam1'})
+                with self.assertRaisesRegex(RuntimeError, '时间戳'):
+                    viewer.latest()
+                for queue in viewer.buffers.values():
+                    queue[-1]['clock_valid'] = False
+                self.assertEqual(viewer.previews(), {})
+                viewer.errors['wired'] = '视频连接断开'
+                with self.assertRaisesRegex(RuntimeError, '连接断开'):
+                    viewer.previews()
+
     def test_only_network_delay_gets_wifi_slack(self):
         import wired_cameras as receiver
         cfg = dict(self.native, record_on_nvidia=True)
