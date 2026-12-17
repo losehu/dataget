@@ -128,6 +128,9 @@ def setup(journal, role, plan, run, *, active=False):
         journal.write(path, content, mode, (0,0))
     wifi.activate(role, plan, run, journal=journal)
     wifi_peer.install(journal,role,plan,run)
+    if role == 'cat' and wifi.ap80.enabled(plan['wifi']):
+        from . import radio_setup
+        radio_setup.install_cat(journal, run, state['name'], state['mac'], plan['wifi']['bssid'])
     return dict(ready=True)
 
 

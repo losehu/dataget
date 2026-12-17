@@ -2,7 +2,7 @@
 from pathlib import Path
 import time
 
-from . import arm_radio, deps, wifi
+from . import arm_radio, cat_wifi_boot, deps, wifi
 
 
 SERVICE = 'piper-aic-radio.service'
@@ -89,3 +89,52 @@ def prepare(journal, run, offline_dir, selected=''):
     deps.ensure_ap80(offline_dir, aic=port is not None)
     if port is not None:
         return install(journal, run, port)
+
+
+CAT_SERVICE = 'piper-cat-wifi-boot.service'
+CAT_UNIT = Path('/etc/systemd/system') / CAT_SERVICE
+CAT_PROGRAM = Path('/usr/local/libexec/piper-cat-wifi-boot')
+CAT_STAMP = '# PiPER Cat paired USB WiFi boot check'
+
+
+def cat_unit(dev, mac, bssid):
+    if not wifi.NAME.fullmatch(dev) or not wifi._mac(mac) or not wifi._mac(bssid):
+        raise ValueError('板端配对网卡或热点地址无效')
+    # Let wired capture and the other boot services start independently.
+    return f"""{CAT_STAMP}
+[Unit]
+Description=Check the paired PiPER USB radio and hotspot on LubanCat
+After=NetworkManager.service
+Wants=NetworkManager.service
+ConditionPathExists=/etc/NetworkManager/system-connections/piper-wifi-cat.nmconnection
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I -B -u {CAT_PROGRAM} {dev} {mac} {bssid}
+NoNewPrivileges=yes
+TimeoutStopSec=8
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def install_cat(journal, run, dev, mac, bssid):
+    from . import node
+    unit = cat_unit(dev, mac, bssid)
+    ports = cat_wifi_boot.radios()
+    net = cat_wifi_boot.NET/dev
+    if len(ports) != 1 or not (net/'device').resolve().is_relative_to(ports[0].resolve()):
+        return False
+    if (net/'address').read_text().strip().lower() != mac:
+        raise RuntimeError('板端网卡身份已变化')
+    for path in (CAT_UNIT, CAT_PROGRAM):
+        if path.is_symlink() or (path.exists() and (
+                not path.is_file() or not path.read_text().startswith(CAT_STAMP + '\n'))):
+            raise RuntimeError('已有其他无线启动文件，未覆盖 ' + str(path))
+    node.backup_units(journal, [CAT_SERVICE])
+    journal.write(CAT_PROGRAM, CAT_STAMP + '\n' + Path(cat_wifi_boot.__file__).read_text(), 0o755, (0,0))
+    journal.write(CAT_UNIT, unit, 0o644, (0,0))
+    run('systemctl', 'daemon-reload')
+    run('systemctl', 'enable', CAT_SERVICE)
+    return True

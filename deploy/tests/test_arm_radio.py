@@ -159,3 +159,25 @@ class ArmRadioTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '未覆盖'):
             setup.install(journal, Mock(), self.port)
         journal.write.assert_not_called()
+
+    def test_cat_install_only_for_paired_port_and_no_live_network_restart(self):
+        self.online()
+        mac, bssid = '02:11:22:33:44:55', '02:44:55:66:77:88'
+        (radio.NET/'wlx1/address').write_text(mac)
+        program, unit = self.base/'cat-boot', self.base/'cat.service'
+        journal, run = Mock(), Mock()
+        with patch.multiple(setup, CAT_PROGRAM=program, CAT_UNIT=unit), \
+                patch.multiple(setup.cat_wifi_boot, USB=radio.USB, NET=radio.NET), \
+                patch('deploy.node.backup_units') as backup:
+            self.assertFalse(setup.install_cat(journal, run, 'other', mac, bssid))
+            journal.write.assert_not_called()
+            unit.write_text('foreign')
+            with self.assertRaisesRegex(RuntimeError, '未覆盖'):
+                setup.install_cat(journal, run, 'wlx1', mac, bssid)
+            unit.unlink()
+            self.assertTrue(setup.install_cat(journal, run, 'wlx1', mac, bssid))
+            backup.assert_called_once_with(journal, [setup.CAT_SERVICE])
+            self.assertEqual(journal.write.call_count, 2)
+            self.assertIn('wlx1 ' + mac + ' ' + bssid, journal.write.call_args.args[1])
+            self.assertEqual(run.call_args_list, [call('systemctl','daemon-reload'),
+                                                  call('systemctl','enable',setup.CAT_SERVICE)])

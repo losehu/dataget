@@ -12,6 +12,8 @@
 
 ## LubanCat 驱动
 
+使用独立 80 MHz 热点和 AIC8800D80 的板端保存网卡 MAC、热点 BSSID 和自动连接设置。NetworkManager 会持续重试。开机时 `piper-cat-wifi-boot.service` 还会检查配对信息，对已识别为 `368b:8d85` 但没有绑定驱动的单个 USB 接口最多重试两次。已连接时直接退出，不重置 USB 集线器，不切换其他网卡。用 `journalctl -b -u piper-cat-wifi-boot` 查看结果。若无线芯片持续无响应，软件重试仍可能需要断电重插这张网卡。
+
 在部署助手中添加 WiFi 时，请保留连接两端的网线或 USB RNDIS，直到无线网口、路由和 Cat 身份均通过核对。无线驱动步骤仅在 Cat 找不到可用的物理无线接口且识别到指定 USB 设备时触发。仅有线部署无需准备此驱动。
 
 ## 安装前
