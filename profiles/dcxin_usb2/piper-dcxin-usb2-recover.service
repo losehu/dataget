@@ -1,0 +1,17 @@
+[Unit]
+Description=Return DCXIN cameras to USB 2.0 after they re-enumerate on USB 3
+After=systemd-udevd.service local-fs.target piper-dcxin-usb2.service
+
+[Service]
+# Started by 75-piper-dcxin-usb2.rules whenever a DCXIN camera appears at 5000M.
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B -u /usr/local/libexec/piper-camera-usb2.py --recover
+TimeoutStartSec=90s
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX

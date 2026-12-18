@@ -1,0 +1,3 @@
+# A DCXIN camera enumerated at SuperSpeed (after a hub reset, power dip or replug).
+# The service switches it back only if this board's config asks for 480M.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1bcf", ATTR{idProduct}=="2d50", ATTR{speed}=="5000", TAG+="systemd", ENV{SYSTEMD_WANTS}+="piper-dcxin-usb2-recover.service"
