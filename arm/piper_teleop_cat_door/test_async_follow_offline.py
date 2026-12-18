@@ -114,6 +114,26 @@ class StreamTests(unittest.TestCase):
             self.assertEqual(publish.args[0]['base_cmd_t'], n/120-.01)
             self.assertTrue(np.all(tele.args[4] == n))
 
+    def test_recovered_targets_are_recorded_but_never_become_follower_state(self):
+        stream = FollowSamples(np.zeros(7), 0.)
+        mit = NS(_confirm=Mock(), ramp=None, last={})
+        confirmation = mit._confirm
+        c = NS(mit=mit, tracking=Mock(), telemetry=Mock(), publish_sample=Mock())
+        for seq in (1, 2, 3):
+            mit.last['sent_tau'] = np.full(6, seq)
+            stream.stage(seq, dict(action=np.full(7, seq), state=np.zeros(7), t=seq/120,
+                                   target_backfilled=False), np.ones(6), mit)
+        stream.accept(c, [w.TargetReceipt(1, 101., 1., 8., .1, 100., False),
+                          w.TargetReceipt(2, 102., 2., 8., .1, 100., False, True)])
+        # #2 was never written to CAN: recorded, but the follower is still at #1.
+        self.assertEqual([call.args[0]['target_backfilled'] for call in c.publish_sample.call_args_list],
+                         [False, True])
+        self.assertEqual(c.publish_sample.call_args_list[1].args[0]['cat_sent'], 102.)
+        self.assertTrue(np.all(stream.confirmed == 1))
+        self.assertEqual(c.tracking.record.call_count, 1)
+        self.assertEqual(c.telemetry.add.call_count, 1)
+        confirmation.assert_called_once_with()  # only by the real write #1
+
     def test_missed_targets_and_reversal_preserve_position_and_torque_limits(self):
         c = dict(max_joint_speed_deg_s=100., max_gripper_speed_m_s=.1,
                  gripper_effort=500, mit_assist=dict(kp=4, kd=.4, gain_nm_per_deg=1.,

@@ -245,6 +245,19 @@ class RecordingTests(unittest.TestCase):
                     if profile != 'wifi':
                         self.assertEqual(mod.clock_limit_ms(dict(cfg, clock_uncertainty_limit_ms=1)), 1)
 
+    def test_cat_records_and_counts_history_recovered_targets(self):
+        episode = cat.Episode.__new__(cat.Episode)
+        episode.raw, episode.timeline, episode.cfg = queue.Queue(), None, {}
+        rows = [dict(sample(n / 120), target_backfilled=n == 2) for n in (1, 2, 3)]
+        rows.append(sample(4 / 120))  # an older ARM build sends no flag at all
+        path = self.root / 'backfilled.hdf5'
+        with h5py.File(path, 'w') as f:
+            for row in rows:
+                episode.raw.put(row)
+            self.assertEqual(episode.drain_raw(f), 4)
+            self.assertEqual(f['control/target_backfilled'][:].tolist(), [False, True, False, False])
+        self.assertEqual(cat.inspect_quality(path, self.cfg)['target_backfilled_samples'], 1)
+
     def test_cat_synthetic_frames(self):
         ctrl = local.Samples()
         ctrl.request_stop = Mock()

@@ -86,8 +86,12 @@ class FollowClockRecovery:
         self.clock = LinkClock(timing['clock_uncertainty'])
 
 
+# recovered: the Cat recorded this target from a later packet's history. It
+# was never written to CAN. Only the recording may use it.
 TargetReceipt = collections.namedtuple(
-    'TargetReceipt', 'seq sent local rtt_ms uncertainty_ms offset refreshed')
+    'TargetReceipt', 'seq sent local rtt_ms uncertainty_ms offset refreshed recovered',
+    defaults=(False,))
+CARRIED_TARGETS = 3  # target_history_v1: previous targets carried by each TARGET
 _Outstanding = collections.namedtuple(
     '_Outstanding', 'request submitted offset uncertainty_ms refreshed resume')
 
@@ -104,6 +108,9 @@ class TargetStream:
         self.deadline = None
         self.pending = {}
         self.ready = collections.deque()
+        # [seq, raw_sent, frames] of the newest submitted targets. Sent again
+        # only as recording history, never as a command to apply.
+        self.carried = collections.deque(maxlen=CARRIED_TARGETS)
 
     def check(self, link, now):
         if not link.actor or link.actor[3].is_set() or self.operation != link.operation:
@@ -144,12 +151,18 @@ class TargetStream:
         # never fill gaps with guesses: superseded targets have no CAN stamp.
         receipts = []
         prev, stamp = 0, 0.
-        for pair in tail:
-            if (not isinstance(pair, list) or len(pair) != 2 or type(pair[0]) is not int
+        history = (link.metadata or {}).get('target_history_v1') is True
+        for index, pair in enumerate(tail):
+            # [seq, sent] is a CAN write. [seq, stamp, 'history'] is a skipped
+            # target the Cat recorded from history only. Never the newest entry.
+            recovered = (isinstance(pair, list) and len(pair) == 3 and pair[2] == 'history'
+                         and history and index < len(tail) - 1)
+            if (not isinstance(pair, list) or len(pair) != (3 if recovered else 2)
+                    or type(pair[0]) is not int
                     or not finite_number(pair[1]) or not prev < pair[0] <= number
                     or pair[1] <= stamp):
                 raise RuntimeError('从臂下发记录顺序异常')
-            prev, stamp = pair
+            prev, stamp = pair[:2]
             if prev <= self.confirmed:
                 continue
             origin = self.pending.get(prev)
@@ -157,7 +170,8 @@ class TargetStream:
                 raise RuntimeError('从臂确认与本轮目标不匹配')
             receipts.append(TargetReceipt(prev, stamp, stamp-origin.offset,
                                           (arrived-origin.submitted)*1000,
-                                          origin.uncertainty_ms, origin.offset, origin.refreshed))
+                                          origin.uncertainty_ms, origin.offset, origin.refreshed,
+                                          recovered))
         if len(self.ready)+len(receipts) > 64:
             raise RuntimeError('主机未及时处理跟随确认')
         if recovery is not None:
@@ -238,6 +252,7 @@ class Link:
                 clock = clock_map or self.clock
                 offset, uncertainty, estimate = clock.packet_estimate(raw)
                 estimate['clock_domain'] = RAW_CLOCK
+                estimate['raw_sent'] = raw
                 if uncertainty > self.timing['clock_uncertainty']:
                     self.stop_actor('ARM 校时超限：%.2f ms' % (uncertainty * 1000))
                     raise RuntimeError('ARM 校时样本不足或误差超过 %.2f ms，停止保护'
@@ -299,6 +314,10 @@ class Link:
                     return None
                 fields['resume_token'] = recovery.token
                 refresh_mode = False
+                # Earlier send times belong to the abandoned clock estimate.
+                stream.carried.clear()
+            elif stream.carried and (self.metadata or {}).get('target_history_v1') is True:
+                fields['history'] = list(stream.carried)
             if refresh_mode:
                 fields['refresh_follow_mode'] = refresh_mode
             if len(stream.pending) >= 64:
@@ -317,6 +336,8 @@ class Link:
             stream.pending[stream.seq] = _Outstanding(
                 request, sent, estimate['target_offset'], estimate['target_uncertainty']*1000,
                 bool(refresh_mode), fields.get('resume_token'))
+            if estimate.get('raw_sent') is not None:
+                stream.carried.append([stream.seq, estimate['raw_sent'], fields['frames']])
             if stream.deadline is None:
                 stream.deadline = sent + self.timing['miss_budget']
             return stream.seq

@@ -118,7 +118,14 @@ class FollowSamples:
                 self.pending.pop(next(iter(self.pending)))
             sample, effort, tau, confirm = self.pending.pop(ack.seq)
             sample.update(t_send=ack.local, cat_sent=ack.sent, _cat_mono_offset=ack.offset,
-                          network_rtt_ms=ack.rtt_ms, network_clock_uncertainty_ms=ack.uncertainty_ms)
+                          network_rtt_ms=ack.rtt_ms, network_clock_uncertainty_ms=ack.uncertainty_ms,
+                          target_backfilled=bool(ack.recovered))
+            if ack.recovered:
+                # Lost or superseded on WiFi, recorded from a later packet's
+                # history. The follower never received it, so it changes no
+                # control state, MIT confirmation, tracking or telemetry.
+                controller.publish_sample(sample)
+                continue
             self.confirmed = sample['action']
             if tau is not None:
                 self.confirmed_tau = tau
@@ -1061,7 +1068,8 @@ class Controller:
                                   'action': applied.copy(), 'leader': desired.copy(),
                                   'state_times': state_times, 'leader_times': leader_times,
                                   'leader_hold': self.leader_holding, 'leader_link_response': link_response,
-                                  'leader_raw': last_leader_raw.copy(), 'gripper_saturated': self.gripper_saturated}
+                                  'leader_raw': last_leader_raw.copy(), 'gripper_saturated': self.gripper_saturated,
+                                  'target_backfilled': False}
                         if self.base is not None:
                             # Every sample carries both keys (NaN when the link is down):
                             # the writer picks its columns from the first sample of a batch.

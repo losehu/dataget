@@ -18,7 +18,7 @@ import wifi_trace
 
 from wired_common import (CAN_FRAME, age_rejection, assert_wired, can_socket, config, damping_stop,
                           LEGACY_GRIPPER_LIMIT, checked_gripper_effort,
-                          RAW_CLOCK, raw_time, clock_pair,
+                          RAW_CLOCK, raw_time, clock_pair, finite_number,
                           decode, encode, key_bytes, send_can, udp_receive,
                           udp_send, udp_socket, valid_age, validate_frames,
                           endpoint_socket, receive_endpoint, mild_future_error,
@@ -31,6 +31,10 @@ MIT_MODE_FRAME = (0x151, bytes([1, 6, 0, 0xAD, 0, 0, 0, 0]))  # V3 MOVE M
 MIT_IDS = list(range(0x15A, 0x160))
 GUARD_POLL_S = .005
 TARGET_HISTORY = 32  # 267 ms at 120 Hz, including the newest applied packet.
+# target_history_v1: each TARGET also carries the previous few targets. Only the
+# recording uses them, to fill a gap left by a lost or superseded packet.
+CARRIED_TARGETS = 3
+RECOVERED = 'history'  # third element of an ACK tail entry: recorded, never on CAN
 
 
 def route_timing(route):
@@ -135,9 +139,53 @@ class LatestTarget:
             raise ValueError('首次 MIT 跟随目标缺少模式切换')
         self.pending = message, received_at
 
-    def confirm(self, message, reply, resumed):
+    def recover_skipped(self, message, sent, gripper_limit, clock=None):
+        """Targets carried by this CAN write that the Cat never wrote.
+
+        Recording only. They are never sent to CAN, never renew the watchdog
+        and never become the follower state. Each needs a host send time
+        strictly between the previous recorded command and this write, so the
+        command timeline stays strictly increasing. Anything doubtful is
+        dropped: the gap then stays exactly as it would without history.
+        """
+        carried = message.get('history')
+        if not self.applied or not isinstance(carried, list) or not carried:
+            return []
+        if len(carried) > CARRIED_TARGETS or not finite_number(message.get('raw_offset')):
+            return []
+        last_seq, last_stamp = self.applied[-1][:2]
+        ids = [cid for cid, _ in message['frames']]
+        mono, raw = clock or clock_pair()
+        shift = message['raw_offset'] - raw + mono  # host raw -> Cat monotonic
+        recovered = []
+        for entry in carried:
+            if not isinstance(entry, list) or len(entry) != 3:
+                return []
+            number, raw_sent, frames = entry
+            if type(number) is not int or not finite_number(raw_sent):
+                return []
+            if number <= last_seq:
+                continue  # already written or already recovered
+            if number >= message['target_seq']:
+                return []
+            try:
+                checked = validate_frames(frames, gripper_limit=gripper_limit)
+            except (ValueError, KeyError, TypeError):
+                return []
+            if [cid for cid, _ in checked] != ids:
+                return []
+            stamp = raw_sent + shift
+            if not last_stamp < stamp < sent:
+                continue  # would reorder the recorded commands
+            recovered.append((number, stamp, frames))
+            last_seq, last_stamp = number, stamp
+        return recovered
+
+    def confirm(self, message, reply, resumed, recovered=()):
         if resumed:
             self.resumed_token = message['resume_token']
+        for number, stamp, _ in recovered:
+            self.applied.append((number, stamp, RECOVERED))
         self.applied.append((message['target_seq'], reply['sent']))
         # The authenticated dispatcher binds TARGET to this CLAIM. Trim only
         # the wire copy, and only at an actual earlier CAN write. A skipped
@@ -573,12 +621,20 @@ def main():
                 report_time_rejection(message, subscriber_cfg, error.checked_at, str(error),
                                       received_at, error.lock_started, error.age_at)
             return
+        recovered = []
         if streaming:
             reply.update(operation=operation, target_seq=message['target_seq'])
             if reply['ok']:
-                targets.confirm(message, reply, resumed)
+                if not resumed and 'history' in message:
+                    try:
+                        recovered = targets.recover_skipped(message, reply['sent'], gripper_limit)
+                    except Exception:  # noqa: BLE001 - recording aid; never stop the follower
+                        recovered = []
+                targets.confirm(message, reply, resumed, recovered)
         emit('ACK', request=message.get('request'), **reply)
         if feed.batch is not None and reply['ok'] and message.get('follow') is True:
+            for _, stamp, frames in recovered:
+                feed.batch.append((stamp, None, frames))
             feed.batch.append((reply['sent'], None, message['frames']))
         if rejection:
             report_time_rejection(message, subscriber_cfg, *rejection)
@@ -702,6 +758,7 @@ def main():
                             if arrived_cfg.get('connection_profile') == 'wifi' and domain == RAW_CLOCK:
                                 features['async_follow_v1'] = True
                                 features['target_ack_tail_v1'] = True
+                                features['target_history_v1'] = True
                             emit('HELLO', metadata=dict(metadata, interface=arrived_cfg['interface'],
                                  ip=arrived_cfg['local_ip'], connection_profile=arrived_cfg.get('connection_profile','ethernet'),
                                  clock_domain=subscriber_clock, follow_mode_with_target=True, mit_follow=True,

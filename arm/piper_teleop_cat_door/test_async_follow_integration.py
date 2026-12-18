@@ -136,6 +136,7 @@ class FollowIntegration(unittest.TestCase):
             self.assertFalse(self.link.drain_targets())
 
             self.now += 1/120
+            old_sent = self.now
             self.assertEqual(self.link.submit_target(old), 2)
             duplicate = self.tx[-1]
             self.now += 1/120
@@ -147,9 +148,14 @@ class FollowIntegration(unittest.TestCase):
             self.now += .002
             self.pump()
             confirmed = self.link.drain_targets()
-            self.assertEqual([c.seq for c in confirmed], [1, 3])
-            self.assertEqual(len(self.records), 2)
-            for ack, (stamp, kind, payload), frames in zip(confirmed, self.records, (first, latest)):
+            # #2 was superseded on the Cat and never written to CAN (writes
+            # above). #3 carried it, so the recording has no gap: it is
+            # stamped at its host send time, between the two real writes.
+            self.assertEqual([c.seq for c in confirmed], [1, 2, 3])
+            self.assertEqual([c.recovered for c in confirmed], [False, True, False])
+            self.assertAlmostEqual(confirmed[1].local, old_sent)
+            self.assertEqual(len(self.records), 3)
+            for ack, (stamp, kind, payload), frames in zip(confirmed, self.records, (first, old, latest)):
                 self.assertEqual(ack.sent, stamp)
                 self.assertAlmostEqual(ack.local, stamp-self.offset)
                 self.assertEqual(kind, frames[0][0])
@@ -226,6 +232,89 @@ class FollowIntegration(unittest.TestCase):
             self.assertLess(sizes[33] + 300, sizes[34])
             self.assertEqual(len(self.writes), 34)
             self.assertEqual(len(self.records), 34)
+            self.assertFalse(self.stop.is_set())
+
+        self.exercise(scenario)
+
+    def test_lost_target_packets_are_recorded_from_history_never_replayed(self):
+        def scenario():
+            yield from self.connect()
+            sent, frames = {}, {}
+
+            def submit(n, lose=False):
+                self.now += 1/120
+                sent[n], frames[n] = self.now, target(n, True)
+                self.assertEqual(self.link.submit_target(frames[n], 'mit' if n == 1 else False), n)
+                request = arm.decode(self.tx[-1], self.link.key)
+                if lose:
+                    self.tx.pop()  # The WiFi drops it; nothing ever arrives.
+                return request
+
+            def deliver():
+                self.now += .0005
+                yield
+                self.now += .0005
+                self.pump()
+                return self.link.drain_targets()
+
+            submit(1)
+            self.assertEqual([c.seq for c in (yield from deliver())], [1])
+            # One lost packet: #3 carries #2.
+            submit(2, lose=True)
+            request = submit(3)
+            self.assertEqual([entry[0] for entry in request['history']], [1, 2])
+            got = yield from deliver()
+            self.assertEqual([(c.seq, c.recovered) for c in got], [(2, True), (3, False)])
+            # Two in a row: #6 carries #4 and #5 (and #3, already written).
+            submit(4, lose=True)
+            submit(5, lose=True)
+            request = submit(6)
+            self.assertEqual([entry[0] for entry in request['history']], [3, 4, 5])
+            # Three carried MIT targets stay well inside one WiFi frame.
+            self.assertLess(len(self.tx[-1]), 1400)
+            got = yield from deliver()
+            self.assertEqual([(c.seq, c.recovered) for c in got], [(4, True), (5, True), (6, False)])
+            # Four in a row: only the last three are carried, #7 stays a gap.
+            for n in (7, 8, 9, 10):
+                submit(n, lose=True)
+            submit(11)
+            got = yield from deliver()
+            self.assertEqual([(c.seq, c.recovered) for c in got], [(8, True), (9, True), (10, True), (11, False)])
+
+            # Only packets that arrived were ever written to CAN.
+            initial = [cat.MIT_MODE_FRAME] + frames[1]
+            self.assertEqual(self.writes, [initial, frames[3], frames[6], frames[11]])
+            recorded = [2, 3, 4, 5, 6, 8, 9, 10, 11]
+            self.assertEqual(len(self.records), 1 + len(recorded))
+            stamps = [stamp for stamp, _, _ in self.records]
+            self.assertEqual(stamps, sorted(set(stamps)))  # strictly increasing
+            for n, (stamp, kind, payload) in zip(recorded, self.records[1:]):
+                self.assertEqual(payload, b''.join(data for _, data in frames[n]))
+                if n in (2, 4, 5, 8, 9, 10):
+                    # Host send time on the Cat clock, not an invented CAN time.
+                    self.assertAlmostEqual(stamp, sent[n] + self.offset, places=6)
+            self.assertFalse(self.stop.is_set())
+
+        self.exercise(scenario)
+
+    def test_peers_without_target_history_keep_the_gap(self):
+        def scenario():
+            yield from self.connect()
+            self.assertIs(self.link.metadata.get('target_history_v1'), True)
+            self.link.metadata.pop('target_history_v1')  # Emulate an older Cat.
+            for n in (1, 2, 3):
+                self.now += 1/120
+                self.link.submit_target(target(n, False))
+                self.assertNotIn('history', arm.decode(self.tx[-1], self.link.key))
+                if n == 2:
+                    self.tx.pop()
+                self.now += .0005
+                yield
+                self.now += .0005
+                self.pump()
+            self.assertEqual([(c.seq, c.recovered) for c in self.link.drain_targets()],
+                             [(1, False), (3, False)])
+            self.assertEqual(len(self.records), 2)
             self.assertFalse(self.stop.is_set())
 
         self.exercise(scenario)

@@ -887,6 +887,10 @@ class Episode:
             fields.update(leader_raw='float32', gripper_target_saturated='bool')
         if 'network_rtt_ms' in batch[0]:
             fields.update(network_rtt_ms='float64', network_clock_uncertainty_ms='float64')
+        if 'target_backfilled' in batch[0]:
+            # True: a lost WiFi target recorded from a later packet's history,
+            # stamped at its host send time. It was never written to CAN.
+            fields['target_backfilled'] = 'bool'
         if self.timeline is not None and self.timeline.local_base is not None:
             if self.cfg.get('base_command_control_stream'):
                 rows = np.asarray(self.timeline.base_rows([s['cat_sent'] for s in batch]), dtype=float)
@@ -901,7 +905,8 @@ class Episode:
             fields.update(base_cmd='float32', base_cmd_t='float64')
         for key, dtype in fields.items():
             source_key = 'gripper_saturated' if key == 'gripper_target_saturated' else key
-            self.append_batch(f, 'control/'+key, [sample[source_key] for sample in batch], dtype)
+            self.append_batch(f, 'control/'+key, [sample.get(source_key, False) if key == 'target_backfilled'
+                                                  else sample[source_key] for sample in batch], dtype)
         return len(batch)
 
 
@@ -1105,6 +1110,8 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
                 report['issues'].append('网络时钟映射误差界超过阈值')
         if 'control/gripper_target_saturated' in f:
             report['gripper_target_saturated_samples'] = int(f['control/gripper_target_saturated'][:].sum())
+        if 'control/target_backfilled' in f:
+            report['target_backfilled_samples'] = int(f['control/target_backfilled'][:].sum())
         from base_quality import inspect_base
         inspect_base(f, cfg, report, n)
         if n and (not np.isfinite(f['action'][:]).all() or not np.isfinite(f['observations/qpos'][:]).all()):
