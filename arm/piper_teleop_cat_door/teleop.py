@@ -705,12 +705,35 @@ class App:
             gc.collect()
             self.last_idle_gc = now
 
+    def _measure_tick(self):
+        # Observe Tk itself. Never refresh the control lease from a timer or worker.
+        now = time.monotonic()
+        if not hasattr(self, '_tick_last'):
+            self._tick_start = self._tick_last = now
+            self._tick_count = self._tick_peak = self._tick_ready = 0
+            return
+        gap = now - self._tick_last
+        self._tick_last = now
+        self._tick_count += 1
+        self._tick_ready += int(bool(self.cameras_ready))
+        self._tick_peak = max(gap, self._tick_peak)
+        if gap < .3 and now - self._tick_start < 60:
+            return
+        # Only scalar snapshots cross into the existing I/O queue.
+        line = ('UI tick mono=%.3f count=%d camera_ready=%d max_gap_ms=%.1f' %
+                (now, self._tick_count, self._tick_ready, self._tick_peak * 1000))
+        self._tick_start = now
+        self._tick_count = self._tick_peak = self._tick_ready = 0
+        if not self.jobs.closed:
+            self.jobs.pool.submit(print, line, flush=True)
+
     def tick(self):
         if self.closing:
             return
         # Schedule before a possible review dialog, so nested Tk event loops keep
         # the GUI heartbeat alive while the operator chooses keep/discard.
         self.window.after(100, self.tick)
+        self._measure_tick()
         live_archive_ui.tick(self)
         base_feed_ui.tick(self)
         if self.switching_transport or getattr(self, 'switching_views', False) or self.recovery.running:
@@ -1054,6 +1077,18 @@ class App:
             gc.enable()
 
 
+def configure_ui_subprocesses():
+    # CPython 3.10 on the stations can hold the GIL for the entire vfork
+    # until exec completes, even when Popen runs on a background thread.
+    # Use ordinary fork/exec for reviews and supervisor restarts. Never
+    # install a preexec_fn or change watchdog timing or the control worker.
+    if sys.platform.startswith('linux') and sys.implementation.name == 'cpython':
+        import subprocess
+        for flag in ('_USE_VFORK', '_USE_POSIX_SPAWN'):
+            if hasattr(subprocess, flag):
+                setattr(subprocess, flag, False)
+
+
 def main():
     if sys.argv[1:2] == ['--control-worker']:
         from motion_process import serve
@@ -1066,6 +1101,7 @@ def main():
     args = parser.parse_args()
     cfg = json.loads(args.config.read_text())
     if not args.check and not args.diagnostic:
+        configure_ui_subprocesses()
         if cfg.get('use_motion_process') is True:
             from wired_client import use_motion_process
             use_motion_process()

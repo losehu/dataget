@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import stat
 import subprocess
 import sys
@@ -28,6 +29,7 @@ SLIM_TRUTHY = ('warnings', 'fatal_error', 'recording_aborted', 'quality_only',
                'dropped_control_samples')
 SLIM_PRESENT = ('quality_checked', 'operator_discarded')
 WRITER_RETRY = (.5, 1, 2, 5)
+INVENTORY_TIMEOUT = 60.
 MANIFEST_CHUNK = 32 * 1024
 MANIFEST_BYTES_PER_SECOND = {'ethernet': 12_000_000, 'usb_rndis': 12_000_000, 'wifi': 3_000_000}
 REVIEW_OPEN_DELAYS = (.1, .2, .4, .8, 1.)
@@ -232,6 +234,103 @@ def _run_review(job, lock_fd):
     return result
 
 
+def _inventory_files(root):
+    """Read metadata only. Run in a separate interpreter, without collector FDs."""
+    require_nvidia_path(root)
+    result = []
+    for name in ('raw', 'discarded'):
+        folder = root / name
+        try:
+            names = os.listdir(folder)
+        except FileNotFoundError:
+            continue
+        for filename in names:
+            if not filename.endswith('.hdf5'):
+                continue
+            # DirEntry.is_file can hold the CPython 3.10 GIL across a remote
+            # stat when SSHFS returns DT_UNKNOWN. lstat never follows a link.
+            try:
+                info = os.lstat(folder / filename)
+            except FileNotFoundError:
+                continue  # archived concurrently
+            if stat.S_ISREG(info.st_mode):
+                result.append([name, filename])
+    require_nvidia_path(root)
+    return result
+
+
+class InventoryWorker:
+    """One reader per catalog. Never vfork from a periodic refresh."""
+    def __init__(self, root):
+        self.root = root
+        self.lock = threading.Lock()
+        self.closed = False
+        self._start()
+
+    def _start(self):
+        self.pending = False
+        self.buf = bytearray()
+        self.proc = subprocess.Popen(
+            [sys.executable, '-BS', __file__, '--scan-recordings', str(self.root)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, close_fds=True, bufsize=0)
+
+    def _receive(self, stop):
+        deadline = time.monotonic() + INVENTORY_TIMEOUT
+        fd = self.proc.stdout.fileno()
+        while not stop.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # No new request until the late response has been discarded.
+                raise TimeoutError('读取录像目录超时，请检查 LubanCat 连接')
+            if not select.select([fd], [], [], min(remaining, .2))[0]:
+                continue
+            block = os.read(fd, 65536)
+            if not block:
+                raise RuntimeError('录像统计进程已退出，将自动重试')
+            self.buf.extend(block)
+            if block.endswith(b'\n'):
+                data, self.buf = self.buf, bytearray()
+                self.pending = False
+                return data
+        raise InterruptedError('已停止读取录像目录')
+
+    def read(self, stop):
+        with self.lock:
+            if self.closed or stop.is_set():
+                raise InterruptedError('已停止读取录像目录')
+            if self.proc.poll() is not None:
+                # No outstanding work can publish from the previous process.
+                self.proc.stdin.close()
+                self.proc.stdout.close()
+                self._start()
+            if self.pending:
+                self._receive(stop)  # result belongs to an earlier generation
+            self.proc.stdin.write(b'list\n')
+            self.pending = True
+            data = self._receive(stop)
+            try:
+                reply = json.loads(data)
+                if 'error' in reply:
+                    raise RuntimeError('读取录像目录失败：' + reply['error'])
+                return {self.root / folder / name for folder, name in reply['files']}
+            except (ValueError, TypeError, KeyError) as exc:
+                raise RuntimeError('录像统计进程返回的数据不完整') from exc
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.stdin.close()
+            self.proc.stdout.close()
+            try:
+                self.proc.wait(timeout=.5)
+            except subprocess.TimeoutExpired:
+                threading.Thread(target=self.proc.wait, daemon=True).start()
+
+
 class Library:
     def __init__(self, root, write_behind=False):
         require_nvidia_path(root)
@@ -256,9 +355,13 @@ class Library:
         self._inventory_lock = threading.Lock()
         self._inventory_generation = 0
         self._inventory_stop = threading.Event()
+        self._scanner = None
         try:
+            self._scanner = InventoryWorker(self.root)
             self._open()
         except BaseException:
+            if self._scanner:
+                self._scanner.close()
             self.lock.close()
             raise
         threading.Thread(target=self._refresh_inventory, name='recording-file-inventory',
@@ -359,16 +462,7 @@ class Library:
         return changed
 
     def _scan_recordings(self):
-        require_nvidia_path(self.root)
-        files = set()
-        for folder in (self.root / 'raw', self.root / 'discarded'):
-            try:
-                with os.scandir(folder) as entries:
-                    files.update(folder / e.name for e in entries
-                                 if e.name.endswith('.hdf5') and e.is_file(follow_symlinks=False))
-            except FileNotFoundError:
-                continue
-        return files
+        return self._scanner.read(self._inventory_stop)
 
     def _publish(self, files, generation=None):
         # Build outside the lock. Tk only copies a small, immutable summary.
@@ -399,13 +493,22 @@ class Library:
             self._pending = pending
 
     def _refresh_inventory(self):
+        failed = False
         while not self._inventory_stop.wait(2):
             with self._inventory_lock:
                 generation = self._inventory_generation
             try:
                 files = self._scan_recordings()
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError) as error:
+                if not failed and not self._inventory_stop.is_set():
+                    print('录像统计暂缓，保留上次结果并自动重试：', error, flush=True)
+                failed = True
                 continue
+            if self._inventory_stop.is_set():
+                return
+            if failed:
+                print('录像统计已恢复', flush=True)
+                failed = False
             if files != self._recording_files:
                 self._publish(files, generation)
 
@@ -673,6 +776,7 @@ class Library:
 
     def close(self):
         self._inventory_stop.set()
+        self._scanner.close()
         if self._writer is not None:
             with self._io_lock:
                 self._writer_stop = True
@@ -688,6 +792,19 @@ class Library:
         except OSError as error:
             if error.errno not in (errno.ENOTCONN, errno.ESTALE, errno.EIO):
                 raise
+
+
+if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--scan-recordings':
+    for request in sys.stdin.buffer:
+        if request != b'list\n':
+            break
+        try:
+            response = dict(files=_inventory_files(Path(sys.argv[2])))
+        except (OSError, RuntimeError, ValueError) as exc:
+            response = dict(error=str(exc))
+        payload = json.dumps(response, separators=(',', ':')).encode('ascii')
+        sys.stdout.buffer.write(payload + b'\n')
+        sys.stdout.buffer.flush()
 
 
 if __name__ == '__main__' and sys.argv[1:] == ['--review-hdf5']:

@@ -58,6 +58,29 @@ class DoorTests(unittest.TestCase):
                 pane.update_preview.assert_called_with(None)
             app.status.set.assert_called_once()
 
+    def test_tick_diagnostics_only_observe_and_report(self):
+        app = object.__new__(teleop.App)
+        app.cameras_ready = True
+        app.jobs = NS(closed=False, pool=Mock())
+        with patch.object(teleop, 'time', NS(monotonic=Mock(side_effect=[1., 1.1, 1.9]))):
+            app._measure_tick()
+            app._measure_tick()
+            app.jobs.pool.submit.assert_not_called()
+            app._measure_tick()
+        app.jobs.pool.submit.assert_called_once()
+        self.assertIn("camera_ready=2 max_gap_ms=800.0", app.jobs.pool.submit.call_args.args[1])
+
+    def test_ui_launch_avoids_vfork(self):
+        import subprocess
+        import sys
+        if not sys.platform.startswith('linux') or sys.implementation.name != 'cpython':
+            self.skipTest('Linux CPython launcher')
+        with patch.object(subprocess, '_USE_VFORK', True, create=True), \
+                patch.object(subprocess, '_USE_POSIX_SPAWN', True, create=True):
+            teleop.configure_ui_subprocesses()
+            self.assertFalse(subprocess._USE_VFORK)
+            self.assertFalse(subprocess._USE_POSIX_SPAWN)
+
     def test_presets(self):
         settings = json.loads((ROOT / 'mit_assist_filtered.json').read_text())
         self.assertEqual(follow_settings({}, ROOT)[1], settings)
