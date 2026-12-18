@@ -212,6 +212,27 @@ class ArchiveTests(unittest.TestCase):
         # A plain reopen keeps the current batch.
         self.assertEqual(archiver.ensure_dest(), second)
 
+    def test_replaced_batch_subfolder_is_refused_then_a_fresh_batch(self):
+        archiver = client.Archiver(Mock(archive_root=self.root / 'archive'))
+        self.addCleanup(archiver.log.close)
+        first = archiver.ensure_dest()
+        archiver.require_batch()
+        archiver.status['unconfirmed'] = [1]
+        # Same path, different directory: an in-flight copy must not publish into it.
+        (first / 'raw').rename(first / 'raw.old')
+        (first / 'raw').mkdir()
+        stray = first / 'raw' / 'keep.bin'
+        stray.write_bytes(b'x')
+        self.assertFalse(archiver.same_batch())
+        with self.assertRaises(FileNotFoundError):
+            archiver.require_batch()
+        archiver.rollback(self.entry, {'raw/keep.bin': '0' * 64})
+        self.assertTrue(stray.exists())  # never touch a folder that is no longer ours
+        second = archiver.ensure_dest()
+        self.assertNotEqual(second, first)
+        self.assertEqual(archiver.status['unconfirmed'], [])
+        archiver.require_batch()
+
     def test_archive_server_recreates_missing_root(self):
         missing = self.root / 'gone'
         self.patch(server, 'ROOT', missing)

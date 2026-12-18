@@ -32,6 +32,7 @@ from pathlib import Path
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -257,6 +258,7 @@ class Archiver:
         STATE.mkdir(parents=True, exist_ok=True)
         self.root = Path(opts.archive_root)
         self.dest = None
+        self.batch_id = None
         self.rows = []
         self.compressor = None
         self.next_compressor = 0
@@ -293,6 +295,7 @@ class Archiver:
                     or any((dest / name).is_symlink() for name in
                            (*FOLDERS, 'manifest.json', 'SHA256.json'))):
                 raise ValueError('invalid archive directory')
+            identity = self.batch_identity(dest)
             with batch_lock(dest):
                 doc = json.loads((dest / 'manifest.json').read_text())
                 sums = json.loads((dest / 'SHA256.json').read_text())
@@ -306,7 +309,7 @@ class Archiver:
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             self.note(event='resume_refused', error=str(exc))
             return
-        self.dest, self.rows = dest, rows
+        self.dest, self.rows, self.batch_id = dest, rows, identity
         self.status.update(restored)
         self.note(event='resumed', dest=str(dest), unconfirmed=old['unconfirmed'])
 
@@ -333,25 +336,65 @@ class Archiver:
             write_json(STATE / 'status.json', self.status)
             self.last_status = time.monotonic()
 
+    def batch_identity(self, dest):
+        ids = []
+        for folder in (self.root, dest, *(dest / name for name in FOLDERS)):
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError('归档路径不是实际目录：' + str(folder))
+            ids.append((info.st_dev, info.st_ino))
+        return tuple(ids)
+
+    def same_batch(self):
+        try:
+            return self.dest is not None and self.batch_identity(self.dest) == self.batch_id
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+
+    def require_batch(self):
+        if not self.same_batch():
+            raise FileNotFoundError('归档目录发生变化，保留源文件并重新传输')
+
     def ensure_dest(self):
-        if self.dest is not None and not self.dest.is_dir():
-            # Someone removed the batch folder. Its copies are gone, so start a
-            # fresh batch; anything still on Cat is copied again from scratch.
-            self.note(event='archive_dir_missing', dest=str(self.dest),
-                      dropped_rows=len(self.rows), unconfirmed=self.status['unconfirmed'])
-            print('归档目录不见了，已新建批次：%s' % self.dest, flush=True)
-            self.dest, self.rows = None, []
-            self.status['unconfirmed'] = []
-        if self.dest is None:
-            d = self.root / time.strftime('LubanCat_live_%Y%m%d_%H%M%S')
-            # Do not reuse a previous session's manifest even on rapid restart.
-            d.mkdir(parents=True, exist_ok=False)
-            for sub in ('raw', 'discarded'):
-                (d / sub).mkdir(parents=True, exist_ok=True)
-            self.dest = d
-            self.publish(force=True, dest=str(d))
-            self.note(event='archive_dir', dest=str(d))
-        return self.dest
+        # Only switch batches BEFORE a transaction. Never split an episode
+        # across two directories or seed a new manifest with the old rows.
+        if self.same_batch() and (not self.rows or all(
+                (self.dest / part).is_file() for part in ('manifest.json', 'SHA256.json'))):
+            return self.dest
+        previous = self.dest
+        if self.root.is_symlink():
+            raise NotADirectoryError('归档根目录不能是符号链接')
+        self.root.mkdir(parents=True, exist_ok=True)
+        if self.batch_id and self.root.stat().st_dev != self.batch_id[0][0]:
+            raise OSError('归档磁盘已变更，请检查挂载')
+        now = datetime.datetime.now()
+        # A rapid restart or a replaced subdirectory may leave this second's
+        # name occupied. Never adopt somebody else's batch.
+        for offset in (0, 1):
+            d = self.root / (now + datetime.timedelta(seconds=offset)).strftime('LubanCat_live_%Y%m%d_%H%M%S')
+            try:
+                d.mkdir(exist_ok=False)
+                break
+            except FileExistsError:
+                if offset:
+                    raise
+        for sub in FOLDERS:
+            (d / sub).mkdir()
+        identity = self.batch_identity(d)
+        fsync_dir(d)
+        fsync_dir(self.root)
+        self.dest, self.rows, self.batch_id = d, [], identity
+        dropped = []
+        if previous is not None:
+            # Unconfirmed copies lived in the old batch. Copy them from Cat
+            # again rather than look for them in the new folder forever.
+            dropped, self.status['unconfirmed'] = self.status['unconfirmed'], []
+        self.publish(force=True, dest=str(d))
+        self.note(event='archive_dir', dest=str(d))
+        if previous is not None:
+            self.note(event='archive_dir_recreated', previous=str(previous), dest=str(d),
+                      dropped_unconfirmed=dropped)
+        return d
 
     def diagnostic_token(self, entry, files):
         # Include the peer, review and Cat file identities. A reused id or a
@@ -450,8 +493,10 @@ class Archiver:
         return work, backlog
 
     def fetch(self, remote, rel, s, expected=None):
-        dest = self.ensure_dest()
-        target = dest / rel
+        if self.dest is None:
+            self.ensure_dest()
+        self.require_batch()
+        target = self.dest / rel
         tmp = target.with_name(target.name + '.copying')
         h, got = hashlib.sha256(), 0
         t0, base = time.monotonic(), 0          # speed shown since the last pause
@@ -508,6 +553,7 @@ class Archiver:
             return expected
         if h2.hexdigest() != head['sha']:
             raise RuntimeError('SHA-256 不一致（ARM 落盘）: ' + rel)
+        self.require_batch()
         os.utime(tmp, ns=(s[3], s[3]))
         # Atomic no-clobber publish, including a concurrent local creator.
         os.link(tmp, target)
@@ -600,6 +646,9 @@ class Archiver:
                     sums[rel] = self.fetch(remote, rel, s, existing.get(rel))
                 except FileExistsError as exc:
                     raise RemoteError(dict(error='同名文件冲突，两端保留：' + rel)) from exc
+            self.require_batch()
+            if not existing:
+                stamps = self.copy_stamps(files)
             if move or entry['status'] == 'pending':
                 # Never infer the codec from the current camera setting. Old JPEG
                 # backlog and new hardware video may be present in the same batch.
@@ -613,6 +662,7 @@ class Archiver:
                         return
                     cat_hevc = kind == 'cat_hevc'
                 except Exception as exc:
+                    self.require_batch()  # lost destination, not a broken recording
                     reason = '%s: %s' % (type(exc).__name__, exc)
                     self.verify_errors[key] = reason
                     self.note(event='video_verify_failed', id=entry['id'], error=reason)
@@ -626,11 +676,17 @@ class Archiver:
                         raise ValueError('校验期间文件变动')
                 except (OSError, ValueError) as exc:
                     raise RemoteError(dict(error='原副本已变更，两端保留：%s' % exc)) from exc
+            self.require_batch()
             self.record(entry, sums)
         except BaseException:
             if not existing:
                 self.rollback(entry, sums)
             raise
+        # Never roll back files replaced by an external process after commit.
+        # Keep Cat originals if a cleanup raced the local manifest write.
+        self.require_batch()
+        if self.copy_stamps(files) != stamps:
+            raise RemoteError(dict(error='归档副本已变动，取消源文件删除'))
         if move:
             rep = self.delete(remote, entry, files, sums)
             if rep is None:                 # delete outcome unknown; copy kept, warned, skip
@@ -712,7 +768,7 @@ class Archiver:
         self.write_meta(updates=sums)
 
     def rollback(self, entry, sums):
-        if self.dest is None:
+        if not self.same_batch():
             return
         for rel in sums:
             target = self.dest / rel
@@ -829,7 +885,7 @@ class Archiver:
                 backoff *= 2
         if remote:
             remote.close()
-        for leftover in (self.dest.rglob('*.copying') if self.dest else ()):
+        for leftover in (self.dest.rglob('*.copying') if self.same_batch() else ()):
             leftover.unlink()
         self.publish(force=True, state='stopped', current=None)
         return result
