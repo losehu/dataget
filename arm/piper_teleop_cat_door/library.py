@@ -103,6 +103,20 @@ def _index_row(entry):
     return dict(entry, quality=slim)
 
 
+def _local_day(created):
+    """Local calendar date ('YYYY-MM-DD') of a row's reservation time."""
+    try:
+        return datetime.datetime.fromisoformat(created).astimezone().date().isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def collected_today(counts, today=None):
+    """Retained recordings reserved today (local time); resets at midnight."""
+    day = (today or datetime.date.today()).isoformat()
+    return counts.get('collected_by_day', {}).get(day, 0)
+
+
 def _encode_row(entry):
     return _encode(_index_row(entry)).rstrip(b'\n')
 
@@ -373,11 +387,14 @@ class Library:
     def _publish(self, files, generation=None):
         # Build outside the lock. Tk only copies a small, immutable summary.
         counts = dict.fromkeys(('accepted', 'retained_issues', 'pending', 'discarded'), 0)
-        pending, collected = [], 0
+        pending, collected, by_day = [], 0, {}
         for entry in self.data['episodes']:
             status, filename = entry['status'], entry.get('file')
             if status in RETAINED:
                 collected += 1
+                day = _local_day(entry.get('created'))
+                if day:
+                    by_day[day] = by_day.get(day, 0) + 1
             if status not in counts or not filename:
                 continue
             path = self.root / filename
@@ -390,6 +407,7 @@ class Library:
                 pending.append(entry)
             counts[status] += 1
         counts['collected'] = collected
+        counts['collected_by_day'] = by_day  # replaced, never mutated
         with self._inventory_lock:
             if generation is not None and generation != self._inventory_generation:
                 return
