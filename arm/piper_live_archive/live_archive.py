@@ -334,6 +334,14 @@ class Archiver:
             self.last_status = time.monotonic()
 
     def ensure_dest(self):
+        if self.dest is not None and not self.dest.is_dir():
+            # Someone removed the batch folder. Its copies are gone, so start a
+            # fresh batch; anything still on Cat is copied again from scratch.
+            self.note(event='archive_dir_missing', dest=str(self.dest),
+                      dropped_rows=len(self.rows), unconfirmed=self.status['unconfirmed'])
+            print('归档目录不见了，已新建批次：%s' % self.dest, flush=True)
+            self.dest, self.rows = None, []
+            self.status['unconfirmed'] = []
         if self.dest is None:
             d = self.root / time.strftime('LubanCat_live_%Y%m%d_%H%M%S')
             # Do not reuse a previous session's manifest even on rapid restart.

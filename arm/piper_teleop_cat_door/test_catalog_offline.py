@@ -1,7 +1,10 @@
 """Offline catalog tests. All HDF5 files and mount tables are synthetic."""
 import json
 from pathlib import Path
+import shutil
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -202,7 +205,11 @@ class CatalogTest(unittest.TestCase):
                     committed = [row for row in lines if row.get('id') == result['id']][-1]
                 else:
                     committed = json.loads(self.path.read_text())['episodes'][-1]
-                self.assertEqual(committed['quality'], q)
+                # The index keeps the decision fields; the full report lives in
+                # the sidecar and the HDF5 attrs checked above and below.
+                self.assertEqual(committed['quality'], library._index_row(result)['quality'])
+                self.assertNotIn('cameras', committed['quality'])
+                self.assertEqual(committed['quality']['issues'], q['issues'])
                 with h5py.File(path, 'r') as f:
                     self.assertTrue(f.attrs['retained_with_issues'])
                     self.assertEqual(f.attrs['quality_checked'], checked)
@@ -219,6 +226,127 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(lib.pending_entries(), [entry])
         lib.decide(entry, True)
         self.assertEqual(lib.counts()['collected'], 1)
+
+    def wait(self, condition, timeout=5):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, 'timed out')
+            time.sleep(.01)
+
+    def test_write_behind_does_not_wait_for_disk(self):
+        lib = library.Library(self.root, write_behind=True)
+        self.addCleanup(lib.close)
+        gate, real = threading.Event(), library._write_payload
+
+        def slow(temp, path, payload):
+            gate.wait(5)
+            real(temp, path, payload)
+        with patch.object(library, '_write_payload', slow):
+            started = time.monotonic()
+            idx = lib.reserve()
+            entry = lib.pending(self.episode(idx))
+            gate.set()  # let the review sidecar through; the index stays behind
+            result = lib.decide(entry, True)
+            self.assertLess(time.monotonic() - started, 2)
+            self.assertEqual(lib.counts()['collected'], 1)
+            lib.flush()
+        rows = json.loads(self.path.read_text())['episodes']
+        self.assertEqual([(r['id'], r['status']) for r in rows], [(idx, result['status'])])
+        self.assertFalse(list(self.root.glob('.catalog-*')))
+
+    def test_write_behind_reserve_returns_while_disk_is_blocked(self):
+        lib = library.Library(self.root, write_behind=True)
+        self.addCleanup(lib.close)
+        gate, real = threading.Event(), library._write_payload
+
+        def blocked(temp, path, payload):
+            gate.wait(5)
+            real(temp, path, payload)
+        with patch.object(library, '_write_payload', blocked):
+            started = time.monotonic()
+            ids = [lib.reserve() for _ in range(3)]
+            self.assertLess(time.monotonic() - started, .5)
+            gate.set()
+            lib.flush()
+        self.assertEqual([r['id'] for r in json.loads(self.path.read_text())['episodes']], ids)
+
+    def test_write_behind_close_flushes_latest(self):
+        lib = library.Library(self.root, write_behind=True)
+        ids = [lib.reserve() for _ in range(5)]
+        lib.cancel(ids[-1], 'test')
+        lib.close()
+        rows = json.loads(self.path.read_text())['episodes']
+        self.assertEqual([r['id'] for r in rows], ids)
+        self.assertEqual(rows[-1]['status'], 'cancelled')
+        self.assertEqual(self.open().data['next_id'], ids[-1] + 1)
+
+    def test_write_behind_failure_blocks_start_then_recovers(self):
+        lib = library.Library(self.root, write_behind=True)
+        self.addCleanup(lib.close)
+        real, broken = lib._write_index, [True]
+
+        def flaky(payload):
+            if broken[0]:
+                raise OSError('link down')
+            real(payload)
+        with patch.object(library, 'WRITER_RETRY', (.05,)), patch.object(lib, '_write_index', flaky):
+            idx = lib.reserve()
+            self.wait(lambda: lib.persist_error)
+            with self.assertRaisesRegex(RuntimeError, 'link down'):
+                lib.reserve()
+            broken[0] = False
+            self.wait(lambda: lib.persist_error is None)
+        lib.flush()
+        self.assertEqual([r['id'] for r in json.loads(self.path.read_text())['episodes']], [idx])
+        self.assertEqual(lib.reserve(), idx + 1)
+
+    def test_external_edit_still_refused_in_write_behind(self):
+        lib = library.Library(self.root, write_behind=True)
+        self.addCleanup(lib.close)
+        lib.reserve()
+        lib.flush()
+        self.path.write_text('{"external":true}')
+        with patch.object(library, 'WRITER_RETRY', (.05,)):
+            lib.reserve()
+            self.wait(lambda: lib.persist_error)
+        self.assertIn('外部修改', lib.persist_error)
+        self.assertEqual(json.loads(self.path.read_text()), {'external': True})
+
+    def test_deleted_index_and_folders_are_recreated(self):
+        lib = self.open()
+        first = lib.reserve()
+        self.path.unlink()
+        shutil.rmtree(self.raw)
+        second = lib.reserve()
+        self.assertTrue(self.raw.is_dir() and (self.root / 'discarded').is_dir())
+        rows = json.loads(self.path.read_text())['episodes']
+        self.assertEqual([r['id'] for r in rows], [first, second])
+        # A real replacement is still never overwritten.
+        self.path.write_text('{"external":true}')
+        with self.assertRaises(RuntimeError):
+            lib.reserve()
+
+    def test_old_full_index_is_slimmed_once_with_backup(self):
+        full = dict(issues=['相机掉帧'], cameras={'front': 17}, quality_checked=True,
+                    camera_pair_skew_ms=dict(max=40), warnings=[], dropped_control_samples=0)
+        rows = [dict(id=1, status='accepted', file='raw/episode_000001.hdf5', frames=3, quality=full),
+                dict(id=2, status='discarded', file='discarded/episode_000002.hdf5', frames=3,
+                     quality=dict(full, operator_discarded=True)),
+                dict(id=3, status='quarantined', file='', frames=0, quality=full)]
+        original = json.dumps(dict(next_id=4, episodes=rows))
+        self.path.write_text(original)
+        lib = self.open()
+        self.assertEqual(lib.data['episodes'][0]['quality'], full)  # memory stays complete
+        saved = {r['id']: r for r in json.loads(self.path.read_text())['episodes']}
+        self.assertEqual(saved[1]['quality'], dict(issues=['相机掉帧'], quality_checked=True))
+        self.assertEqual(saved[2]['quality'], dict(issues=['相机掉帧'], quality_checked=True,
+                                                   operator_discarded=True))
+        self.assertEqual(saved[3]['quality'], full)  # unfinished rows keep everything
+        backups = list(self.root.glob('manifest.json.full-*'))
+        self.assertEqual([b.read_text() for b in backups], [original])
+        lib.close()
+        self.open().close()
+        self.assertEqual(len(list(self.root.glob('manifest.json.full-*'))), 1)
 
     def test_stale_journal_rejected(self):
         snapshot = dict(next_id=2, episodes=[dict(id=1, status='accepted', file='raw/episode_000001.hdf5')])

@@ -436,6 +436,8 @@ def op_delete(req):
 
 
 def main():
+    # A deleted data folder comes back empty instead of failing every session.
+    ROOT.mkdir(mode=0o700, exist_ok=True)
     lock = open(ROOT / '.live-archive.lock', 'a')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

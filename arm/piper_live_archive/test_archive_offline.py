@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import io
 import json
+import shutil
 import sys
 import tempfile
 import time
@@ -195,6 +196,32 @@ class ArchiveTests(unittest.TestCase):
         response = server.op_delete(dict(entry=self.entry, files=snap['groups']['1'], sha={}))
         self.assertEqual(response['phase'], 'precheck')
         self.assertTrue(self.file.exists())
+
+    def test_deleted_batch_folder_starts_a_fresh_batch(self):
+        archiver = client.Archiver(Mock(archive_root=self.root / 'archive'))
+        self.addCleanup(archiver.log.close)
+        first = archiver.ensure_dest()
+        archiver.rows = [dict(self.entry)]
+        archiver.status['unconfirmed'] = [1]
+        shutil.rmtree(first)
+        second = archiver.ensure_dest()
+        self.assertTrue(all((second / sub).is_dir() for sub in client.FOLDERS))
+        self.assertEqual((archiver.rows, archiver.status['unconfirmed']), ([], []))
+        archiver.record(dict(self.entry), {'raw/episode_000001.hdf5': '0' * 64})
+        self.assertEqual(json.loads((second / 'manifest.json').read_text())['episodes'], [self.entry])
+        # A plain reopen keeps the current batch.
+        self.assertEqual(archiver.ensure_dest(), second)
+
+    def test_archive_server_recreates_missing_root(self):
+        missing = self.root / 'gone'
+        self.patch(server, 'ROOT', missing)
+        self.patch(server.sys, 'stdin', Mock(buffer=io.BytesIO()))
+        replies = []
+        self.patch(server, 'reply', replies.append)
+        self.patch(server, 'lower_session', dict)
+        server.main()
+        self.assertTrue(missing.is_dir())
+        self.assertEqual(replies[0]['t'], 'hello')
 
     def test_only_closed_stable_quarantine_releases_pause(self):
         self.patch(server, '_partials', {})

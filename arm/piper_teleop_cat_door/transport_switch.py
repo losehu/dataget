@@ -58,7 +58,7 @@ def reopen(cfg, cancelled):
         follower=CanReader(cfg['follower'])
         cameras=Cameras(cfg)
         wait_cameras(cameras,cancelled)
-        library=Library(cfg['data_root'])
+        library=Library(cfg['data_root'], write_behind=True)
         return dict(follower=follower,cameras=cameras,library=library)
     except Exception:
         for resource in (cameras,follower,library):

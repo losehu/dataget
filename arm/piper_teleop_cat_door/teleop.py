@@ -72,7 +72,7 @@ class App:
         # 0.1 ms: with 1 ms, a 1 ms-CPU control step was stretched to 13-17 ms
         # waiting for the GIL behind UI/preview threads (GIL convoy).
         sys.setswitchinterval(.0001)
-        self.library = None if diagnostic_seconds else Library(cfg['data_root'])
+        self.library = None if diagnostic_seconds else Library(cfg['data_root'], write_behind=True)
         self.cameras = Cameras(cfg)
         self.leader, self.follower = CanReader(cfg['leader']), CanReader(cfg['follower'])
         self.window = tk.Tk()

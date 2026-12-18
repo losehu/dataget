@@ -28,6 +28,26 @@ def require_nvidia_path(path, mountinfo='/proc/self/mountinfo'):
     raise RuntimeError('LubanCat 保存目录未通过所选连接挂载，已禁止写入。请检查连接和 piper-cat-storage 服务。')
 
 
+LOCAL = Path('/home/cat/Piper网线遥操数据')
+LOCAL_FOLDERS = ('raw', 'discarded')
+
+
+def ensure_local_storage(base=LOCAL):
+    """Same helper as cat/piper_wired_node/storage.py (shared module name in tests)."""
+    created = []
+    for folder in (base, *(base / name for name in LOCAL_FOLDERS)):
+        if folder.is_dir():
+            continue
+        try:
+            folder.mkdir(mode=0o700, exist_ok=True)
+        except OSError as error:
+            raise RuntimeError('LubanCat 本地保存目录不存在且无法自动创建：%s（%s）' % (folder, error)) from error
+        created.append(folder)
+    if created:
+        print('LubanCat 保存目录不存在，已自动创建：', ', '.join(map(str, created)), flush=True)
+    return created
+
+
 def require_storage(cfg):
     if cfg.get('storage_host')=='local_nvidia':
         base=Path('/home/cat/Piper网线遥操数据')

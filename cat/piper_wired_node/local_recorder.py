@@ -13,6 +13,7 @@ from camera_roles import camera_manifest
 from link_timing import timing as link_timing
 from local_capture import local_event
 from recorder import Episode, QualityAbort
+from storage import ensure_local_storage
 
 DATA=Path('/home/cat/Piper网线遥操数据')
 PAIR_WAIT_S = .025
@@ -146,6 +147,21 @@ class LocalRecorder:
         if getattr(cameras, 'cfg', {}).get('base_command_source') == 'cat_local':
             from base_local import Reader
             self.base_reader = Reader()
+        # The ARM writes the catalog through SSHFS and cannot recreate the
+        # mount root itself. Keep the folder present while a client is here.
+        self._storage_stop = threading.Event()
+        threading.Thread(target=self._keep_storage, name='storage-folder', daemon=True).start()
+
+    def _keep_storage(self):
+        reported = None
+        while not self._storage_stop.wait(2):
+            try:
+                ensure_local_storage(DATA)
+                reported = None
+            except RuntimeError as error:
+                if str(error) != reported:
+                    reported = str(error)
+                    print(reported, flush=True)
 
     def base_status(self, limit=.3):
         """UI diagnostics only. The writer matches the independent local ring."""
@@ -300,6 +316,7 @@ class LocalRecorder:
                 result.update(local_can=1, sealed_key=episode.sealed_key)
             return result
     def close(self):
+        self._storage_stop.set()
         if self.base_reader is not None:
             self.base_reader.close()
         if self.episode and not self.episode.done.is_set():

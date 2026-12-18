@@ -1,4 +1,5 @@
 """Exclusive catalog. The single writer delegates HDF5 calls to a fresh process."""
+import contextlib
 import datetime
 import errno
 import fcntl
@@ -19,6 +20,14 @@ from transport_profiles import current_profile
 
 NAME = re.compile(r'episode_(\d+)(?:\.(pending|aborted|partial))?\.hdf5')
 RETAINED = ('accepted', 'retained_issues')
+# Rows whose review is over. Their full quality report stays in the HDF5
+# attrs and the .quality.json sidecar. The index keeps only what the UI,
+# counts and archive tools read (the full index was 2.7 MB at 880 rows).
+FINAL = ('accepted', 'retained_issues', 'discarded', 'cancelled')
+SLIM_TRUTHY = ('warnings', 'fatal_error', 'recording_aborted', 'quality_only',
+               'dropped_control_samples')
+SLIM_PRESENT = ('quality_checked', 'operator_discarded')
+WRITER_RETRY = (.5, 1, 2, 5)
 MANIFEST_CHUNK = 32 * 1024
 MANIFEST_BYTES_PER_SECOND = {'ethernet': 12_000_000, 'usb_rndis': 12_000_000, 'wifi': 3_000_000}
 REVIEW_OPEN_DELAYS = (.1, .2, .4, .8, 1.)
@@ -37,7 +46,7 @@ def _stamp(path):
 
 def _write_payload(temp, path, payload):
     rate = None
-    if (len(payload) > MANIFEST_CHUNK and path.name == 'manifest.json'
+    if (len(payload) > MANIFEST_CHUNK and path.name.startswith('manifest.json')
             and path.absolute().is_relative_to(MOUNT)):
         rate = MANIFEST_BYTES_PER_SECOND.get(current_profile())
     if not rate:
@@ -54,7 +63,7 @@ def _write_payload(temp, path, payload):
         temp.flush()
 
 
-def _write(path, payload, check=None):
+def _write(path, payload, check=None, lock=None, after=None):
     # Dot-prefixed so an in-progress sidecar never enters an archive snapshot.
     temp = tempfile.NamedTemporaryFile(dir=path.parent, prefix='.catalog-', delete=False)
     tmp = Path(temp.name)
@@ -62,9 +71,14 @@ def _write(path, payload, check=None):
         with temp:
             _write_payload(temp, path, payload)
             os.fsync(temp.fileno())
-        if check:
-            check()
-        tmp.replace(path)
+        # Check, replace and record the new version as one step relative to
+        # every other version check (the background catalog writer).
+        with lock or contextlib.nullcontext():
+            if check:
+                check()
+            tmp.replace(path)
+            if after:
+                after()
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -72,6 +86,25 @@ def _write(path, payload, check=None):
 
 def _encode(value):
     return (json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
+
+
+def _index_row(entry):
+    """Catalog form of a row. Unfinished rows keep the full report for review."""
+    quality = entry.get('quality')
+    if entry.get('status') not in FINAL or not isinstance(quality, dict):
+        return entry
+    slim = {'issues': list(quality.get('issues', []))}
+    for key in SLIM_TRUTHY:
+        if quality.get(key):
+            slim[key] = quality[key]
+    for key in SLIM_PRESENT:
+        if key in quality:
+            slim[key] = quality[key]
+    return dict(entry, quality=slim)
+
+
+def _encode_row(entry):
+    return _encode(_index_row(entry)).rstrip(b'\n')
 
 
 def _read_journal(path, snapshot):
@@ -200,10 +233,20 @@ def _run_review(job, lock_fd):
 
 
 class Library:
-    def __init__(self, root):
+    def __init__(self, root, write_behind=False):
         require_nvidia_path(root)
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        # write_behind: a commit updates memory and returns at once. One thread
+        # writes the newest snapshot, so the collector never waits on SSHFS.
+        self._write_behind = write_behind
+        self._io_lock = threading.RLock()
+        self._generation = self._written = 0
+        self._writer_wake = threading.Event()
+        self._writer_stop = False
+        self._writer = None
+        self.persist_error = None
+        self._missing_reported = False
         self.lock = (self.root / '.collector.lock').open('a')
         try:
             fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -220,6 +263,10 @@ class Library:
             raise
         threading.Thread(target=self._refresh_inventory, name='recording-file-inventory',
                          daemon=True).start()
+        if write_behind:
+            self._writer = threading.Thread(target=self._write_loop, name='catalog-writer',
+                                            daemon=True)
+            self._writer.start()
 
     def _open(self):
         self.path = self.root / 'manifest.json'
@@ -232,8 +279,11 @@ class Library:
             self.data = _read_journal(self.log_path, self.data)
         self._recording_files = self._scan_recordings()
         changed = self._reconcile()
-        self._encoded = {e['id']: _encode(e).rstrip(b'\n') for e in self.data['episodes']}
-        if not self._version or self._journal_version or changed:
+        self._encoded = {e['id']: _encode_row(e) for e in self.data['episodes']}
+        slimmed = any(_index_row(e) != e for e in self.data['episodes'])
+        if slimmed and self._version:
+            self._backup_full_index()
+        if not self._version or self._journal_version or changed or slimmed:
             self.save()
         else:
             self._publish(self._recording_files)
@@ -245,6 +295,25 @@ class Library:
                                              datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
             self.log_path.rename(backup)
             self._journal_version = None
+
+    def _backup_full_index(self):
+        """Keep the pre-slimming index once. A hard link transfers nothing over SSHFS."""
+        backup = self.path.with_name('manifest.json.full-' +
+                                     datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
+        try:
+            os.link(self.path, backup)
+            # A new link only bumps ctime. Accept that, but nothing else.
+            linked = _stamp(self.path)
+            if linked and self._version and linked[:3] == self._version[:3]:
+                self._version = linked
+        except OSError:
+            try:
+                _write(backup, self.path.read_bytes())
+            except OSError as error:
+                print('完整索引备份失败，继续精简（质检详情仍在 HDF5 和 .quality.json）：',
+                      error, flush=True)
+                return
+        print('采集索引已精简，原完整索引备份为', backup.name, flush=True)
 
     def _reconcile(self):
         by_id = {}
@@ -342,22 +411,102 @@ class Library:
 
     def _check_version(self):
         require_nvidia_path(self.root)
-        if (_stamp(self.path) != self._version or
-                _stamp(self.log_path) != self._journal_version):
-            raise RuntimeError('采集索引已被外部修改，已拒绝覆盖，请停止采集后核对并重新打开')
+        with self._io_lock:
+            current = _stamp(self.path)
+            if current is None and self._version is not None:
+                # The index (or the whole data folder) was deleted. This
+                # process holds the only authoritative copy: write it back.
+                if not self._missing_reported:
+                    self._missing_reported = True
+                    print('采集索引 manifest.json 不见了，按内存中的完整目录重建', flush=True)
+            elif current != self._version:
+                raise RuntimeError('采集索引已被外部修改，已拒绝覆盖，请停止采集后核对并重新打开')
+            if _stamp(self.log_path) != self._journal_version:
+                raise RuntimeError('采集索引已被外部修改，已拒绝覆盖，请停止采集后核对并重新打开')
 
-    def _persist(self, data, changed):
+    def _ensure_folders(self):
+        """Recreate a deleted data folder layout before writing into it."""
+        for folder in (self.root, self.root / 'raw', self.root / 'discarded'):
+            if folder.is_dir():
+                continue
+            try:
+                folder.mkdir(mode=0o700, exist_ok=True)
+                if self._version is not None:  # vanished, not a brand-new root
+                    print('保存目录不存在，已自动创建：', folder, flush=True)
+            except OSError as error:
+                # The SSHFS mount root itself cannot be created from here; the
+                # LubanCat side recreates it. The next write retries.
+                print('保存目录不存在，暂时无法创建：', folder, error, flush=True)
+                return
+
+    def _payload(self, data, encoded):
         # Keep the public JSON snapshot immediately readable without holding
         # the GIL for a multi-megabyte json.dumps on every control transition.
-        encoded = self._encoded.copy()
-        for entry in changed:
-            encoded[entry['id']] = _encode(entry).rstrip(b'\n')
         header = {key: value for key, value in data.items() if key != 'episodes'}
         rows = b','.join(encoded[e['id']] for e in data['episodes'])
-        payload = _encode(header)[:-2] + b',"episodes":[' + rows + b']}\n'
-        _write(self.path, payload, self._check_version)
-        self._version = _stamp(self.path)
+        return _encode(header)[:-2] + b',"episodes":[' + rows + b']}\n'
+
+    def _write_index(self, payload):
+        self._ensure_folders()
+
+        def published():
+            self._version = _stamp(self.path)
+            self._missing_reported = False
+        _write(self.path, payload, self._check_version, self._io_lock, published)
+
+    def _persist(self, data, changed):
+        encoded = self._encoded.copy()
+        for entry in changed:
+            encoded[entry['id']] = _encode_row(entry)
+        self._write_index(self._payload(data, encoded))
         self._encoded = encoded
+
+    def _write_loop(self):
+        failures = 0
+        while True:
+            delay = WRITER_RETRY[min(failures, len(WRITER_RETRY)) - 1] if failures else None
+            self._writer_wake.wait(delay)
+            self._writer_wake.clear()
+            with self._io_lock:
+                stop, dirty = self._writer_stop, self._generation != self._written
+            if not dirty:
+                if stop:
+                    return
+                continue
+            try:
+                self._flush()
+            except Exception as error:
+                failures += 1
+                message = str(error) or type(error).__name__
+                if message != self.persist_error:
+                    print('采集索引写入失败，后台重试：', message, flush=True)
+                self.persist_error = message
+                if stop and failures >= 3:
+                    return
+                continue
+            if self.persist_error:
+                print('采集索引已补写成功', flush=True)
+            failures, self.persist_error = 0, None
+
+    def _flush(self):
+        with self._io_lock:
+            generation, data, encoded = self._generation, self.data, self._encoded
+        if generation == self._written:
+            return
+        self._write_index(self._payload(data, encoded))
+        self._written = generation
+
+    def flush(self, timeout=10):
+        """Wait until the newest commit is on disk (write-behind mode)."""
+        deadline = time.monotonic() + timeout
+        while self._generation != self._written:
+            if self._writer is None or not self._writer.is_alive():
+                self._flush()
+                return
+            self._writer_wake.set()
+            if time.monotonic() > deadline:
+                raise TimeoutError('采集索引仍未写入：%s' % (self.persist_error or '等待超时'))
+            time.sleep(.02)
 
     def save(self, *entries):
         self._persist(self.data, entries or self.data['episodes'])
@@ -372,8 +521,18 @@ class Library:
         else:
             rows[rows.index(previous)] = entry
         data = dict(self.data, episodes=rows, next_id=max(self.data['next_id'], entry['id'] + 1))
-        self._persist(data, [entry])
-        self.data = data
+        if self._write_behind:
+            # Rows are replaced, never mutated, so the writer's snapshot of
+            # (data, encoded) stays consistent while it is being written.
+            with self._io_lock:
+                encoded = self._encoded.copy()
+                encoded[entry['id']] = _encode_row(entry)
+                self.data, self._encoded = data, encoded
+                self._generation += 1
+            self._writer_wake.set()
+        else:
+            self._persist(data, [entry])
+            self.data = data
         files = self._recording_files.copy()
         if previous and previous.get('file'):
             files.discard(self.root / previous['file'])
@@ -383,6 +542,9 @@ class Library:
         return entry
 
     def reserve(self):
+        if self.persist_error:
+            # Don't pile new recordings onto an index that cannot be saved.
+            raise RuntimeError('采集索引写入失败，后台重试中，暂不开始新录制：' + self.persist_error)
         idx = self.data['next_id']
         while idx in self._occupied:
             idx += 1
@@ -511,6 +673,16 @@ class Library:
 
     def close(self):
         self._inventory_stop.set()
+        if self._writer is not None:
+            with self._io_lock:
+                self._writer_stop = True
+            self._writer_wake.set()
+            self._writer.join(15)
+            if self._generation != self._written:
+                # Safe: on reopen, unregistered files are kept for checking
+                # and interrupted saves return to the review queue.
+                print('采集索引关闭前未能写入，下次打开时会核对录制文件：',
+                      self.persist_error, flush=True)
         try:
             self.lock.close()
         except OSError as error:
