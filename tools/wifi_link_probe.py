@@ -117,6 +117,8 @@ def run(args, sock):
     if not host and args.preview:
         rates[IMAGE] = 160
     primary, video = Track(), Track()
+    latest, reversals = Counter(), Counter()
+    ack_rx, feedback_rx = [], []
     sequences = [0, 0]
     totals = [None, None]
     rtts, requests, skipped, late = [], {}, Counter(), []
@@ -133,9 +135,12 @@ def run(args, sock):
             seq = sequences[channel]+1 if kind > END else 0
         packet = HEADER.pack(MAGIC, args.token, args.seconds, args.preview, kind, seq, ref) + pads[kind]
         try:
-            if priority != channel:
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x20 if channel else 0xb8)
-                priority = channel
+            tos = 0x20 if channel else 0xb8
+            if getattr(args, 'split_priority', False) and (host or kind == ACK):
+                tos = 0xc0
+            if priority != tos:
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, tos)
+                priority = tos
             sent = time.monotonic_ns()
             sock.send(packet)
         except OSError as exc:
@@ -169,6 +174,17 @@ def run(args, sock):
         elif kind > END:
             track = video if kind == IMAGE else primary
             if track.accept(seq, now, kernel_lag(anc, wall)):
+                if kind != IMAGE:
+                    label = {SAMPLE:'sample', ACK:'ack', STATE:'status', FEEDBACK:'feedback',
+                             PULSE:'heartbeat', PING:'ping', PONG:'pong'}[kind]
+                    if seq < latest[label]:
+                        reversals[label] += 1
+                    else:
+                        latest[label] = seq
+                        if kind == ACK:
+                            ack_rx.append(now)
+                        elif kind == FEEDBACK:
+                            feedback_rx.append(now)
                 if kind in REPLIES and now < finish + 600000000:
                     send(REPLIES[kind], seq)
                 elif kind in (ACK, PONG) and ref in requests:
@@ -220,6 +236,9 @@ def run(args, sock):
                     break
     rx = primary.report(totals[0])
     return dict(role=args.role, seconds=args.seconds, preview=args.preview,
+                split_priority=getattr(args, 'split_priority', False),
+                within_kind_reordered=dict(reversals), ack_gap_ms=gaps(ack_rx),
+                feedback_gap_ms=gaps(feedback_rx),
                 tx=sequences[0], tx_gap_ms=gaps(tx), rx=rx,
                 preview_tx=sequences[1], preview_rx=video.report(totals[1]) if args.preview else None,
                 rtt_ms=metrics(rtts), unanswered=len(requests), send_late_ms=metrics(late),
@@ -233,6 +252,8 @@ def main():
     parser.add_argument('--token', required=True, help='new 16-byte random run ID, in hex')
     parser.add_argument('--seconds', default=45, type=int)
     parser.add_argument('--preview', action='store_true')
+    parser.add_argument('--split-priority', action='store_true',
+                        help='mark host control and board ACKs separately from routine feedback')
     args = parser.parse_args()
     if not re.fullmatch('[0-9a-fA-F]{32}', args.token) or not 3 <= args.seconds <= 300:
         parser.error('expected a 32-character hex token and 3..300 seconds')

@@ -100,6 +100,10 @@ class Pair80(unittest.TestCase):
             read=lambda *args,**kwargs: 'active' if args[0]=='systemctl' else 'type '+kind+'\n'+width
             width=WIDTH
             self.assertTrue(ap80.verify(role,port,read))
+            width=WIDTH.replace('149 (5745', '157 (5785')
+            self.assertTrue(ap80.verify(role,port,read))
+            width='channel 165 (5825 MHz), width: 20 MHz, center1: 5825 MHz'
+            self.assertFalse(ap80.verify(role,port,read))
             width=WIDTH.replace('80 MHz','20 MHz')
             if role=='cat':
                 self.assertFalse(ap80.verify(role,port,read))

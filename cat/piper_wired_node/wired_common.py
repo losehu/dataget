@@ -123,10 +123,13 @@ def receive_endpoint(sock, profiles):
     raise ValueError('Packet not on an allowlisted direct transport')
 
 
-def udp_send(sock, data, address, cfg):
+def udp_send(sock, data, address, cfg, tos=None):
     info = struct.pack('=I4s4s', socket.if_nametoindex(cfg['interface']),
                        socket.inet_aton(cfg['local_ip']), bytes(4))
-    sock.sendmsg([data], [(socket.IPPROTO_IP, 8, info)], 0, address)
+    ancillary = [(socket.IPPROTO_IP, 8, info)]
+    if tos is not None:
+        ancillary.append((socket.IPPROTO_IP, socket.IP_TOS, struct.pack('=i', tos)))
+    sock.sendmsg([data], ancillary, 0, address)
 
 
 def udp_receive(sock, cfg):

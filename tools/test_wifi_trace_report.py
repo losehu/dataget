@@ -33,6 +33,13 @@ def down(host, cat):
 
 
 class TraceTests(unittest.TestCase):
+    def test_late_valid_ack_separate_from_lease_progress(self):
+        host = [row(1, 1, 0), row(2, 3, 3), row(3, 2, 50, result=1), row(4, 4, 125)]
+        d = down(host, [tx(i, i, i) for i in range(1, 5)])
+        self.assertEqual(d['accepted_out_of_order'], 1)
+        self.assertEqual(d['rejected'], {})
+        self.assertEqual(d['accepted_gap']['max_ms'], 122)
+
     def test_concentration_at_kernel(self):
         host = [row(i+1, i, t) for i, t in enumerate([0, 132, 133, 134, 135])]
         cat = [tx(i+1, i, 5000+30*i) for i in range(5)]

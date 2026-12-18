@@ -2,6 +2,7 @@
 import collections
 import errno
 import json
+import math
 import multiprocessing as mp
 import queue
 import select
@@ -14,7 +15,7 @@ import wifi_trace
 from control_timing import current_cycle, request_realtime
 from link_timing import WIRED_TIMING, timing as link_timing
 from wired_common import (ClockMap, MAX_CLOCK_UNCERTAINTY,
-                          RAW_CLOCK, raw_time, clock_pair, finite_number,
+                          RAW_CLOCK, raw_time, clock_pair, finite_number, valid_age,
                           CLOCK_RECOVERY_PING_INTERVAL, CLOCK_STABLE_SAMPLES,
                           assert_wired, config, decode, encode, key_bytes,
                           udp_receive, udp_send, udp_socket)
@@ -210,6 +211,8 @@ class Link:
         self.boot = None
         self.sequence = 0
         self.remote_sequence = -1
+        self.feedback_seq = {}
+        self.can_progress = {}
         self.clock = LinkClock(self.timing['clock_uncertainty'])
         self.clock_recovery = None
         self.peer_seen = mp.get_context('spawn').Value('d', 0.0, lock=False)
@@ -244,6 +247,8 @@ class Link:
             message = {'type': kind, 'client': self.client, 'boot': self.boot,
                        'seq': self.sequence, 'operation': self.operation,
                        **fields}
+            if kind == 'HELLO' and (self.cfg or {}).get('connection_profile') == 'wifi':
+                message['wifi_order_v1'] = True
             sent, raw = clock_pair()
             message.update(clock_domain=RAW_CLOCK, sent=sent, raw_sent=raw)
             estimate = None
@@ -456,7 +461,8 @@ class Link:
         if timing is not None:
             timing.mark('rpc_pending_lock_wait')
         with self.lock:
-            self.pending[request] = (done, result, exchange)
+            self.pending[request] = (done, result, exchange, time.monotonic(),
+                                     getattr(self, 'operation', None))
         if timing is not None:
             timing.mark('rpc_pending_registered')
         try:
@@ -536,6 +542,86 @@ class Link:
             self.actor = None
             raise
 
+    def _accept_reply(self, message, arrived):
+        # Authenticate and verify the sender and boot before calling this.
+        # Only global forward progress may refresh the independent watchdog.
+        seq, kind = message.get('seq'), message['type']
+        if type(seq) is not int or seq < 1:
+            return False
+        if self.cfg.get('connection_profile') != 'wifi' or not (
+                self.metadata and self.metadata.get('wifi_order_v1') is True):
+            return seq > self.remote_sequence
+        tx = message.get('tx_raw')
+        if not finite_number(tx):
+            return False
+        if kind == 'HELLO':
+            if seq <= self.remote_sequence:
+                return False
+            self.feedback_seq = dict.fromkeys(('HELLO', 'FRAMES', 'STATUS', 'PONG'), seq)
+            self.can_progress.clear()
+            return True
+        # The two RAW clocks have different origins. Apply the signed
+        # offset only after clock fit. PONG is needed to establish that fit.
+        if kind != 'PONG' and not (kind == 'STATUS' and message.get('latched')):
+            now = raw_time()
+            offset, uncertainty = self.clock.estimate(now)
+            if uncertainty <= self.timing['clock_uncertainty']:
+                limit = (self.timing['ack_wait'] if kind == 'ACK' and 'target_seq' not in message
+                         else WIRED_TIMING['peer_lease'])
+                if not valid_age(now, tx, -offset, uncertainty, limit,
+                                 self.timing['clock_uncertainty']):
+                    return False
+            elif kind != 'ACK':
+                return False
+        if kind == 'FRAMES':
+            # Different batches carry different joints. Keep the newest data
+            # per CAN ID, even if another joint or an ACK overtook this batch.
+            if seq <= self.feedback_seq.get('HELLO', -1):
+                return False
+            fresh, progress = [], {}
+            for item in message['frames']:
+                cid, _, stamp = item
+                if type(cid) is not int or not 0 <= cid <= 0x7ff or not finite_number(stamp):
+                    return False
+                prior, previous = self.can_progress.get(cid, (-1, -math.inf))
+                if seq <= prior or stamp <= progress.get(cid, previous):
+                    continue
+                if seq <= self.feedback_seq.get('FRAMES', -1) and cid == 0x4AF:
+                    continue  # multi-part firmware responses must stay in order
+                fresh.append(item)
+                progress[cid] = stamp
+            if not fresh:
+                return False
+            for cid, stamp in progress.items():
+                self.can_progress[cid] = (seq, stamp)
+            message['frames'] = fresh
+            self.feedback_seq[kind] = max(seq, self.feedback_seq.get(kind, -1))
+            return True
+        if kind in ('STATUS', 'PONG'):
+            if seq <= self.feedback_seq.get(kind, -1):
+                return False
+            self.feedback_seq[kind] = seq
+            return True
+        if kind != 'ACK':
+            return seq > self.remote_sequence
+        if message.get('operation') != self.operation:
+            return False
+        request = message.get('request')
+        if not isinstance(request, str):
+            return False
+        with self.lock:
+            if 'target_seq' in message:
+                # TargetStream validates the receipt tail and original deadline.
+                number = message['target_seq']
+                stream = self.stream
+                entry = stream.pending.get(number) if stream and type(number) is int else None
+                return bool(entry and number > stream.confirmed and entry.request == request
+                            and stream.operation == self.operation and self.actor
+                            and not self.actor[3].is_set())
+            pending = self.pending.get(request)
+            return bool(pending and not pending[0].is_set() and pending[4] == self.operation
+                        and 0 <= arrived - pending[3] < self.timing['ack_wait'])
+
     def observe_clock_reply(self, message, arrived):
         recovery = self.clock_recovery
         received = raw_time()
@@ -602,6 +688,9 @@ class Link:
                         continue
                     arrived = time.monotonic()
                     if message['type'] == 'HELLO':
+                        if (message.get('boot') == self.boot and self.boot is not None
+                                and message['seq'] <= self.remote_sequence):
+                            continue
                         if message['metadata'].get('connection_profile') != self.cfg.get('connection_profile', 'ethernet'):
                             self.metadata = None
                             raise RuntimeError('LubanCat 返回的连接方式与所选网口不符')
@@ -619,7 +708,7 @@ class Link:
                         self.metadata = message['metadata']
                         if trace:
                             trace.pair(self.client, self.boot)
-                    if message.get('boot') != self.boot or message['seq'] <= self.remote_sequence:
+                    if not self.boot or message.get('boot') != self.boot or not self._accept_reply(message, arrived):
                         if trace:
                             trace.write(1, message, result=-3 if message.get('boot') != self.boot else -2)
                         continue
@@ -628,10 +717,12 @@ class Link:
                         with self.lock:
                             self.clock = LinkClock(self.timing['clock_uncertainty'])
                             self.clock_recovery = None
-                    self.remote_sequence = message['seq']
-                    self.peer_seen.value = arrived
+                    advances = message['seq'] > self.remote_sequence
+                    if advances:
+                        self.remote_sequence = message['seq']
+                        self.peer_seen.value = arrived
                     if trace:
-                        trace.write(1, message)
+                        trace.write(1, message, result=0 if advances else 1)
                     kind = message['type']
                     if kind == 'PONG':
                         if message.get('clock_domain') != RAW_CLOCK:
@@ -650,7 +741,7 @@ class Link:
                                     self.stream.acknowledge(self, message, arrived)
                                 continue
                             pending = self.pending.get(message.get('request'))
-                            if pending:
+                            if pending and not pending[0].is_set():
                                 pending[1].update(message)
                                 if pending[2] is not None:
                                     pending[2].update(ack_decoded_mono=arrived,

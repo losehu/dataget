@@ -519,7 +519,8 @@ def main():
     operation = None
     used_operations = set()
     last_traced_stop = None
-    client_seq = -1
+    client_seq = motion_seq = -1
+    wifi_order = False
     sequence = 0
     pending = []
     high_speed_sent = {}
@@ -549,9 +550,19 @@ def main():
         log_tx = (trace if address == subscriber and endpoint is subscriber_cfg
                   and endpoint and endpoint.get('connection_profile') == 'wifi' else None)
         packet = b''
+        ordered = wifi_order and address == subscriber and endpoint is subscriber_cfg
+        if ordered:
+            # Signed RAW transmit time is independent of wall-clock adjustment.
+            message['tx_raw'] = raw_time()
+            if kind == 'ACK':
+                message.setdefault('operation', operation)
         try:
             packet = encode(message, key)
-            udp_send(sock, packet, address, endpoint)
+            # A per-packet TOS avoids changing the shared wired listener.
+            if ordered and kind == 'ACK':
+                udp_send(sock, packet, address, endpoint, 0xC0)
+            else:
+                udp_send(sock, packet, address, endpoint)
         except OSError as error:
             # A disconnected link must not stop the endpoint for the other
             # transport. Its control lease still expires in the watchdog.
@@ -605,6 +616,8 @@ def main():
             fields = {}
             if message.get('type') == 'TARGET':
                 fields.update(operation=operation, target_seq=message.get('target_seq'))
+            elif wifi_order and address == subscriber and route is subscriber_cfg:
+                fields['operation'] = message.get('operation')
             emit('ACK', address, route=route, request=message['request'], ok=False,
                  error=str(error), stop_reason=state.stop_reason.value.decode('utf-8', 'replace'), **fields)
 
@@ -745,7 +758,10 @@ def main():
                                     except (OSError, RuntimeError, ValueError):
                                         continue
                                 link = route_timing(arrived_cfg)
-                                client_seq = -1
+                                client_seq = motion_seq = -1
+                                wifi_order = (arrived_cfg.get('connection_profile') == 'wifi'
+                                              and domain == RAW_CLOCK
+                                              and message.get('wifi_order_v1') is True)
                                 operation = None
                                 targets = LatestTarget()
                             client_id, subscriber = message['client'], address
@@ -756,6 +772,8 @@ def main():
                                 log_rx.write(1, message)
                             features = {}
                             if arrived_cfg.get('connection_profile') == 'wifi' and domain == RAW_CLOCK:
+                                if wifi_order:
+                                    features['wifi_order_v1'] = True
                                 features['async_follow_v1'] = True
                                 features['target_ack_tail_v1'] = True
                                 features['target_history_v1'] = True
@@ -769,7 +787,14 @@ def main():
                             if log_rx:
                                 log_rx.write(1, message, result=-3)
                             continue
-                        if message['seq'] <= client_seq:
+                        # Heartbeats and clock probes must not supersede motion.
+                        # All motion types share ONE fence. An older HB never
+                        # renews a lease. Independent STOP is handled above.
+                        seq = message.get('seq')
+                        motion = kind in ('CMD', 'TARGET', 'CLAIM')
+                        stopping = kind == 'HB' and message.get('stop') is True
+                        if (type(seq) is not int or seq < 1 or
+                                seq <= (motion_seq if wifi_order and (motion or stopping) else client_seq)):
                             if log_rx:
                                 log_rx.write(1, message, result=-2)
                             continue
@@ -779,9 +804,12 @@ def main():
                             if log_rx:
                                 log_rx.write(1, message, result=-3)
                             continue
-                        client_seq = message['seq']
+                        reordered = seq <= client_seq
+                        client_seq = max(client_seq, seq)
+                        if motion or stopping:
+                            motion_seq = seq
                         if log_rx:
-                            log_rx.write(1, message)
+                            log_rx.write(1, message, result=1 if reordered else 0)
                         if message.get('clock_domain') != subscriber_clock:
                             raise ValueError('控制时钟与握手不一致')
                         if kind == 'PING':

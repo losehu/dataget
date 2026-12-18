@@ -74,20 +74,31 @@ def profile(name, mac, uid):
         raise RuntimeError('热点配置与配对网卡不符或密钥格式错误') from None
 
 
+def radio_plan():
+    # Site-specific systemd option, independent of the stored pairing key.
+    selected = os.environ.get('PIPER_AP_CHANNEL', '149')
+    if selected not in ('149', '157', '165'):
+        raise RuntimeError('热点主信道配置无效')
+    ch = int(selected)
+    return ch, 5000 + 5*ch, 20 if ch == 165 else 80, 5825 if ch == 165 else 5775
+
+
 def render(name, ssid, psk):
+    channel, _, width, center = radio_plan()
+    ht = '[HT40+][SHORT-GI-20][SHORT-GI-40]' if width == 80 else '[SHORT-GI-20]'
     _private(CONFIG.parent, stat.S_ISDIR)
     content = f"""interface={name}
 driver=nl80211
 ssid2={ssid}
 hw_mode=a
-channel=149
+channel={channel}
 wmm_enabled=1
 ieee80211n=1
-ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]
+ht_capab={ht}
 ieee80211ac=1
 vht_capab=[SHORT-GI-80]
-vht_oper_chwidth=1
-vht_oper_centr_freq_seg0_idx=155
+vht_oper_chwidth={int(width == 80)}
+vht_oper_centr_freq_seg0_idx={(center-5000)//5}
 auth_algs=1
 wpa=2
 wpa_key_mgmt=WPA-PSK
@@ -181,15 +192,16 @@ def prepare(name, mac, uid):
 
 def verify(name, mac, uid):
     profile(name, mac, uid)
+    channel, freq, width, center = radio_plan()
+    expected = (rf'^\s*channel {channel} \({freq}(?:\.0+)? MHz\), '
+                rf'width: {width} MHz, center1: {center}(?:\.0+)? MHz\b')
     for _ in range(56):
         info = run(IW, 'dev', name, 'info', check=False)
-        if (re.search(r'^\s*type AP\s*$', info, re.M) and re.search(
-                r'^\s*channel 149 \(5745(?:\.0+)? MHz\), width: 80 MHz, center1: 5775(?:\.0+)? MHz\b',
-                info, re.M)):
+        if re.search(r'^\s*type AP\s*$', info, re.M) and re.search(expected, info, re.M):
             break
         time.sleep(.2)
     else:
-        raise RuntimeError('未能在 149 信道建立 80 MHz 热点')
+        raise RuntimeError(f'未能在 {channel} 信道建立 {width} MHz 热点')
     if _radio(name, mac)['address'] != mac or _nm(name, uid) != 'unmanaged':
         raise RuntimeError('热点接口已改变')
     _exclusive(name)

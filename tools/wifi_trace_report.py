@@ -103,7 +103,7 @@ def direction_report(source, destination):
     successful = [r for r in tx if r['result'] == 0]
     sent = {r['seq']: r for r in successful}
     failures = Counter(errno.errorcode.get(r['result'], str(r['result'])) for r in tx if r['result'] > 0)
-    rejects = Counter(REJECT.get(r['result'], str(r['result'])) for r in rx if r['result'])
+    rejects = Counter(REJECT.get(r['result'], str(r['result'])) for r in rx if r['result'] < 0)
     # Only authenticated, attributable packets can establish overlap. Count a
     # late or rejected packet as received even if it couldn't refresh a lease.
     received = {}
@@ -179,6 +179,7 @@ def direction_report(source, destination):
                 ack_packets=len(acks), mean_ack_bytes=round(sum(acks)/len(acks), 1) if acks else None,
                 send_errors=dict(failures), received=len(rx), rejected=dict(rejects),
                 matched=len(common), duplicate=duplicate, reordered=reordered,
+                accepted_out_of_order=sum(r['result'] == 1 for r in rx),
                 missing_in_overlap=missing, edge_tx=edges, unknown_tx=unknown,
                 unpaired_rx=len(received)-len(common), socket_drops_delta=socket_drops,
                 tx_gap=summary(tx_gaps), kernel_gap=summary(kernel_gaps),
@@ -246,6 +247,8 @@ def render(report):
         for key, name in [('host_to_cat', '主机 → 板端'), ('cat_to_host', '板端 → 主机')]:
             d = session[key]
             lines.append(f"  {name}  发送 {d['sent']}，收到 {d['received']}，配对 {d['matched']}。")
+            if d.get('accepted_out_of_order'):
+                lines.append(f"    已按原时间和序号处理 {d['accepted_out_of_order']} 个乱序包，不计为新的链路心跳。")
             if d['ack_packets']:
                 lines.append(f"    确认包 {d['ack_packets']} 个，平均 UDP 载荷 {d['mean_ack_bytes']} 字节。")
             if not d['matched']:

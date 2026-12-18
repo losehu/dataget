@@ -12,7 +12,7 @@ NM_CONF = Path('/etc/NetworkManager/conf.d/90-piper-host-ap.conf')
 OVERRIDE = UNIT.parent / (SERVICE + '.d') / '80mhz.conf'
 STAMP = '# PiPER dedicated 80 MHz AP'
 OLD = 'Description=Activate paired PiPER WiFi access point when its adapter is connected'
-WIDTH = re.compile(r'^\s*channel 149 \(5745(?:\.0+)? MHz\), width: 80 MHz, center1: 5775(?:\.0+)? MHz\b', re.M)
+WIDTH = re.compile(r'^\s*channel (?:149 \(5745|157 \(5785)(?:\.0+)? MHz\), width: 80 MHz, center1: 5775(?:\.0+)? MHz\b', re.M)
 
 
 def enabled(options):
@@ -120,7 +120,12 @@ def verify(role, port, run):
     if not re.search(r'^\s*type '+kind+r'\s*$', info, re.M) or not WIDTH.search(info):
         if role=='cat':
             return False
-        raise RuntimeError('未确认 5 GHz 149 信道 80 MHz 热点，已中止配对')
+        # A deliberate 165/20 site override is usable but never counts
+        # as a newly verified 80 MHz pairing.
+        if (re.search(r'^\s*type AP\s*$', info, re.M) and
+                re.search(r'^\s*channel 165 \(5825(?:\.0+)? MHz\), width: 20 MHz, center1: 5825(?:\.0+)? MHz\b', info, re.M)):
+            return False
+        raise RuntimeError('未确认 5 GHz 热点信道或带宽，已中止配对')
     return True
 
 

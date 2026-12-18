@@ -85,7 +85,7 @@ class FollowIntegration(unittest.TestCase):
                 udp_send=lambda sock, data, *args: self.rx.append(data)))
             stack.enter_context(patch.multiple(arm,
                 config=lambda: config, assert_wired=Mock(), udp_socket=Mock(), request_realtime=Mock(),
-                time=NS(monotonic=lambda: self.now), raw_time=lambda: self.now,
+                time=NS(monotonic=lambda: self.now, time=lambda: self.now), raw_time=lambda: self.now,
                 clock_pair=lambda: (self.now,)*2, key_bytes=lambda cfg: key,
                 select=NS(select=arm_select), udp_receive=arm_read,
                 udp_send=lambda sock, data, *args: self.tx.append(data)))
@@ -122,6 +122,136 @@ class FollowIntegration(unittest.TestCase):
         self.assertEqual(self.writes, [[cat.FOLLOW_MODE_FRAME]])
         self.writes.clear()
         self.assertTrue(self.link.start_async_follow())
+
+    def test_wifi_sync_ack_after_newer_feedback_is_valid_once(self):
+        def scenario():
+            yield from self.connect()
+            link = self.link
+            self.assertTrue(link.metadata['wifi_order_v1'])
+            link.stream = None
+            request = 'a'*32
+            done, reply = threading.Event(), {}
+            link.pending[request] = (done, reply, None, self.now, link.operation)
+            cid, data = cat.FOLLOW_MODE_FRAME
+            link.send('CMD', request=request, frames=[[cid, data.hex()]])
+            yield
+            ack, = [p for p in self.rx if arm.decode(p, link.key).get('request') == request]
+            self.rx.remove(ack)
+            self.now += .025
+            yield
+            self.pump()
+            self.assertGreater(link.remote_sequence, arm.decode(ack, link.key)['seq'])
+            last = link.peer_seen.value
+            self.now += .026  # 51 ms from submission and behind a newer status
+            self.rx.extend([ack, ack])
+            self.pump()
+            self.assertTrue(done.is_set())
+            self.assertTrue(reply['ok'])
+            self.assertEqual(last, link.peer_seen.value)
+            self.assertEqual(len(self.writes), 1)
+            self.assertFalse(self.stop.is_set())
+        self.exercise(scenario)
+
+    def test_wifi_stale_or_unmatched_confirmation_never_renews_peer(self):
+        def scenario():
+            yield from self.connect()
+            link = self.link
+            request = 'b'*32
+            done = threading.Event()
+            link.pending[request] = (done, {}, None, self.now, link.operation)
+            ack = dict(type='ACK', operation=link.operation, request=request, ok=True,
+                       seq=link.remote_sequence+1, boot=link.boot, tx_raw=self.now+self.offset)
+            before = link.peer_seen.value
+            for overrides in (dict(operation='wrong'), dict(request='wrong'), dict(boot='wrong'),
+                              dict(tx_raw=None), dict(tx_raw=ack['tx_raw']+.1),
+                              dict(tx_raw=ack['tx_raw']-.1)):
+                self.rx.append(arm.encode(dict(ack, **overrides), link.key))
+            self.pump()
+            self.assertFalse(done.is_set())
+            self.now += .076
+            self.rx.append(arm.encode(dict(ack, tx_raw=self.now+self.offset), link.key))
+            self.pump()
+            self.assertFalse(done.is_set())
+            self.assertEqual(before, link.peer_seen.value)
+        self.exercise(scenario)
+
+    def test_wifi_probe_overtakes_command_but_older_motion_never_replays(self):
+        def scenario():
+            yield from self.connect()
+            self.link.submit_target(target(1, False))
+            command = self.tx.pop()
+            self.link.send('PING')
+            self.tx.extend([command, command])
+            yield
+            self.pump()
+            self.assertEqual(self.writes, [target(1, False)])
+            self.now += 1/120
+            self.link.submit_target(target(2, False))
+            old = self.tx.pop()
+            self.now += 1/120
+            self.link.submit_target(target(3, False))
+            self.tx.extend([old, command])
+            yield
+            self.pump()
+            self.assertEqual(self.writes, [target(1, False), target(3, False)])
+            self.assertFalse(self.stop.is_set())
+        self.exercise(scenario)
+
+    def test_wifi_delayed_motion_after_ping_still_requires_fresh_timestamp(self):
+        def scenario():
+            yield from self.connect()
+            self.link.submit_target(target(1, False))
+            packet = self.tx.pop()
+            self.now += .063
+            self.link.send('PING')
+            self.tx.append(packet)
+            yield
+            self.assertEqual(self.writes, [])
+            self.assertEqual(self.records, [])
+        self.exercise(scenario)
+
+    def test_joint_reordering_never_replaces_newer_data_or_renews_watchdog(self):
+        def scenario():
+            yield from self.connect()
+            link = self.link
+            now = self.now + self.offset
+            before = link.remote_sequence
+            def packet(seq, frames):
+                return arm.encode(dict(type='FRAMES', seq=before+seq, boot=link.boot,
+                                       tx_raw=now, frames=frames), link.key)
+            inbox = arm.queue.Queue()
+            link.receivers.add(inbox)
+            self.rx.append(packet(2, [[0x261, '11'*8, now]]))
+            self.pump()
+            self.now += .01
+            last = link.peer_seen.value
+            delayed = packet(1, [[0x261, '22'*8, now-.01], [0x263, '33'*8, now-.01]])
+            self.rx.extend([delayed, delayed])
+            self.pump()
+            one, two = inbox.get_nowait(), inbox.get_nowait()
+            self.assertEqual([one.arbitration_id, two.arbitration_id], [0x261, 0x263])
+            self.assertTrue(inbox.empty())
+            self.assertEqual(last, link.peer_seen.value)
+            self.assertEqual(link.remote_sequence, before+2)
+        self.exercise(scenario)
+
+    def test_per_kind_feedback_progress_and_legacy_fallback(self):
+        def scenario():
+            yield from self.connect()
+            link = self.link
+            packet = dict(type='FRAMES', seq=link.remote_sequence+1, tx_raw=self.now+self.offset,
+                          frames=[[0x261, '00'*8, self.now+self.offset]])
+            link.remote_sequence += 3
+            self.assertTrue(link._accept_reply(packet, self.now))
+            self.assertFalse(link._accept_reply(packet, self.now))
+            link.metadata.pop('wifi_order_v1')
+            packet['seq'] += 1
+            self.assertFalse(link._accept_reply(packet, self.now))
+            link.metadata['wifi_order_v1'] = True
+            for profile in ('usb_rndis','ethernet'):
+                link.cfg['connection_profile'] = profile
+                self.assertFalse(link._accept_reply(packet, self.now))
+        self.exercise(scenario)
 
     def test_lost_ack_and_coalesced_burst(self):
         def scenario():

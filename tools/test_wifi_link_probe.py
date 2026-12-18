@@ -138,12 +138,22 @@ class LinkProbeTests(unittest.TestCase):
         sock.connect.assert_called_once_with(('192.168.57.1', 46430))
         self.assertFalse(json.loads(output.getvalue())['complete'])
 
+    def test_split_priority(self):
+        self.pair_over_memory_inboxes(True)
+
     def test_pair_over_memory_inboxes(self):
+        self.pair_over_memory_inboxes(False)
+
+    def pair_over_memory_inboxes(self, split):
+        def settings(role):
+            args = config(role)
+            args.split_priority = split
+            return args
         host, cat = Pipe('host'), Pipe('cat')
         host.peer, cat.peer = cat, host
         with patch.object(probe.select, 'select', wait), ThreadPoolExecutor(max_workers=2) as pool:
-            a = pool.submit(probe.run, config('cat'), cat)
-            b = pool.submit(probe.run, config('host'), host)
+            a = pool.submit(probe.run, settings('cat'), cat)
+            b = pool.submit(probe.run, settings('host'), host)
             board, arm = a.result(timeout=12), b.result(timeout=12)
         for result in (board, arm):
             self.assertTrue(result['complete'])
@@ -159,9 +169,13 @@ class LinkProbeTests(unittest.TestCase):
         self.assertEqual(arm['preview_rx']['duplicates'], 1)
         self.assertEqual(arm['preview_rx']['lost'], 0)
         self.assertGreater(arm['preview_rx']['received'], 200)
-        for kind, _, priority, length in host.sent+cat.sent:
-            self.assertEqual(priority, 0x20 if kind == probe.IMAGE else 0xb8)
-            self.assertEqual(length, probe.SIZES[kind])
+        for peer in (host, cat):
+            for kind, _, priority, length in peer.sent:
+                expected = 0x20 if kind == probe.IMAGE else 0xb8
+                if split and (peer is host or kind == probe.ACK):
+                    expected = 0xc0
+                self.assertEqual(priority, expected)
+                self.assertEqual(length, probe.SIZES[kind])
 
 
 if __name__ == '__main__':

@@ -87,7 +87,8 @@ def can_socket(channel):
 def udp_socket(cfg, port=0):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.IPPROTO_IP, 8, 1)  # Linux IP_PKTINFO.
-    sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
+    tos = 0xC0 if cfg.get('connection_profile') == 'wifi' else 0xB8
+    sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, tos)
     sock.bind((cfg['local_ip'], port))
     sock.setblocking(False)
     return sock
