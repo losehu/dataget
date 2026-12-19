@@ -202,7 +202,8 @@ class HomingFeedbackGuard:
 
 HOME_PLAN_DEFAULTS = dict(enabled=False, joint_speed_deg_s=20.0, joint_accel_deg_s2=40.0, leader_speed_pct=5,
                           margin_m=0.02, ground_margin_m=0.03, guard_height_m=0.15, max_tracking_error_deg=8.0,
-                          max_start_drift_deg=2.0, planning_timeout_s=40.0, confirm_timeout_s=180.0)
+                          max_start_drift_deg=2.0, planning_timeout_s=40.0, confirm_timeout_s=180.0,
+                          planner='home')
 
 
 class TrackingGuard:
@@ -354,6 +355,8 @@ class Controller:
         the heartbeat, leader liveness and camera checks alive.
         """
         hc = self.home_cfg
+        if hc['planner'] not in ('home', 'standby'):
+            raise RuntimeError('home_plan.json planner 只能是 "standby" 或 "home"')
         logs = Path(__file__).resolve().parent / 'logs'
         for attempt in range(3):
             q, _ = self.follower.vector()
@@ -364,7 +367,12 @@ class Controller:
 
             def work():
                 try:
-                    from home_planner import HomePlanner, dialog_prims, render_png
+                    if hc['planner'] == 'standby':   # any pose -> standby (needs robot_model/, kept out of the repo)
+                        from standby_planner import HomePlanner, dialog_prims, render_png, MODEL_DIR
+                        if not (MODEL_DIR / 'delivery_robot.urdf').exists():
+                            raise RuntimeError('缺少模型 %s（公司 URDF 不放仓库，见 README_智能回零.txt）' % MODEL_DIR)
+                    else:
+                        from home_planner import HomePlanner, dialog_prims, render_png
                     planner = HomePlanner(margin=hc['margin_m'], ground_margin=hc['ground_margin_m'],
                                           vmax_deg_s=hc['joint_speed_deg_s'], amax_deg_s2=hc['joint_accel_deg_s2'],
                                           guard_height=hc['guard_height_m'])
@@ -700,6 +708,11 @@ class Controller:
                     raise RuntimeError(arm.channel + ' 已回位后位置偏离，停止保护')
                 if arm.error < arm.best_error-.1:
                     arm.best_error, arm.last_progress = arm.error, now
+                if (arm.plan is not None and arm.motion_at is not None
+                        and now-arm.motion_at <= arm.plan.duration+1.0):
+                    # Following the confirmed path counts as progress: leaving the basket or the ground first
+                    # moves away from home. A blocked joint is caught by arm.tracking within its window.
+                    arm.last_progress = now
                 stable = (arm.error <= .5 and arm.previous is not None
                           and np.max(np.abs(degrees-arm.previous)) <= .1)
                 source = float(min(ts[:3]))
