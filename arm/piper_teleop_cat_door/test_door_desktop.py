@@ -185,7 +185,7 @@ class DoorTests(unittest.TestCase):
             link.run()
         self.assertEqual((link.invalid_packets, link.peer_seen.value), (1, 0))
 
-    def test_enobufs_retries_once_same_packet(self):
+    def test_enobufs_retries_same_packet_within_budget(self):
         link = object.__new__(wc.Link)
         link.cfg = {}
         link.sock = Mock()
@@ -199,9 +199,11 @@ class DoorTests(unittest.TestCase):
             link.send('PING')
             self.assertEqual(send.call_args_list[0], send.call_args_list[1])
         with patch.object(wc, 'udp_send', side_effect=err) as send:
-            with self.assertRaises(OSError):
+            with self.assertRaises(wc.SendCongested):
                 link.send('PING')
-            self.assertEqual(send.call_count, 2)
+            # Bounded by tx_retry_budget, every attempt carries identical bytes.
+            self.assertGreaterEqual(send.call_count, 2)
+            self.assertEqual(len({repr(c) for c in send.call_args_list}), 1)
 
     @unittest.skipUnless(os.environ.get('DISPLAY'), 'Tk needs a display')
     def test_real_tk_slow_catalog_no_motion(self):

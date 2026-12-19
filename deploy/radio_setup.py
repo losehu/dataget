@@ -103,7 +103,7 @@ def cat_unit(dev, mac, bssid):
     # Let wired capture and the other boot services start independently.
     return f"""{CAT_STAMP}
 [Unit]
-Description=Check the paired PiPER USB radio and hotspot on LubanCat
+Description=Check and keep the paired PiPER USB radio and hotspot on LubanCat
 After=NetworkManager.service
 Wants=NetworkManager.service
 ConditionPathExists=/etc/NetworkManager/system-connections/piper-wifi-cat.nmconnection
@@ -113,6 +113,9 @@ Type=exec
 ExecStart=/usr/bin/python3 -I -B -u {CAT_PROGRAM} {dev} {mac} {bssid}
 NoNewPrivileges=yes
 TimeoutStopSec=8
+# The keeper stays resident to recover a wedged radio after boot.
+Restart=always
+RestartSec=5
 
 [Install]
 WantedBy=multi-user.target

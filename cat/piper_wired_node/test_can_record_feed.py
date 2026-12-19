@@ -1,5 +1,6 @@
 """Local recorder tap tests. No network interfaces, CAN hardware or motors."""
 from contextlib import ExitStack
+import errno
 import math
 from pathlib import Path
 import socket
@@ -61,18 +62,31 @@ class SocketTests(unittest.TestCase):
         self.assertEqual(second.recv(128), b'')
         self.assertFalse(feed.FEED_PATH.exists())
 
-    def test_slow_reader_disconnects_without_retry(self):
+    def test_stuck_reader_disconnects_after_backlog_cap(self):
         client = self.connect()
         self.server.peer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        appended = 0
         for _ in range(64):
-            self.server.batch.extend([(1., 0x2A6, bytes(8))] * 128)
+            self.server.batch.extend((float(appended + i), 0x2A6, bytes(8)) for i in range(128))
+            appended += 128
             self.server.flush()
             if self.server.peer is None:
                 break
+            # Short congestion keeps the unsent tail. Never more than the cap.
+            self.assertLessEqual(len(self.server.batch), feed.MAX_PENDING)
         self.assertIsNone(self.server.peer)
         self.assertIsNone(self.server.batch)
-        while client.recv(128):
-            pass
+        self.assertGreater(appended, feed.MAX_PENDING)
+        # Everything delivered before EOF is an in-order prefix, no gaps.
+        data = b''
+        while True:
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        size = feed.HEADER.size + 8
+        stamps = [feed.decode_packet(data[i:i+size])[0] for i in range(0, len(data), size)]
+        self.assertEqual(stamps, [float(i) for i in range(len(stamps))])
         self.connect()
         self.assertEqual(self.server.batch, [])
 
@@ -86,6 +100,105 @@ class SocketTests(unittest.TestCase):
         self.assertEqual([feed.decode_packet(client.recv(128)) for _ in events], events)
 
 
+class Peer:
+    """Scripted subscriber: each send consumes the next outcome or succeeds."""
+    def __init__(self, *outcomes):
+        self.outcomes, self.packets, self.closed = list(outcomes), [], False
+
+    def send(self, packet):
+        outcome = self.outcomes.pop(0) if self.outcomes else None
+        if isinstance(outcome, BaseException):
+            raise outcome
+        self.packets.append(packet)
+        return len(packet) if outcome is None else outcome
+
+    def close(self):
+        self.closed = True
+
+
+def subscribed(*outcomes):
+    stream = feed.RecorderFeed.__new__(feed.RecorderFeed)
+    stream.path, stream.listener, stream.next_accept = None, None, math.inf
+    stream.peer, stream.batch = Peer(*outcomes), []
+    return stream
+
+
+def feedback(n, start=0):
+    return [(float(start + i), 0x2A5 + (start + i) % 4, bytes([(start + i) & 255])*8) for i in range(n)]
+
+
+def encoded(events):
+    return [feed.HEADER.pack(stamp, kind) + payload for stamp, kind, payload in events]
+
+
+class CongestionTests(unittest.TestCase):
+    def test_transient_failure_keeps_ordered_tail_for_next_cycle(self):
+        for error in (BlockingIOError(errno.EAGAIN, 'full'), OSError(errno.ENOBUFS, 'no buffers')):
+            stream = subscribed(None, None, error)
+            peer, first = stream.peer, feedback(5)
+            stream.batch.extend(first)
+            stream.flush()
+            self.assertIs(stream.peer, peer)
+            self.assertEqual(stream.congested, 1)
+            self.assertEqual(stream.batch, first[2:])
+            # New frames queue behind the retained tail, never ahead of it.
+            later = feedback(3, start=5)
+            stream.batch.extend(later)
+            stream.flush()
+            self.assertEqual(stream.batch, [])
+            self.assertEqual(peer.packets, encoded(first + later))
+            self.assertFalse(peer.closed)
+
+    def test_retried_command_is_identical_and_converted_once(self):
+        stream = subscribed(BlockingIOError(errno.EAGAIN, 'full'))
+        peer = stream.peer
+        stream.batch.extend([(1.5, None, POSITION[:-1]), (2.5, None, MIT), (3.5, None, POSITION)])
+        stream.flush()
+        # The incomplete target is dropped, the MIT target kept as bytes.
+        mit = b''.join(bytes.fromhex(data) for _, data in MIT)
+        self.assertEqual(stream.batch[0], (2.5, 0x15A, mit))
+        stream.flush()
+        position = b''.join(bytes.fromhex(data) for _, data in POSITION)
+        self.assertEqual(peer.packets, [feed.HEADER.pack(2.5, 0x15A) + mit,
+                                        feed.HEADER.pack(3.5, 0x155) + position])
+        self.assertEqual([feed.decode_packet(p)[0] for p in peer.packets], [2.5, 3.5])
+
+    def test_reader_gone_or_short_send_disconnects(self):
+        for outcome in (BrokenPipeError(errno.EPIPE, 'pipe'), ConnectionResetError(errno.ECONNRESET, 'reset'),
+                        OSError(errno.ENOTCONN, 'gone'), 3, ValueError('bad')):
+            stream = subscribed(None, outcome)
+            peer = stream.peer
+            stream.batch.extend(feedback(4))
+            stream.flush()
+            self.assertIsNone(stream.peer)
+            self.assertIsNone(stream.batch)
+            self.assertTrue(peer.closed)
+            self.assertEqual(stream.congested, 0)
+
+    def test_backlog_cap_disconnects_instead_of_losing_data(self):
+        stream = subscribed(*[BlockingIOError(errno.EAGAIN, 'full')] * 64)
+        peer, cycles = stream.peer, 0
+        while stream.peer is not None:
+            self.assertLess(cycles, 64)
+            stream.batch.extend(feedback(192, start=cycles * 192))
+            stream.flush()
+            cycles += 1
+        self.assertEqual(cycles, feed.MAX_PENDING // 192 + 1)
+        self.assertTrue(peer.closed)
+        self.assertEqual(peer.packets, [])
+
+    def test_one_flush_is_bounded_and_the_backlog_drains(self):
+        stream = subscribed()
+        events = feedback(feed.MAX_FLUSH + 100)
+        stream.batch.extend(events)
+        stream.flush()
+        self.assertEqual(len(stream.peer.packets), feed.MAX_FLUSH)
+        self.assertEqual(stream.batch, events[feed.MAX_FLUSH:])
+        stream.flush()
+        self.assertEqual(stream.peer.packets, encoded(events))
+        self.assertEqual(stream.batch, [])
+
+
 class DispatchTests(unittest.TestCase):
     def test_decode_rejects_invalid_kinds_timestamps_and_sizes(self):
         for packet in (b'', b'x', feed.HEADER.pack(1., 0x151) + bytes(8),
@@ -94,7 +207,7 @@ class DispatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 feed.decode_packet(packet)
 
-    def dispatch(self, subscribe=True, overflow=False, fail_tx=False):
+    def dispatch(self, subscribe=True, record_errors=(), fail_tx=False):
         # Run one complete authenticated endpoint cycle with deterministic
         # timestamps, including a mode refresh, an incomplete target and a skip.
         state = node.GuardState(node.mp.get_context('spawn'))
@@ -119,10 +232,11 @@ class DispatchTests(unittest.TestCase):
             now[0] += .001
         def emit(sock, data, address, cfg):
             events.append(('udp', node.decode(data, key)))
+        record_errors = list(record_errors)
         def record(data):
             events.append(('record', feed.decode_packet(data)))
-            if overflow:
-                raise BlockingIOError()
+            if record_errors:
+                raise record_errors.pop(0)
             return len(data)
         bus, sock, ctx = Mock(), Mock(), Mock()
         ctx.Process.return_value.is_alive.return_value = False
@@ -186,11 +300,16 @@ class DispatchTests(unittest.TestCase):
     def test_no_subscriber_and_backpressure_leave_control_identical(self):
         baseline = self.dispatch(subscribe=False)
         self.assertFalse(any(e[0] == 'record' for e in baseline))
-        for overflow in (False, True):
-            events = self.dispatch(overflow=overflow)
+        delivered = [e for e in self.dispatch() if e[0] == 'record']
+        self.assertEqual(len(delivered), 7)
+        # The harness runs one endpoint cycle. A refused first packet stays
+        # queued (retry: CongestionTests) or ends the subscription. Either
+        # way control traffic and CAN writes stay identical.
+        for error in (BlockingIOError(errno.EAGAIN, 'full'), OSError(errno.ENOBUFS, 'no buffers'),
+                      BrokenPipeError(errno.EPIPE, 'pipe')):
+            events = self.dispatch(record_errors=(error,))
             self.assertEqual([e for e in events if e[0] != 'record'], baseline)
-            self.assertEqual(sum(e[0] == 'record' for e in events), 1 if overflow else 7)
-
+            self.assertEqual([e for e in events if e[0] == 'record'], delivered[:1])
 
 if __name__ == '__main__':
     unittest.main()

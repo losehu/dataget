@@ -263,8 +263,17 @@ class CanReader:
                 if m.is_remote_frame or m.is_extended_id or len(m.data) != 8:
                     continue
                 now = time.monotonic()
-                # SocketCAN kernel timestamp excludes Python queueing delay.
-                stamp = now - max(0.0, time.time() - m.timestamp)
+                if m.arbitration_id == 0x150 and m.data[0] == 1:
+                    # A stop must remain visible even across a wall-clock step.
+                    stamp = now
+                elif isinstance(self.bus, RemoteBus):
+                    # Already mapped to ARM monotonic by the link reader.
+                    stamp = m.timestamp
+                else:
+                    delay = time.time() - m.timestamp
+                    if not 0 <= delay <= .05:
+                        continue
+                    stamp = now - delay
                 with self.lock:
                     self.frames[m.arbitration_id] = (bytes(m.data), stamp)
         except Exception as e:

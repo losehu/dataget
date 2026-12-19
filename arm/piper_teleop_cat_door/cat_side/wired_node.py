@@ -16,7 +16,7 @@ import time
 import uuid
 import wifi_trace
 
-from wired_common import (CAN_FRAME, age_rejection, assert_wired, can_socket, config, damping_stop,
+from wired_common import (FRAME_BATCH, pack_feedback, CAN_FRAME, age_rejection, assert_wired, can_socket, config, damping_stop,
                           LEGACY_GRIPPER_LIMIT, checked_gripper_effort,
                           RAW_CLOCK, raw_time, clock_pair, finite_number,
                           decode, encode, key_bytes, send_can, udp_receive,
@@ -211,11 +211,13 @@ def age_inputs(message, mono):
     return raw_time(), message.get('raw_sent'), message.get('raw_offset'), message.get('uncertainty')
 
 
-def pong_fields(message):
-    received = time.monotonic()
+def pong_fields(message, received=None, received_raw=None):
+    if received is None:
+        received = time.monotonic()
     if message.get('clock_domain') is None:
         return dict(t0=message['sent'], t1=received, t2=time.monotonic())
-    received_raw = raw_time()
+    if received_raw is None:
+        received_raw = raw_time()
     sent, sent_raw = clock_pair()
     return dict(clock_domain=RAW_CLOCK, t0=message['sent'], t1=received, t2=sent,
                 raw_t0=message['raw_sent'], raw_t1=received_raw, raw_t2=sent_raw)
@@ -539,7 +541,7 @@ def main():
     used_operations = set()
     last_traced_stop = None
     client_seq = motion_seq = heartbeat_seq = ping_seq = stop_seq = -1
-    wifi_order = False
+    compact = wifi_order = False
     sequence = 0
     pending = []
     high_speed_sent = {}
@@ -578,7 +580,7 @@ def main():
         try:
             packet = encode(message, key)
             # A per-packet TOS avoids changing the shared wired listener.
-            if ordered and kind == 'ACK':
+            if ordered:
                 udp_send(sock, packet, address, endpoint, 0xC0)
             else:
                 udp_send(sock, packet, address, endpoint)
@@ -698,7 +700,11 @@ def main():
                           and 0<=time.monotonic()-local['t']<=.5):
                         acquisition=local
             if bus in ready:
-                for _ in range(128):
+                # Yield to control/STOP traffic under continuous CAN load.
+                can_deadline = time.monotonic() + .002
+                for n in range(128):
+                    if n and n % 8 == 0 and time.monotonic() >= can_deadline:
+                        break
                     try:
                         raw, ancillary, flags, _ = bus.recvmsg(16, 128)
                     except BlockingIOError:
@@ -718,7 +724,18 @@ def main():
                     for level, kind, value in ancillary:
                         if level == 1 and kind == 35:
                             sec, ns = struct.unpack('=qq', value[:16])
-                            stamp -= max(0, time.time()-(sec+ns/1e9))
+                            delay = time.time() - (sec + ns/1e9)
+                            # Never label queued CAN data as fresh after a wall
+                            # clock jump. Leave a gap for existing stale checks.
+                            if not 0 <= delay <= .08:
+                                stamp = None
+                                break
+                            stamp -= delay
+                    if stamp is None:
+                        if cid != 0x150 or not length or data[0] != 1:
+                            continue
+                        # Do not discard emergency stops on a wall-clock step.
+                        stamp = time.monotonic()
                     if (cid in (0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8, 0x4AF)
                             or 0x261 <= cid <= 0x266 or 0x150 <= cid <= 0x15F):
                         pending.append([cid, data[:length].hex(), stamp])
@@ -728,10 +745,14 @@ def main():
                         high_speed_sent[cid] = stamp   # joint current feedback, ~100 Hz each
                         pending.append([cid, data[:length].hex(), stamp])
             if sock in ready or targets.pending:
-                for _ in range(64):
+                udp_deadline = time.monotonic() + .010
+                for n in range(64):
+                    if n and n % 8 == 0 and time.monotonic() >= udp_deadline:
+                        break  # Pending targets still wait for EAGAIN.
                     try:
                         packet, address, arrived_cfg = receive_endpoint(trace or sock, profiles)
                         received_at = time.monotonic()
+                        rx_raw = raw_time()
                     except BlockingIOError:
                         # Only flush on EAGAIN. The 64-packet fairness limit
                         # yields to CAN and STOP events, never plays back the
@@ -783,6 +804,7 @@ def main():
                                               and message.get('wifi_order_v1') is True)
                                 operation = None
                                 targets = LatestTarget()
+                            compact = wifi_order and message.get('packed_feedback_v1') is True
                             client_id, subscriber = message['client'], address
                             subscriber_cfg = arrived_cfg
                             subscriber_clock = domain
@@ -793,6 +815,8 @@ def main():
                             if arrived_cfg.get('connection_profile') == 'wifi' and domain == RAW_CLOCK:
                                 if wifi_order:
                                     features['wifi_order_v1'] = True
+                                    if compact:
+                                        features['packed_feedback_v1'] = True
                                 features['async_follow_v1'] = True
                                 features['target_ack_tail_v1'] = True
                                 features['target_history_v1'] = True
@@ -849,7 +873,7 @@ def main():
                         if message.get('clock_domain') != subscriber_clock:
                             raise ValueError('控制时钟与握手不一致')
                         if kind == 'PING':
-                            emit('PONG', **pong_fields(message))
+                            emit('PONG', **pong_fields(message, received_at, rx_raw))
                         elif kind == 'CLAIM':
                             if message['operation'] in used_operations:
                                 raise ValueError('Operation nonce already used; press Start again')
@@ -901,9 +925,16 @@ def main():
                         if time_failure is not None:
                             report_time_rejection(message, arrived_cfg, *time_failure)
             now = time.monotonic()
-            if subscriber and pending and now-last_frames >= link['frames_interval']:
-                for start in range(0, len(pending), 12):
-                    emit('FRAMES', frames=pending[start:start+12])
+            interval = .008 if compact else link['frames_interval']
+            if subscriber and pending and (now-last_frames >= interval or
+                                            (compact and len(pending) >= FRAME_BATCH)):
+                size = FRAME_BATCH if compact else 12
+                for start in range(0, len(pending), size):
+                    rows = pending[start:start+size]
+                    if compact:
+                        emit('FRAMES', packed=pack_feedback(rows))
+                    else:
+                        emit('FRAMES', frames=rows)
                 pending.clear()
                 last_frames = now
             elif not subscriber:

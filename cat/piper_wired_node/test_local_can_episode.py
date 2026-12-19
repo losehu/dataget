@@ -13,7 +13,7 @@ import numpy as np
 import can_timeline
 from can_record_feed import HEADER
 from local_recorder import LocalRecorder, Samples
-from recorder import Episode, h5py
+from recorder import Episode, PairQueue, QualityAbort, h5py
 
 
 class Feed:
@@ -34,6 +34,10 @@ class Feed:
     def setblocking(self, value):
         assert not value
 
+    def settimeout(self, value):
+        # The reader thread waits on the real socket; this double never blocks.
+        assert value is not None
+
     def close(self):
         self.closed = True
 
@@ -52,6 +56,35 @@ def command(i, kind):
 
 
 class LocalCanEpisode(unittest.TestCase):
+    def test_overflow_at_final_drain_aborts(self):
+        feed = Feed()
+        feed.packets.extend([b'a', b'b'])
+        timeline = can_timeline.CanTimeline()
+        timeline.sock = feed
+        timeline.reader = can_timeline.FeedReader(feed, limit=1)
+        timeline.reader.thread.join(1.)
+        self.assertEqual(timeline.reader.peak, 1)
+        with self.assertRaisesRegex(QualityAbort, '积压超限'):
+            timeline.receive(final=True)
+        timeline.close()
+
+    def test_pair_backpressure_aborts_and_joins(self):
+        cams = SimpleNamespace(lock=threading.Lock(), buffers={'x': []})
+        pairer = SimpleNamespace(names=['x'], take=Mock(return_value=(1, 2)))
+        pairs = PairQueue(cams, pairer, limit=1)
+        pairs.thread.join(1)
+        pairs.close()
+        self.assertFalse(pairs.thread.is_alive())
+        with self.assertRaisesRegex(QualityAbort, '配对队列'):
+            pairs.take()
+
+    def test_final_disconnect_is_not_a_successful_recording(self):
+        feed = Feed()
+        with patch.object(can_timeline, 'connect_feed', return_value=feed), can_timeline.CanTimeline() as timeline:
+            feed.eof = True
+            with self.assertRaisesRegex(QualityAbort, '中断'):
+                timeline.receive(final=True)
+
     def test_independent_feedback_groups_across_exposure(self):
         # Reconstruct the four packet offsets around episode 129 frame 465.
         # Only the newer J1/J2 packet was already present at exposure.

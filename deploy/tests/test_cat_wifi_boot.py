@@ -44,6 +44,8 @@ class CatWifiBoot(unittest.TestCase):
         (net/'address').write_text(mac)
 
     def command(self, cmd, **kwargs):
+        if cmd == ['/usr/sbin/tc', 'qdisc', 'show', 'dev', DEV]:
+            return subprocess.CompletedProcess(cmd, 0, stdout='qdisc mq 0: root')
         self.assertEqual(cmd[:3], ['/usr/bin/nmcli', '-e', 'no'])
         self.assertLessEqual(kwargs['timeout'], 15)
         args = cmd[3:]
@@ -140,3 +142,31 @@ class CatWifiBoot(unittest.TestCase):
         (self.iface/'driver').symlink_to(boot.USB/'driver')
         boot.probe(self.port)
         self.assertFalse(self.probes)
+
+    def test_keeper_reconnects_only_after_sustained_outage(self):
+        self.attach()
+        (self.port/'power').mkdir()
+        (self.port/'power'/'control').write_text('auto')
+        with patch.object(boot, 'reachable', return_value=True):
+            self.status = ONLINE
+            boot.keep(*ARGS, rounds=20, sleep=self.sleep)
+        self.assertFalse(self.activations)
+        self.assertEqual((self.port/'power'/'control').read_text(), 'on')
+        # A wedged radio that NM still calls connected.
+        with patch.object(boot, 'reachable', return_value=False):
+            boot.keep(*ARGS, rounds=boot.DEAD_AFTER - 1, sleep=self.sleep)
+            self.assertFalse(self.activations)
+            boot.keep(*ARGS, rounds=boot.DEAD_AFTER, sleep=self.sleep)
+        self.assertEqual(len(self.activations), 1)
+        # NM gave up and left the radio idle.
+        self.status = '30 (disconnected)\n--'
+        boot.keep(*ARGS, rounds=boot.DOWN_AFTER, sleep=self.sleep)
+        self.assertEqual(len(self.activations), 2)
+
+    def test_keeper_never_interrupts_handshake_or_other_network(self):
+        self.attach()
+        for status in ('50 (connecting (configuring))\n' + UID, '100 (connected)\nother-uuid'):
+            self.status = status
+            with patch.object(boot, 'reachable', return_value=False):
+                boot.keep(*ARGS, rounds=30, sleep=self.sleep)
+        self.assertFalse(self.activations)

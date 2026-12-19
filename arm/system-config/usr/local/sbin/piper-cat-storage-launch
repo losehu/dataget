@@ -15,11 +15,15 @@ ROOT = '/home/cat/Piper网线遥操数据'
 def main():
     profile = MODE.read_text().strip() if MODE.exists() else 'ethernet'
     local, peer = PROFILES[profile]
+    # A short WiFi fade must not unmount the store under the UI. reconnect
+    # makes sshfs re-dial transparently; WiFi gets a longer keepalive budget.
+    alive = 10 if profile == 'wifi' else 3
     options = ('allow_other,default_permissions,uid=1000,gid=1000,'
                'IdentityFile=/etc/piper-cat/storage_key,'
                'UserKnownHostsFile=/etc/piper-cat/storage_known_hosts,'
                'StrictHostKeyChecking=yes,BatchMode=yes,BindAddress='+local+','
-               'ConnectTimeout=3,ServerAliveInterval=1,ServerAliveCountMax=3')
+               'ConnectTimeout=3,ServerAliveInterval=1,ServerAliveCountMax=%d,'
+               'reconnect' % alive)
     # sshfs cannot mount a missing remote directory. The storage key is
     # internal-sftp only; '-mkdir' ignores "already exists" and any failure.
     try:

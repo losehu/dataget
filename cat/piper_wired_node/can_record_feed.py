@@ -1,4 +1,5 @@
 """Local, one-way tap of the Cat endpoint's received and applied CAN data."""
+import errno
 import math
 import os
 from pathlib import Path
@@ -13,6 +14,17 @@ PAYLOAD_SIZES = {0x2A5: 8, 0x2A6: 8, 0x2A7: 8, 0x2A8: 8, 0x155: 32, 0x15A: 56}
 TARGETS = ((0x155, 0x156, 0x157, 0x159),
            (0x15A, 0x15B, 0x15C, 0x15D, 0x15E, 0x15F, 0x159))
 SEND_BUFFER = 256 * 1024
+# A full socket buffer (EAGAIN) or a transient kernel allocation failure
+# (ENOBUFS) queued nothing. Keep the unsent tail in order and retry it on the
+# next cycle (the node loop runs at least every 2 ms). The reader realigns late
+# but ordered packets. Losing one silently would corrupt the recording.
+TRANSIENT_ERRORS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS})
+# Roughly 2 s of 0x2A5-0x2A8 feedback plus commands. A reader that falls this
+# far behind is stuck. Disconnect, so it sees EOF and aborts the episode.
+MAX_PENDING = 2048
+# Bound the time one flush can take from the CAN loop. Above the per-cycle
+# inflow (128 feedback frames and 64 commands), so a backlog always drains.
+MAX_FLUSH = 512
 
 
 def connect_feed(timeout=1.0):
@@ -50,9 +62,12 @@ class RecorderFeed:
     """Best effort for control, all-or-disconnect for the recorder.
 
     The endpoint appends references only while subscribed. Its two bounded
-    receive loops cap a batch at 128 feedback frames and 64 commands. Nothing
-    is retried or carried into the next control cycle.
+    receive loops cap a batch at 128 feedback frames and 64 commands. On a
+    transient send failure the unsent tail stays queued, in order, for the
+    next cycle. A real failure, a short send or an overlong backlog
+    disconnects the subscriber. Control never waits for the recorder.
     """
+    congested = 0
     def __init__(self, path=FEED_PATH):
         self.path = path
         self.peer = self.batch = self.listener = None
@@ -101,24 +116,38 @@ class RecorderFeed:
             _close(client)
 
     def flush(self):
+        batch, done = self.batch, 0
         try:
-            for stamp, kind, payload in self.batch:
+            while done < len(batch) and done < MAX_FLUSH:
+                stamp, kind, payload = batch[done]
                 if kind is None:
                     # Validated wire frames, before apply_command inserted any
                     # optional mode refresh. Omit incomplete or mode-only writes.
                     ids = tuple(cid for cid, _ in payload)
                     if ids not in TARGETS:
+                        done += 1
                         continue
                     kind = ids[0]
                     payload = b''.join(bytes.fromhex(data) for _, data in payload)
+                    # A retry sends identical bytes without converting again.
+                    batch[done] = stamp, kind, payload
                 packet = HEADER.pack(stamp, kind) + payload
                 if self.peer.send(packet) != len(packet):
                     self._disconnect()
                     return
-            self.batch.clear()
+                done += 1
+        except OSError as error:
+            if error.errno not in TRANSIENT_ERRORS:
+                # EPIPE, ECONNRESET etc.: the reader is gone.
+                self._disconnect()
+                return
+            self.congested += 1
         except Exception:
-            # Includes EAGAIN/ENOBUFS. Fail this stream instead of silently
-            # losing a packet or propagating a recording fault to control.
+            # Never propagate a recording fault to control.
+            self._disconnect()
+            return
+        del batch[:done]
+        if len(batch) > MAX_PENDING:
             self._disconnect()
 
     def close(self):

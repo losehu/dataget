@@ -319,10 +319,63 @@ class RecordingTests(unittest.TestCase):
                 ep = mod.Episode(self.cfg, 'test', cams, ctrl, duration=.01 if short else None,
                                  episode_id=idx + (100 if mod is cat else 0))
                 self.assertTrue(ep.done.wait(3))
-                self.assertEqual(ep.quality_only, short)
-                self.assertEqual(ctrl.request_stop.called, not short)
+                # A camera pairing fault ends the recording, never teleop.
+                self.assertTrue(ep.quality_only)
+                ctrl.request_stop.assert_not_called()
                 self.assertIn('不足两帧' if short else '200 ms', ep.error)
                 ctrl.reset_mock()
+
+    def test_camera_faults_end_recording_not_teleop(self):
+        # Invalid pair clock, camera read error and USB downgrade mid-recording.
+        def downgraded():
+            # USB 3 at START, then a mid-recording downgrade the loop rechecks.
+            speed = 5000. if not calls else 480.
+            calls.append(speed)
+            return {c['name']: dict(usb_speed_mbps=speed) for c in self.cfg['cameras']}
+        calls = []
+        faults = [('时间戳无效', False, dict(latest=lambda: {}), {}),
+                  ('摄像头错误', True, dict(latest=Mock(side_effect=RuntimeError('摄像头错误: gone'))), {}),
+                  ('USB 3', True, dict(latest=downgraded), dict(require_usb3=True))]
+        for mod in (arm, cat):
+            for idx, (text, valid, cam_fields, extra) in enumerate(faults):
+                with self.subTest(mod=mod.__name__, fault=text):
+                    ctrl, calls[:] = Mock(), []
+                    cams = SimpleNamespace(counter_snapshot=lambda: {}, lock=threading.Lock(),
+                                           buffers={c['name']: [] for c in self.cfg['cameras']}, **cam_fields)
+                    with cams.lock:
+                        ep = mod.Episode(dict(self.cfg, **extra), 'test', cams, ctrl,
+                                         episode_id=200 + idx + (10 if mod is cat else 0))
+                        for i in range(3):
+                            stamp = ep.started + .01 + i / 30
+                            for frames in cams.buffers.values():
+                                frames.append(dict(t=stamp, arrival_t=stamp, number=i, clock_valid=valid,
+                                                   device_ms=0., domain='test', jpeg=b'x'))
+                    self.assertTrue(ep.done.wait(3))
+                    self.assertTrue(ep.quality_only, ep.error)
+                    self.assertIn(text, ep.error)
+                    ctrl.request_stop.assert_not_called()
+
+    def test_alignment_limits_have_one_source(self):
+        limits = cat.alignment_limits
+        for cfg, expected in [({}, (20., 20.)),
+                              (dict(max_camera_skew_ms=25, max_image_action_skew_ms=20), (20., 20.)),
+                              (dict(max_camera_skew_ms=12, max_image_action_skew_ms=20), (12., 20.)),
+                              (dict(max_camera_skew_ms=25, max_image_action_skew_ms=15), (15., 15.)),
+                              (dict(max_camera_skew_ms=25, max_image_action_skew_ms=50), (20., 20.))]:
+            with self.subTest(cfg=cfg):
+                self.assertEqual(limits(cfg), expected)
+                self.assertEqual(arm.alignment_limits(cfg), expected)
+        for bad in (0, -1, float('nan'), float('inf'), 'x', None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                limits(dict(max_image_action_skew_ms=bad))
+        # Pairing at the boundary: 20 ms groups pair, 20.5 ms groups are dropped.
+        names = ['a', 'b', 'c']
+        def group(skew):
+            return {n: [dict(t=10. + skew*i/2000, number=1, clock_valid=True)] for i, n in enumerate(names)}
+        camera = limits(dict(max_camera_skew_ms=25))[0] / 1000
+        for mod in (arm, cat):
+            self.assertIsNotNone(mod.CameraPairer(names, 9., 30, camera).take(group(20.)))
+            self.assertIsNone(mod.CameraPairer(names, 9., 30, camera).take(group(20.5)))
 
     def test_combined_overflow_and_aborted_tail(self):
         ctrl = local.Samples()
@@ -441,8 +494,13 @@ class RecordingTests(unittest.TestCase):
             self.assertFalse(stopped)
             self.assertTrue(ep.quality['issues'])
         ep, stopped = self._remote(None, acquisition_error='camera missing')
-        self.assertTrue(stopped)
+        self.assertFalse(stopped)
+        self.assertTrue(ep.quality_only)
         self.assertIn('camera missing', ep.error)
+        # The same camera fault on a broken link still stops control.
+        ep, stopped = self._remote(None, broken=True, acquisition_error='camera missing')
+        self.assertTrue(stopped)
+        self.assertFalse(ep.quality_only)
 
     def test_remote_overflow(self):
         ep, stopped = self._remote(dict(error=None), overflow=True)

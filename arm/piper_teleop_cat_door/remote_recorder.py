@@ -238,7 +238,9 @@ class RemoteEpisode:
                     raise RuntimeError('控制连接中断，本地录制已请求停止')
                 acquisition = self.link.last_status.get('acquisition') or {}
                 if acquisition.get('error'):
-                    raise RuntimeError('LubanCat 相机采集端异常：' +
+                    # A camera fault ends only this recording. quality_only
+                    # still requires a healthy link, otherwise control stops.
+                    raise QualityAbort('LubanCat 相机采集端异常：' +
                                        str(acquisition.get('camera_detail') or acquisition['error']))
                 if not terminal_sent:
                     samples = []

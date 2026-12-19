@@ -19,6 +19,18 @@ WIRED_TIMING = dict(
     miss_budget=0.,
     record_channel_priority=False,
     control_sample_hard_age=0.,
+    # ClockMap sample lifetime. The drift budget still widens every bound and
+    # clock_uncertainty still caps it, so command age is never relaxed.
+    clock_sample_ttl=1.,
+    # Bounded retry of identical bytes after EAGAIN/ENOBUFS. Nothing was
+    # queued, so the retry is no replay. Never long enough to age a command.
+    tx_retry_budget=.001,
+    # Oldest timed reply (STATUS, FRAMES, TARGET ACK) that may refresh the
+    # ARM's view of the peer. WiFi inherits it on purpose: a PONG proves
+    # life only within 100 ms and the Cat drops commands older than 60 ms,
+    # so a wider limit would only let older evidence keep the link alive.
+    # A latched STATUS is accepted at any age.
+    reply_age=.12,
 )
 
 # The ARM local watchdog, Cat local CAN checks and emergency stop path have
@@ -41,6 +53,11 @@ WIFI_TIMING = dict(WIRED_TIMING,
     frames_interval=.004,
     miss_budget=.25,
     control_sample_hard_age=.30,
+    # A few seconds of high-RTT PONGs must not void a good fit. At 1.5 ms/s
+    # the 8 ms cap ends any sample with RTT above 0.8 ms before this TTL
+    # does; the TTL only backstops near-zero-RTT samples.
+    clock_sample_ttl=5.,
+    tx_retry_budget=.002,
 )
 
 

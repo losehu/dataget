@@ -2,7 +2,10 @@
 from array import array
 from collections import deque
 import math
+import socket
 import struct
+import threading
+import time
 
 import numpy as np
 
@@ -12,6 +15,77 @@ from recorder import BASE_COMMAND_ATTRS, Episode, QualityAbort
 
 FEEDBACK = (0x2A5, 0x2A6, 0x2A7, 0x2A8)
 RAD = math.pi / 180000
+# Packets the reader thread may hold while the writer encodes or waits on the
+# disk. The endpoint's own socket buffer and MAX_PENDING still bound the CAN
+# side, so this only has to cover one slow write, not an unresponsive writer.
+FEED_QUEUE_LIMIT = 8192
+FEED_QUEUE_WARN = FEED_QUEUE_LIMIT // 4
+FEED_POLL_S = .05
+
+
+class FeedReader:
+    """Drain the recording feed in its own thread.
+
+    A slow HDF5 write or video drain must never stall the socket the Cat
+    control loop writes to. This thread only moves bytes: it never decodes,
+    pairs or writes. Packets stay in arrival order. A terminal error
+    invalidates the episode, including errors during the final drain.
+    """
+
+    def __init__(self, sock, limit=FEED_QUEUE_LIMIT):
+        self.sock = sock
+        self.limit = limit
+        self.lock = threading.Lock()
+        self.packets = deque()
+        self.ended = None
+        self.ready = threading.Event()
+        self.peak = 0
+        self.warned = False
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self._run, name='cat-can-feed', daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            # A receive timeout wakes the thread to observe the stop flag
+            # without polling. Only a non-blocking test double needs the sleep.
+            self.sock.settimeout(FEED_POLL_S)
+            while not self.stopping.is_set():
+                try:
+                    packet = self.sock.recv(128)
+                except socket.timeout:
+                    continue
+                except BlockingIOError:
+                    time.sleep(.001)
+                    continue
+                with self.lock:
+                    if not packet:
+                        self.ended = 'Cat 本地 CAN 录制通道中断或积压，禁止训练导出'
+                        return
+                    if len(self.packets) >= self.limit:
+                        self.ended = '录制写盘落后，Cat 本地 CAN 队列积压超限'
+                        return
+                    self.packets.append(packet)
+                    self.peak = max(self.peak, len(self.packets))
+                    if len(self.packets) >= FEED_QUEUE_WARN:
+                        self.warned = True
+                    self.ready.set()
+        except OSError as error:
+            with self.lock:
+                self.ended = 'Cat 本地 CAN 录制数据无效或断开: ' + str(error)
+        finally:
+            self.ready.set()
+
+    def take(self):
+        with self.lock:
+            packets, self.packets = self.packets, deque()
+            return packets, self.ended
+
+    def stop(self):
+        """Join the thread, then hand the socket back for a final drain."""
+        self.stopping.set()
+        self.thread.join(FEED_POLL_S * 4 + 1)
+        return not self.thread.is_alive()
 
 
 def target(kind, data):
@@ -44,6 +118,9 @@ class CanTimeline:
         self.local_base = None
         self.last_anchor = None
         self.late = False
+        self.sock = None
+        self.reader = None
+        self.feed_ended = None
 
     def __enter__(self):
         try:
@@ -51,6 +128,7 @@ class CanTimeline:
             self.sock.setblocking(False)
         except OSError as error:
             raise QualityAbort('无法连接 Cat 本地 CAN 录制通道，请检查两端版本') from error
+        self.reader = FeedReader(self.sock)
         return self
 
     def __exit__(self, *args):
@@ -81,36 +159,63 @@ class CanTimeline:
         return [(*u, t) for u, t in values]
 
     def close(self):
+        if self.reader is not None:
+            self.reader.stop()
         if self.sock is not None:
             self.sock.close()
             self.sock = None
 
-    def receive(self):
-        # A frame normally drains about 30 packets. Bound even a faulty source.
-        try:
-            for _ in range(4096):
-                packet = self.sock.recv(128)
-                if not packet:
-                    raise QualityAbort('Cat 本地 CAN 录制通道中断或积压，禁止训练导出')
-                stamp, kind, data = decode_packet(packet)
-                if self.last_anchor is not None and stamp <= self.last_anchor:
-                    self.late = True
-                if kind in self.feedback:
-                    history = self.feedback[kind]
-                    if history and stamp < history[-1][0]:
-                        raise QualityAbort('Cat 本地 CAN 反馈时间倒退')
-                    history.append((stamp, data))
-                    self.raw['feedback'].append((stamp, kind, data))
-                else:
-                    if self.commands and stamp <= self.commands[-1][0]:
-                        raise QualityAbort('Cat 下发时间未严格递增')
-                    self.commands.append((stamp, kind, data))
-                    self.raw['commands'].append((stamp, kind, data.ljust(56, b'\0')))
-        except BlockingIOError:
+    def _consume(self, packet):
+        stamp, kind, data = decode_packet(packet)
+        if self.last_anchor is not None and stamp <= self.last_anchor:
+            self.late = True
+        if kind in self.feedback:
+            history = self.feedback[kind]
+            if history and stamp < history[-1][0]:
+                raise QualityAbort('Cat 本地 CAN 反馈时间倒退')
+            history.append((stamp, data))
+            self.raw['feedback'].append((stamp, kind, data))
+        else:
+            if self.commands and stamp <= self.commands[-1][0]:
+                raise QualityAbort('Cat 下发时间未严格递增')
+            self.commands.append((stamp, kind, data))
+            self.raw['commands'].append((stamp, kind, data.ljust(56, b'\0')))
+
+    def receive(self, final=False):
+        """Decode what the reader thread has already taken off the socket.
+
+        The socket drain runs elsewhere, so a slow write only delays decoding.
+        On the final call the thread is stopped and the socket drained here,
+        so every packet the endpoint sent before the stop is still recorded.
+        """
+        if self.reader is None:
             return
+        if final and not self.reader.stop():
+            raise QualityAbort('Cat CAN 接收线程未退出')
+        if not self.commands and not final:
+            self.reader.ready.wait(.01)
+        packets, ended = self.reader.take()
+        if ended:
+            self.feed_ended = ended
+            raise QualityAbort(ended)
+        try:
+            for packet in packets:
+                self._consume(packet)
+            if final:
+                # No concurrent recv after join. A closed socket can also mean
+                # the endpoint discarded backlog, even during finalization.
+                self.sock.settimeout(0)
+                for _ in range(FEED_QUEUE_LIMIT + 1):
+                    try:
+                        packet = self.sock.recv(128)
+                    except BlockingIOError:
+                        return
+                    if not packet:
+                        raise QualityAbort('Cat 本地 CAN 录制通道中断或积压')
+                    self._consume(packet)
+                raise QualityAbort('Cat 本地 CAN 录制积压超限')
         except (OSError, ValueError, struct.error) as error:
             raise QualityAbort('Cat 本地 CAN 录制数据无效或断开') from error
-        raise QualityAbort('Cat 本地 CAN 录制积压超限')
 
     @staticmethod
     def _before(history, anchor):
@@ -188,6 +293,15 @@ class CanTimeline:
                     f['timing/state_source_monotonic'][:] = times
             changed |= update
         f.attrs['local_can_realigned_frames'] = int(changed.sum())
+
+    def feed_attrs(self, f):
+        reader = self.reader
+        if reader is None:
+            return
+        f.attrs['local_can_feed_peak_packets'] = int(reader.peak)
+        f.attrs['local_can_feed_queue_limit'] = int(reader.limit)
+        f.attrs['local_can_feed_backlog_warned'] = bool(reader.warned)
+        f.attrs['local_can_feed_ended'] = self.feed_ended or ''
 
     def flush_packets(self, f, final=False):
         # Numeric columns also work with the Cat native HDF5 adapter. Command

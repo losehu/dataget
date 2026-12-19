@@ -71,6 +71,7 @@ class FollowSamples:
     into the controller are performed on the network receive thread.
     """
     def __init__(self, initial, mode_at):
+        self.confirmed_at = None
         self.confirmed = initial
         self.confirmed_tau = np.zeros(6)
         self.mode_at = mode_at
@@ -88,6 +89,16 @@ class FollowSamples:
         if np.any(lo > hi):
             raise RuntimeError('未确认目标的变化超出单周期限制，停止保护')
         return lo, hi
+
+    def plan(self, desired, cfg, now, previous, dt):
+        # Integrate from confirmed input time, not a chain of speculative
+        # targets. Also bound reversal from the last submitted reference.
+        elapsed = now - (self.confirmed_at if self.confirmed_at is not None else previous)
+        ref = bounded_target(desired, self.confirmed, min(.03, max(.0001, elapsed)), cfg)
+        if self.pending:
+            last = next(reversed(self.pending.values()))[0]['action']
+            ref = bounded_target(ref, last, dt, cfg)
+        return ref
 
     def constrain(self, target, cfg, mit):
         positions = [self.confirmed]
@@ -127,6 +138,7 @@ class FollowSamples:
                 # control state, MIT confirmation, tracking or telemetry.
                 controller.publish_sample(sample)
                 continue
+            self.confirmed_at = sample['t']
             self.confirmed = sample['action']
             if tau is not None:
                 self.confirmed_tau = tau
@@ -976,7 +988,7 @@ class Controller:
                 deadline = previous
                 mode_at = previous - 1 if self.mit is not None else previous   # MIT: send MOVE M at once
                 stream = FollowSamples(command, mode_at) if remote and bus.async_enabled else None
-                planned = command
+                stream_start = previous
                 partial_since = None
                 timing = ControlTiming(self.cfg['control_hz'])
                 control_gap = get_link().timing['control_gap'] if isinstance(bus, RemoteBus) else .1
@@ -1035,10 +1047,8 @@ class Controller:
                     if stream is None:
                         target = command if partial_input else bounded_target(desired, command, dt, self.cfg)
                     else:
-                        # Integrate from the last submitted reference at the normal
-                        # rate, but never run further ahead of confirmed CAN than
-                        # the existing maximum one-cycle slew allowance (30 ms).
-                        target = command if partial_input else bounded_target(desired, planned, dt, self.cfg)
+                        target = command if partial_input else stream.plan(
+                            desired, self.cfg, now, stream_start, dt)
                         target = stream.constrain(target, self.cfg, self.mit)
                         if (self.mit is not None and mode_at < following_since
                                 and bus.follow_recovering()):
@@ -1077,7 +1087,6 @@ class Controller:
                             # the writer picks its columns from the first sample of a batch.
                             sample['base_cmd'], sample['base_cmd_t'] = base_sample(self.base, now)
                         if stream is not None:
-                            planned = applied
                             stream.stage(bus.last_target_seq, sample, effort, self.mit)
                         else:
                             if refresh_mode:

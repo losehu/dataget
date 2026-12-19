@@ -1,5 +1,29 @@
 """Audit shared training actions against every exposure and real CAN submissions."""
+import math
+
 import numpy as np
+
+IMAGE_ACTION_LIMIT_MS = 20.
+CAMERA_SKEW_DEFAULT_MS = 25.
+
+
+def alignment_limits(cfg):
+    """Return (camera_skew_ms, image_action_ms) from a single source.
+
+    Every row shares one action, chosen at or before the earliest view and
+    checked against every view. A later view is therefore at least the group
+    skew past that action. A camera skew above the image-action limit would
+    pair groups that can never be exported, so it is capped at that limit.
+    """
+    try:
+        action = float(cfg.get('max_image_action_skew_ms', IMAGE_ACTION_LIMIT_MS))
+        camera = float(cfg.get('max_camera_skew_ms', CAMERA_SKEW_DEFAULT_MS))
+    except (TypeError, ValueError):
+        raise ValueError('图像动作或相机组时间阈值无效') from None
+    if not (math.isfinite(action) and action > 0 and math.isfinite(camera) and camera > 0):
+        raise ValueError('图像动作或相机组时间阈值无效')
+    action = min(IMAGE_ACTION_LIMIT_MS, action)
+    return min(camera, action), action
 
 
 def inspect_actions(f, cfg, report, n):
@@ -21,11 +45,11 @@ def inspect_actions(f, cfg, report, n):
     if sent is None:
         issues.append('缺少完整的动作下发时间，禁止训练导出')
         return
-    limit = float(cfg.get('max_image_action_skew_ms', 20))
-    if not np.isfinite(limit) or limit <= 0:
+    try:
+        limit = alignment_limits(cfg)[1]
+    except ValueError:
         issues.append('图像动作时间阈值无效')
         return
-    limit = min(20., limit)
     views = report['view_action_skew_ms'] = {}
     for cam in cfg['cameras']:
         name = cam['name']

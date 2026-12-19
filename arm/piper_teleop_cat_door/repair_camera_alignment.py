@@ -9,6 +9,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from action_alignment import alignment_limits
 from recorder import CameraPairer, inspect_quality
 from storage import require_storage
 
@@ -43,7 +44,7 @@ def repair(source, output_dir):
                 raise ValueError('Non-monotonic/incomplete source camera data: '+name)
             frames[name] = [dict(t=float(t),number=int(k),clock_valid=True) for t,k in zip(ts,ids)]
             row_by_number[name] = {int(k):i for i,k in enumerate(ids)}
-        pairer = CameraPairer(names,frames[names[0]][0]['t'],cfg['fps'],cfg.get('max_camera_skew_ms',25)/1000)
+        pairer = CameraPairer(names,frames[names[0]][0]['t'],cfg['fps'],alignment_limits(cfg)[0]/1000)
         rows = [[] for name in names]
         while True:
             pair = pairer.take(frames)
@@ -71,7 +72,9 @@ def repair(source, output_dir):
             src.visititems(copy_item)
             if src.attrs.get('local_can_version') and src.attrs.get('host_metadata_matched_frames') == n:
                 out.attrs['host_metadata_matched_frames'] = len(indices[0])
-            out['timestamp'][:] = np.arange(len(indices[0]))/cfg['fps']
+            anchors = out['timing/'+names[0]+'/capture_monotonic'][:]
+            out['timestamp'][:] = anchors - anchors[0]
+            out.attrs['timestamp_source'] = 'anchor_monotonic_relative'
             for index,name in enumerate(names):
                 out.create_dataset('repair/source_'+name+'_row',data=indices[index])
             if 'timing/write_monotonic' in src:

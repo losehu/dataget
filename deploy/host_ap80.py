@@ -83,16 +83,33 @@ def radio_plan():
     return ch, 5000 + 5*ch, 20 if ch == 165 else 80, 5825 if ch == 165 else 5775
 
 
+def country():
+    # Without a country the kernel may fall back to the world domain, where
+    # 5 GHz AP channels are no-IR, or pick one from a neighbour's beacon.
+    code = os.environ.get('PIPER_AP_COUNTRY', 'CN').upper()
+    if not re.fullmatch('[A-Z]{2}', code) or code == '00':
+        raise RuntimeError('热点国家码配置无效')
+    return code
+
+
 def render(name, ssid, psk):
     channel, _, width, center = radio_plan()
+    code = country()
     ht = '[HT40+][SHORT-GI-20][SHORT-GI-40]' if width == 80 else '[SHORT-GI-20]'
     _private(CONFIG.parent, stat.S_ISDIR)
     content = f"""interface={name}
 driver=nl80211
 ssid2={ssid}
+country_code={code}
+ieee80211d=1
 hw_mode=a
 channel={channel}
 wmm_enabled=1
+# A Cat that misses a few ACKs during a microwave or USB hiccup must stay
+# associated. Re-association costs seconds and trips the follow watchdog.
+disassoc_low_ack=0
+ap_max_inactivity=3600
+skip_inactivity_poll=1
 ieee80211n=1
 ht_capab={ht}
 ieee80211ac=1
@@ -162,6 +179,38 @@ def _nm(name, uid):
     return 'waiting'
 
 
+def tune_queue(dev):
+    """Only upgrade the default single FIFO. Preserve mq and custom policies."""
+    tc = '/usr/sbin/tc'
+    if not os.access(tc, os.X_OK):
+        return
+    try:
+        result = subprocess.run([tc, 'qdisc', 'show', 'dev', dev],
+                                capture_output=True, text=True, timeout=2, check=True)
+        if result.stdout.startswith('qdisc pfifo_fast 0: root '):
+            subprocess.run([tc, 'qdisc', 'replace', 'dev', dev, 'root', 'fq_codel'],
+                           capture_output=True, timeout=2, check=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def keep_awake(name):
+    """Best effort: USB autosuspend can stall a radio for tens of ms."""
+    device = NET/name/'device'
+    try:
+        node = device.resolve()
+    except OSError:
+        return
+    for path in [node, *node.parents][:4]:
+        control = path/'power'/'control'
+        if (path/'idVendor').exists() and control.exists():
+            try:
+                control.write_text('on')
+            except OSError:
+                pass
+            break
+
+
 def prepare(name, mac, uid):
     ssid, psk = profile(name, mac, uid)
     _private(CONFIG.parent, stat.S_ISDIR)
@@ -183,6 +232,7 @@ def prepare(name, mac, uid):
     _exclusive(name)
     _radio(name, mac, index)
     render(name, ssid, psk)
+    keep_awake(name)
     run(IP, 'link', 'set', name, 'down')
     # Only undo scanning randomization on the verified permanent adapter.
     if (NET/name/'address').read_text().strip().lower() != mac:
@@ -216,6 +266,7 @@ def verify(name, mac, uid):
     route, = json.loads(run(IP, '-j', '-4', 'route', 'get', PEER))
     if route.get('dev') != name or route.get('gateway') or route.get('prefsrc') != LOCAL:
         raise RuntimeError('热点路由与配对接口不符')
+    tune_queue(name)
 
 
 if __name__ == '__main__':

@@ -52,6 +52,23 @@ class ReaderRecovery(unittest.TestCase):
             bus.send.assert_not_called()
         self.link.rpc.assert_not_called()
 
+    def test_clock_jump_rejects_stale_measurements_but_not_emergency_stop(self):
+        with patch.object(threading.Thread, 'start'):
+            reader = hw.CanReader('can0')
+        def msg(cid):
+            return Mock(is_error_frame=False, is_remote_frame=False, is_extended_id=False,
+                        arbitration_id=cid, data=bytes([1])+bytes(7), timestamp=1.)
+        def finish(_):
+            reader.closed.set()
+            return msg(0x150)
+        with patch.object(hw.time, 'time', return_value=200.), patch.object(hw.time, 'monotonic', return_value=10.):
+            messages = iter([msg(0x2a5)])
+            reader.bus.recv.side_effect = lambda timeout: next(messages, None) or finish(timeout)
+            reader.run()
+        self.assertIsNone(reader.error)
+        self.assertNotIn(0x2a5, reader.frames)
+        self.assertTrue(reader.emergency_since(9.))
+
     def test_replug_same_name_replaces_reader_only_after_identity_check(self):
         old = self.reader()
         self.assertFalse(hw.reader_needs_reopen(old))

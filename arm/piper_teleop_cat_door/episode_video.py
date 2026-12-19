@@ -9,6 +9,7 @@
 
 Use the original HDF5 timing datasets for sensor and command timestamps.
 """
+from fractions import Fraction
 import argparse
 import hashlib
 import io
@@ -104,8 +105,48 @@ class _VideoReader(io.RawIOBase):
         return n
 
 
-def decode_mp4(source, count, fps, width, height, codec=None):
-    """Decode in display order. Require the exact fixed-rate action grid."""
+def retime_hevc(ds, path, fps, timestamps):
+    """Remux a fixed-grid archive without a second lossy encode, including B frames."""
+    _verify_bytes(ds)
+    ticks = np.rint(timestamps * 1000000).astype(np.int64)
+    scale = Fraction(1, 1000000)
+
+    def at(index):
+        if index < 0:
+            return round(index * 1000000 / fps)
+        if index >= len(ticks):
+            return int(ticks[-1]) + round((index + 1 - len(ticks)) * 1000000 / fps)
+        return int(ticks[index])
+
+    with _VideoReader(ds) as source, av.open(source, format='mp4') as video:
+        if len(video.streams) != 1 or video.streams[0].codec_context.name != 'hevc':
+            raise ValueError('Invalid archive codec')
+        stream = video.streams[0]
+        if stream.average_rate != fps:
+            raise ValueError('Video frame rate mismatch')
+        with av.open(str(path), 'w', options={'video_track_timescale': '1000000'}) as mux:
+            out = mux.add_stream_from_template(stream, opaque=True)
+            for packet in video.demux(stream):
+                if not packet.size:
+                    continue
+                if packet.pts is None or packet.dts is None:
+                    raise ValueError('Missing packet timestamp')
+                display = packet.pts * packet.time_base * fps
+                decode = packet.dts * packet.time_base * fps
+                if (display.denominator != 1 or decode.denominator != 1
+                        or not 0 <= display < len(ticks) or decode > display):
+                    raise ValueError('Invalid archive time grid')
+                index = int(decode)
+                packet.stream = out
+                packet.time_base = scale
+                packet.pts = at(int(display))
+                packet.dts = at(index)
+                packet.duration = at(index+1) - at(index)
+                mux.mux(packet)
+
+
+def decode_mp4(source, count, fps, width, height, codec=None, timestamps=None):
+    """Decode in display order. Check the supplied capture times or the fixed-rate archive grid."""
     with av.open(source, mode='r', format='mp4') as video:
         if len(video.streams) != 1 or len(video.streams.video) != 1:
             raise ValueError('Expected a single MP4 video stream')
@@ -113,16 +154,20 @@ def decode_mp4(source, count, fps, width, height, codec=None):
         if (stream.codec_context.name not in ARCHIVE_CODECS.values()
                 or (codec is not None and stream.codec_context.name != codec)
                 or (stream.width, stream.height) != (width, height)
-                or fps <= 0 or stream.average_rate != fps):
+                or fps <= 0 or (timestamps is None and stream.average_rate != fps)):
             raise ValueError('Video codec, dimensions or frame rate mismatch')
         seen = 0
         for frame in video.decode(video=0):
             if frame.is_corrupt or (frame.width, frame.height) != (width, height):
                 raise ValueError('Invalid video frame at index %d' % seen)
-            if frame.pts is None or frame.time_base is None or frame.pts * frame.time_base * fps != seen:
-                raise ValueError('Video timestamp mismatch at index %d' % seen)
             if seen >= count:
                 raise ValueError('Extra video frame')
+            if frame.pts is None or frame.time_base is None:
+                raise ValueError('Missing video timestamp')
+            actual = frame.pts * frame.time_base
+            if (actual * fps != seen if timestamps is None else
+                    abs(float(actual) - timestamps[seen]) > 1e-6):
+                raise ValueError('Video timestamp mismatch at index %d' % seen)
             seen += 1
             yield frame.to_ndarray(format='rgb24')
         if seen != count:

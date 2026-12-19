@@ -36,6 +36,13 @@ class EndpointTests(unittest.TestCase):
         return node.apply_command(None, self.state, self.recovery, 'op', msg,
                                   node.route_timing(dict(connection_profile=profile)))[0]
 
+    def test_pong_keeps_ingress_stamps_before_dispatch_delay(self):
+        with patch.object(node, 'clock_pair', return_value=(100., 1002.)):
+            fields = node.pong_fields(dict(self.message, raw_sent=999.), 99.997, 1001.997)
+        self.assertEqual(fields['t1'], 99.997)
+        self.assertEqual(fields['raw_t1'], 1001.997)
+        self.assertEqual(fields['raw_t2'], 1002.)
+
     def test_only_paired_route_selects_wireless_timing(self):
         for profile in ('ethernet', 'usb_rndis', None):
             with self.assertRaises(node.RejectedCommandTime):

@@ -35,6 +35,16 @@ class StreamTests(unittest.TestCase):
                     operation='op', ok=True, sent=self.now+100.,
                     applied=[[number, self.now+100.]])
 
+    def test_planning_uses_confirmed_elapsed_and_respects_reversal(self):
+        stream = FollowSamples(np.zeros(7), 0.)
+        cfg = dict(max_joint_speed_deg_s=100., max_gripper_speed_m_s=.1)
+        stream.confirmed_at = 10.
+        first = stream.plan(np.ones(7), cfg, 10.008, 0., .008)
+        self.assertAlmostEqual(first[-1], .0008)
+        stream.stage(1, dict(action=first), np.ones(6), None)
+        self.assertAlmostEqual(stream.plan(-np.ones(7), cfg, 10.016, 0., .008)[-1], 0.)
+        self.assertAlmostEqual(stream.plan(np.ones(7), cfg, 10.1, 0., .03)[-1], .003)
+
     def test_wired_and_legacy_do_not_negotiate(self):
         for profile in ('usb_rndis', 'ethernet'):
             self.link.cfg['connection_profile'] = profile

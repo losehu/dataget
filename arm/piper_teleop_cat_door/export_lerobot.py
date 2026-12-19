@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Export complete MJPEG, H.264 or H.265 episodes to LeRobot v2.1.
 
-H.265 MP4s are copied unchanged even in mixed batches. JPEG and legacy H.264
+Fixed-grid H.265 MP4s are copied unchanged. Irregular capture times use VFR. JPEG and legacy H.264
 inputs are encoded as H.265 CRF 21 for export only. Source files are read-only.
 The output path must not exist. Diagnostic/aborted files are excluded by default.
 """
+from fractions import Fraction
 import argparse
 import json
 import os
@@ -17,8 +18,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from camera_roles import camera_manifest, write_export_camera_manifest, validate_recorded_camera_manifest
-from episode_video import copy_mp4, decode_mp4, embedded_mp4, frame_count, iter_rgb
-from action_alignment import inspect_actions
+from episode_video import retime_hevc, copy_mp4, decode_mp4, embedded_mp4, frame_count, iter_rgb
+from action_alignment import alignment_limits, inspect_actions
 from storage import MOUNT, require_nvidia_path, require_storage
 
 
@@ -28,7 +29,20 @@ def stats(a):
             'count': [len(a)]}
 
 
-def _encode_hevc(ds, path, fps, width, height):
+def capture_grid(f, camera, count):
+    key = 'timing/' + camera + '/capture_monotonic'
+    if key not in f:
+        key = 'timing/anchor_monotonic'
+    stamps = np.asarray(f[key][:], dtype=np.float64)
+    if stamps.shape != (count,) or not np.all(np.isfinite(stamps)):
+        raise ValueError('Invalid capture timestamps')
+    times = stamps - stamps[0]
+    if np.any(np.diff(np.rint(times * 1e6)) <= 0):
+        raise ValueError('Capture timestamps must increase')
+    return times
+
+
+def _encode_hevc(ds, path, fps, width, height, timestamps=None):
     with av.open(str(path), 'w') as container:
         stream = container.add_stream('libx265', rate=fps)
         stream.width, stream.height, stream.pix_fmt = width, height, 'yuv420p'
@@ -36,28 +50,40 @@ def _encode_hevc(ds, path, fps, width, height):
                           'x265-params': 'pools=none:frame-threads=3:log-level=error:open-gop=0'}
         stream.codec_context.codec_tag = 'hvc1'
         stream.thread_count = 3
+        if timestamps is not None:
+            stream.time_base = stream.codec_context.time_base = Fraction(1, 1000000)
         for i, rgb in enumerate(iter_rgb(ds.file, ds.name.rsplit('/', 1)[-1])):
             frame = av.VideoFrame.from_ndarray(rgb, format='rgb24')
-            frame.pts = i
+            if timestamps is None:
+                frame.pts = i
+            else:
+                frame.time_base = stream.codec_context.time_base
+                frame.pts = round(timestamps[i] * 1e6)
             for packet in stream.encode(frame):
                 container.mux(packet)
         for packet in stream.encode():
             container.mux(packet)
 
 
-def encode(ds, path, fps, width, height):
+def encode(ds, path, fps, width, height, timestamps=None):
     path.parent.mkdir(parents=True, exist_ok=True)
+    if timestamps is not None and np.allclose(
+            timestamps, np.arange(len(timestamps))/fps, atol=5e-7, rtol=0):
+        timestamps = None
     if embedded_mp4(ds) and ds.attrs['video_codec'] == 'hevc':
-        copy_mp4(ds, path)
+        if timestamps is None:
+            copy_mp4(ds, path)
+        else:
+            retime_hevc(ds, path, fps, timestamps)
     else:
-        _encode_hevc(ds, path, fps, width, height)
+        _encode_hevc(ds, path, fps, width, height, timestamps)
     count = frame_count(ds)
     rgb_sum = np.zeros(3)
     rgb_sum2 = np.zeros(3)
     rgb_min, rgb_max = np.ones(3), np.zeros(3)
     pixels = 0
     # Verify the exact training video and compute statistics from its decoded pixels.
-    for rgb in decode_mp4(str(path), count, fps, width, height, codec='hevc'):
+    for rgb in decode_mp4(str(path), count, fps, width, height, codec='hevc', timestamps=timestamps):
         sampled = rgb[::8, ::8].reshape(-1, 3).astype(np.float64) / 255
         rgb_sum += sampled.sum(0)
         rgb_sum2 += (sampled ** 2).sum(0)
@@ -119,7 +145,10 @@ def export(raw, output, include_diagnostics=False):
                     continue
             if not f.attrs.get('diagnostic', False) and 'timing/control_sample_age' in f:
                 ages = np.asarray(f['timing/control_sample_age'][:], dtype=float) * 1000
-                limit = float(recorded_cfg.get('max_image_action_skew_ms', 20))
+                try:
+                    limit = alignment_limits(recorded_cfg)[1]
+                except ValueError:
+                    limit = float('nan')
                 if (not np.isfinite(limit) or limit <= 0 or not np.isfinite(ages).all()
                         or np.any((ages < 0) | (ages > limit)) or len(ages) != len(f['action'])):
                     print('skip invalid image/action timing:', p.name)
@@ -190,8 +219,13 @@ def _write_dataset(files, partial):
             task = str(f.attrs['task'])
             if task not in tasks:
                 tasks.append(task)
+            # One action per row. Give all views the same playback clock so a
+            # lookup at the Parquet timestamp always selects that row.
+            times = capture_grid(f, cameras[0], n)
+            if np.any(np.diff(times.astype(np.float32)) <= 0):
+                raise ValueError('Capture times collapse in LeRobot float32 timestamps')
             columns = {'observation.state': state, 'action': action,
-                       'timestamp': np.arange(n, dtype=np.float32) / fps,
+                       'timestamp': times.astype(np.float32),
                        'frame_index': np.arange(n, dtype=np.int64),
                        'episode_index': np.full(n, index, np.int64),
                        'index': np.arange(total, total+n, dtype=np.int64),
@@ -205,7 +239,7 @@ def _write_dataset(files, partial):
             for name in cameras:
                 key = 'observation.images.' + name
                 path = partial / ('videos/chunk-%03d/%s/episode_%06d.mp4' % (index // 1000, key, index))
-                st[key] = encode(f['observations/images/' + name], path, fps, cfg['width'], cfg['height'])
+                st[key] = encode(f['observations/images/' + name], path, fps, cfg['width'], cfg['height'], times)
             episodes.append({'episode_index': index, 'tasks': [task], 'length': n})
             episode_stats.append({'episode_index': index, 'stats': st})
             provenance.append({'episode_index': index, 'source': str(source.resolve()),

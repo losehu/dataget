@@ -89,6 +89,19 @@ class HostAP80(unittest.TestCase):
         with patch.dict(os.environ, PIPER_AP_CHANNEL='1'), self.assertRaises(RuntimeError):
             ap.radio_plan()
 
+    def test_regulatory_domain_and_no_idle_kick(self):
+        ap.render(NAME, '4142', KEY)
+        config = ap.CONFIG.read_text().splitlines()
+        for line in ('country_code=CN', 'ieee80211d=1', 'disassoc_low_ack=0',
+                     'ap_max_inactivity=3600', 'skip_inactivity_poll=1'):
+            self.assertIn(line, config)
+        with patch.dict(os.environ, PIPER_AP_COUNTRY='de'):
+            ap.render(NAME, '4142', KEY)
+            self.assertIn('country_code=DE', ap.CONFIG.read_text().splitlines())
+        for bad in ('00', 'CHN', '1A'):
+            with patch.dict(os.environ, PIPER_AP_COUNTRY=bad), self.assertRaises(RuntimeError):
+                ap.render(NAME, '4142', KEY)
+
     def test_delayed_nm_and_restart_with_existing_address(self):
         self.states = ['', '20 (unavailable)', '30 (disconnected)', '10 (unmanaged)']
         self.addresses.append(dict(family='inet', prefixlen=24, local=ap.LOCAL))

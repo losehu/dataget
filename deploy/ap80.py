@@ -36,8 +36,9 @@ After=NetworkManager.service {device}
 Wants=NetworkManager.service
 BindsTo={device}
 ConditionPathExists={wifi._path('arm')}
-StartLimitIntervalSec=180
-StartLimitBurst=4
+# A flaky USB radio must never exhaust the restart budget and leave the
+# collection link down for good. Retry forever, with a short back-off.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -45,8 +46,8 @@ Environment=LC_ALL=C
 RuntimeDirectory=piper-host-ap
 RuntimeDirectoryMode=0700
 UMask=0077
-Restart=on-failure
-RestartSec=4
+Restart=always
+RestartSec=3
 TimeoutStartSec=45
 ExecStartPre={PROGRAM} prepare {name} {mac} {uid}
 ExecStart=/usr/sbin/hostapd /run/piper-host-ap/hostapd.conf
@@ -57,12 +58,22 @@ WantedBy={device}
 """
 
 
+def _legacy_unit(name, mac, uid):
+    """The previous release capped restarts; it is ours and may be upgraded."""
+    return unit(name, mac, uid).replace(
+        "# A flaky USB radio must never exhaust the restart budget and leave the\n"
+        "# collection link down for good. Retry forever, with a short back-off.\n"
+        "StartLimitIntervalSec=0\n",
+        "StartLimitIntervalSec=180\nStartLimitBurst=4\n").replace(
+        "Restart=always\nRestartSec=3", "Restart=on-failure\nRestartSec=4")
+
+
 def owned(name, mac, uid):
     """The normal NM scan reports a running hostapd radio as unmanaged."""
     if not UNIT.is_file() or UNIT.is_symlink():
         return False
     text = UNIT.read_text()
-    if text == unit(name, mac, uid):
+    if text in (unit(name, mac, uid), _legacy_unit(name, mac, uid)):
         return True
     return (OLD in text.splitlines() and 'uuid=' + uid + ' ' in text
             and 'BindsTo=' + _device(name) in text and OVERRIDE.is_file()

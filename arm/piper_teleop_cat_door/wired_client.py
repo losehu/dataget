@@ -14,7 +14,7 @@ import wifi_trace
 
 from control_timing import current_cycle, request_realtime
 from link_timing import WIRED_TIMING, timing as link_timing
-from wired_common import (ClockMap, MAX_CLOCK_UNCERTAINTY,
+from wired_common import (unpack_feedback, ClockMap, MAX_CLOCK_UNCERTAINTY, CLOCK_SAMPLE_TTL,
                           RAW_CLOCK, raw_time, clock_pair, finite_number, valid_age,
                           CLOCK_RECOVERY_PING_INTERVAL, CLOCK_STABLE_SAMPLES,
                           assert_wired, config, decode, encode, key_bytes,
@@ -23,6 +23,47 @@ from wired_common import (ClockMap, MAX_CLOCK_UNCERTAINTY,
 _instance = None
 _instance_lock = threading.Lock()
 _desktop_process = False
+
+# The kernel queued nothing: a full socket buffer or a full device queue.
+# Unlike ENETDOWN/ENETUNREACH these say nothing about the link itself.
+TRANSIENT_TX_ERRORS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS})
+TX_RETRY_STEP = .00025
+STOP_SEND_BUDGET = .010  # per STOP call; the watchdog repeats STOP itself
+
+
+class SendCongested(OSError):
+    """A datagram was refused for the whole retry budget and dropped.
+
+    Still an OSError, so a caller that does not handle congestion fails closed.
+    """
+
+
+def transmit(send, sock, budget, clock=time.monotonic, sleep=time.sleep):
+    """Send once, retrying identical bytes only while the kernel queued nothing.
+
+    Return the number of retries. Raise SendCongested after the budget, any
+    other OSError at once. The caller never resends the bytes afterwards.
+    """
+    start = clock()
+    retries = 0
+    while True:
+        try:
+            send()
+            return retries
+        except OSError as exc:
+            if exc.errno not in TRANSIENT_TX_ERRORS:
+                raise
+            left = budget - (clock() - start)
+            if left <= 0:
+                raise SendCongested(exc.errno, '发送拥塞（%s），%.1f ms 内重试 %d 次仍未发出'
+                                    % (errno.errorcode.get(exc.errno, exc.errno),
+                                       budget * 1000, retries)) from exc
+            retries += 1
+            step = min(left, TX_RETRY_STEP)
+            if exc.errno == errno.ENOBUFS or sock is None:
+                sleep(step)  # a device queue, not the socket buffer; select cannot see it
+            else:
+                select.select([], [sock], [], step)
 
 
 def use_motion_process():
@@ -40,8 +81,19 @@ def send_stop():
     sock = udp_socket(cfg)
     try:
         packet = encode({'type': 'STOP', 'request': uuid.uuid4().hex}, key_bytes(cfg))
+        peer = (cfg['peer_ip'], cfg['control_port'])
+        delivered, failure = 0, None
+        deadline = time.monotonic() + STOP_SEND_BUDGET
+        # One congested copy must not cancel the others. STOP is idempotent.
         for _ in range(3):
-            udp_send(sock, packet, (cfg['peer_ip'], cfg['control_port']), cfg)
+            try:
+                transmit(lambda: udp_send(sock, packet, peer, cfg), sock,
+                         max(0., deadline - time.monotonic()))
+                delivered += 1
+            except OSError as exc:
+                failure = exc
+        if not delivered:
+            raise failure
     finally:
         sock.close()
 
@@ -53,9 +105,13 @@ class LinkClock(ClockMap):
     Refresh the Cat conversion on each valid PONG and sample the ARM side
     locally at use time, including during an NTP frequency adjustment.
     """
-    def __init__(self, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
-        super().__init__(CLOCK_STABLE_SAMPLES, max_uncertainty)
+    def __init__(self, max_uncertainty=MAX_CLOCK_UNCERTAINTY, sample_ttl=CLOCK_SAMPLE_TTL):
+        super().__init__(CLOCK_STABLE_SAMPLES, max_uncertainty, sample_ttl)
         self._cat_delta = 0.0
+
+    @classmethod
+    def for_timing(cls, timing):
+        return cls(timing['clock_uncertainty'], timing.get('clock_sample_ttl', CLOCK_SAMPLE_TTL))
 
     def observe_pong(self, message, arrived_raw):
         t0, t1, t2 = message['raw_t0'], message['raw_t1'], message['raw_t2']
@@ -84,7 +140,7 @@ class FollowClockRecovery:
         self.token = token
         self.started_raw = raw_time()
         self.deadline = sent_at + timing['recovery_window']
-        self.clock = LinkClock(timing['clock_uncertainty'])
+        self.clock = LinkClock.for_timing(timing)
 
 
 # recovered: the Cat recorded this target from a later packet's history. It
@@ -195,6 +251,10 @@ class Link:
     timing = WIRED_TIMING
     follow_deadline = None
     stream = None
+    tx_retries = 0
+    tx_drops = 0
+    # First refused datagram of the current congestion. Any sent datagram clears it.
+    tx_congested_since = None
 
     def __init__(self):
         self.cfg = config()
@@ -216,7 +276,7 @@ class Link:
         # echoed timestamps identify a request without changing the wire.
         self.wifi_pings = collections.deque(maxlen=32)
         self.can_progress = {}
-        self.clock = LinkClock(self.timing['clock_uncertainty'])
+        self.clock = LinkClock.for_timing(self.timing)
         self.clock_recovery = None
         self.peer_seen = mp.get_context('spawn').Value('d', 0.0, lock=False)
         self.metadata = None
@@ -253,6 +313,7 @@ class Link:
                        **fields}
             if kind == 'HELLO' and (self.cfg or {}).get('connection_profile') == 'wifi':
                 message['wifi_order_v1'] = True
+                message['packed_feedback_v1'] = True
             sent, raw = clock_pair()
             message.update(clock_domain=RAW_CLOCK, sent=sent, raw_sent=raw)
             estimate = None
@@ -274,20 +335,21 @@ class Link:
             packet = encode(message, self.key)
             if timing is not None:
                 timing.mark('udp_encoded')
-            for attempt in range(2):
-                try:
-                    udp_send(self.sock, packet, self.peer, self.cfg)
-                except OSError as exc:
-                    if self.trace:
-                        self.trace.write(0, message, len(packet), exc.errno or errno.EIO)
-                    # No packet queued. Retry ENOBUFS once with identical bytes.
-                    if attempt or exc.errno != errno.ENOBUFS:
-                        raise
-                    self.tx_retries += 1
-                else:
-                    if self.trace:
-                        self.trace.write(0, message, len(packet))
-                    break
+            try:
+                retries = transmit(lambda: udp_send(self.sock, packet, self.peer, self.cfg),
+                                   self.sock, self.timing.get('tx_retry_budget', .001))
+            except OSError as exc:
+                if isinstance(exc, SendCongested):
+                    self.tx_drops += 1
+                    if self.tx_congested_since is None:
+                        self.tx_congested_since = time.monotonic()
+                if self.trace:
+                    self.trace.write(0, message, len(packet), exc.errno or errno.EIO)
+                raise
+            self.tx_retries += retries
+            self.tx_congested_since = None
+            if self.trace:
+                self.trace.write(0, message, len(packet))
             if kind == 'PING' and (self.cfg or {}).get('connection_profile') == 'wifi':
                 self.wifi_pings.append((message['boot'], message['operation'], sent, raw))
             if timing is not None:
@@ -342,8 +404,17 @@ class Link:
             cycle = current_cycle()
             if cycle is not None:
                 cycle.request(request)
-            sent, estimate = self.send('TARGET', request=request, target_seq=stream.seq,
-                                       clock_map=clock, **fields)
+            try:
+                sent, estimate = self.send('TARGET', request=request, target_seq=stream.seq,
+                                           clock_map=clock, **fields)
+            except SendCongested:
+                # Nothing left the host. The sequence gap looks like a lost
+                # datagram to the Cat. The next cycle sends a fresh target;
+                # this one is never resent. Continuous drops still meet the
+                # deadline of the last confirmed target.
+                if stream.deadline is None:
+                    stream.deadline = time.monotonic() + self.timing['miss_budget']
+                return None
             stream.pending[stream.seq] = _Outstanding(
                 request, sent, estimate['target_offset'], estimate['target_uncertainty']*1000,
                 bool(refresh_mode), fields.get('resume_token'))
@@ -367,7 +438,7 @@ class Link:
             if self.clock_recovery is not None and (not self.actor or self.actor[3].is_set()):
                 # A resume token is bound to the old claim. Require a completely
                 # fresh clock fit before granting the next operation.
-                self.clock = LinkClock(self.timing['clock_uncertainty'])
+                self.clock = LinkClock.for_timing(self.timing)
                 self.clock_recovery = None
         deadline = time.monotonic()+timeout
         while time.monotonic() < deadline:
@@ -381,7 +452,14 @@ class Link:
         return (not getattr(self, 'rx_failure', None) and self.metadata is not None
                 and self.clock.uncertainty <= self.timing['clock_uncertainty']
                 and now-self.peer_seen.value <= self.timing['peer_timeout'] and self.route_error is None
-                and now-self.route_checked <= .6)
+                and now-self.route_checked <= .6 and self.tx_stalled(now) is None)
+
+    def tx_stalled(self, now):
+        """Seconds without any datagram leaving the host, once past peer_timeout."""
+        since = self.tx_congested_since
+        if since is None or now - since <= self.timing['peer_timeout']:
+            return None
+        return now - since
 
     def monitor_route(self):
         # ip/udev subprocesses must not delay command ACKs or timestamped CAN RX.
@@ -421,7 +499,8 @@ class Link:
             try:
                 print(json.dumps(dict(event='follow_stopped_by_link', reason=reason,
                                       invalid_packets=getattr(self, 'invalid_packets', 0),
-                                      tx_retries=getattr(self, 'tx_retries', 0)), ensure_ascii=False), flush=True)
+                                      tx_retries=getattr(self, 'tx_retries', 0),
+                                      tx_drops=self.tx_drops), ensure_ascii=False), flush=True)
             except OSError:
                 pass  # logging must not terminate the ACK reader
 
@@ -473,8 +552,21 @@ class Link:
         if timing is not None:
             timing.mark('rpc_pending_registered')
         try:
-            sent_at, estimate = self.send(kind, request=request,
-                clock_map=recovery.clock if recovery is not None else None, **fields)
+            try:
+                sent_at, estimate = self.send(kind, request=request,
+                    clock_map=recovery.clock if recovery is not None else None, **fields)
+            except SendCongested as exc:
+                if timing is not None:
+                    timing.mark('rpc_send_congested')
+                # Same rule as a lost datagram: skip within the WiFi budget of
+                # the last confirmed target, never resend this command.
+                if self.follow_miss(kind, follow, recovery, 'send_congested'):
+                    return None
+                if not follow:
+                    raise
+                reason = '跟随指令发送拥塞：' + exc.strerror
+                self.stop_actor(reason)
+                raise RuntimeError(reason + '；停止并锁定本次跟随') from exc
             limit = self.timing['ack_wait']
             ack_wait = limit if recovery is None else min(limit, max(0.0, recovery.deadline-time.monotonic()))
             if deadline is not None:
@@ -603,7 +695,7 @@ class Link:
             offset, uncertainty = self.clock.estimate(now)
             if uncertainty <= self.timing['clock_uncertainty']:
                 limit = (self.timing['ack_wait'] if kind == 'ACK' and 'target_seq' not in message
-                         else WIRED_TIMING['peer_lease'])
+                         else self.timing['reply_age'])
                 if not valid_age(now, tx, -offset, uncertainty, limit,
                                  self.timing['clock_uncertainty']):
                     return False
@@ -677,6 +769,14 @@ class Link:
             self.stop_actor(self.error)
             raise
 
+    def _probe(self, kind, **fields):
+        """Periodic probes carry fresh times; the next one replaces a dropped
+        one. A congested probe is never resent. Other errors propagate."""
+        try:
+            self.send(kind, **fields)
+        except SendCongested:
+            pass
+
     def run(self):
         request_realtime('ack')
         trace = self.trace
@@ -694,21 +794,26 @@ class Link:
                     with self.lock:
                         if self.stream is not None and self.actor and not self.actor[3].is_set():
                             self.stream.check(self, now)
+                stalled = self.tx_stalled(now)
+                if stalled is not None and self.actor and not self.actor[3].is_set():
+                    # Each probe is dropped alone, but no datagram at all for
+                    # the peer timeout means the Cat's leases are expiring too.
+                    self.stop_actor('%.0f ms 内未能发出任何报文（发送持续拥塞）' % (stalled * 1000))
                 if now-hello_at >= .2 and (self.boot is None or now-self.peer_seen.value > self.timing['hello_after']):
-                    self.send('HELLO')
                     hello_at = now
+                    self._probe('HELLO')
                 ping_interval = CLOCK_RECOVERY_PING_INTERVAL if self.clock_recovery is not None else .05
                 if self.boot and now-ping_at >= ping_interval:
-                    self.send('PING')
                     ping_at = now
+                    self._probe('PING')
                 if (self.actor and self.healthy() and self.clock_recovery is None
                         and now-heartbeat_at >= .02):
                     with self.lock:
                         if self.actor and self.clock_recovery is None:
                             control, ui, armed, stop = self.actor[:4]
-                            self.send('HB', control_age=max(0, now-control.value),
-                                      ui_age=max(0, now-ui.value), stop=stop.is_set())
                             heartbeat_at = now
+                            self._probe('HB', control_age=max(0, now-control.value),
+                                        ui_age=max(0, now-ui.value), stop=stop.is_set())
                 ready, _, _ = select.select([self.sock], [], [], .001)
                 if not ready:
                     continue
@@ -727,6 +832,10 @@ class Link:
                         continue
                     try:
                         message = decode(packet, self.key)
+                        if message.get('type') == 'FRAMES' and 'packed' in message:
+                            if (self.metadata or {}).get('packed_feedback_v1') is not True:
+                                raise ValueError('Unnegotiated feedback format')
+                            message['frames'] = unpack_feedback(message['packed'])
                     except ValueError:
                         # Rejected datagrams must never renew the peer lease.
                         self.invalid_packets += 1
@@ -750,7 +859,7 @@ class Link:
                             self.remote_sequence = -1
                             self.wifi_pings.clear()
                             with self.lock:
-                                self.clock = LinkClock(self.timing['clock_uncertainty'])
+                                self.clock = LinkClock.for_timing(self.timing)
                                 self.clock_recovery = None
                         self.boot = message['boot']
                         self.metadata = message['metadata']
@@ -763,7 +872,7 @@ class Link:
                     if self.peer_seen.value and arrived-self.peer_seen.value > self.timing['peer_timeout']:
                         self.stop_actor('%.1f ms 未收到 LubanCat 报文' % ((arrived-self.peer_seen.value)*1000))
                         with self.lock:
-                            self.clock = LinkClock(self.timing['clock_uncertainty'])
+                            self.clock = LinkClock.for_timing(self.timing)
                             self.clock_recovery = None
                     advances = message['seq'] > self.remote_sequence
                     if advances:
@@ -803,7 +912,7 @@ class Link:
                             stamp = self.clock.local(remote_stamp)
                             frame = can.Message(arbitration_id=cid, data=bytes.fromhex(data),
                                                 is_extended_id=False, is_rx=True,
-                                                timestamp=time.time()-(time.monotonic()-stamp))
+                                                timestamp=stamp)
                             with self.lock:
                                 for receiver in tuple(self.receivers):
                                     try:

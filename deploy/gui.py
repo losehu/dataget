@@ -22,8 +22,8 @@ FONT = 'Noto Sans CJK SC'
 MODES = ('完整安装', '仅补齐手柄、实时内核和对时', '仅重新分配相机', '仅升级采集并添加链路')
 AP80 = '主机开热点 · 5 GHz / 80 MHz'
 WIRELESS = {'不添加 WiFi':'', '使用主机当前 WiFi':'lan', AP80:'ap',
-            '主机开热点 · 2.4 GHz 兼容':'ap',
-            '主机开热点 · 同卡并发':'concurrent'}
+            '主机开热点 · 2.4 GHz 兼容（易受干扰）':'ap',
+            '主机开热点 · 同卡并发（不建议长时间采集）':'concurrent'}
 LINKS = {'USB RNDIS':'usb_rndis', '千兆网线':'ethernet'}
 VIEWS = ('腕部相机','左上视角','右上视角')
 UNUSED_VIEW = '不使用此视角'
@@ -244,7 +244,7 @@ class Wizard:
         label(r,'无线方式',color=SUB,width=18).pack(side='left')
         dropdown=choice(r,mode,list(WIRELESS),32)
         dropdown.pack(side='left')
-        label(row(),'独立热点使用空闲网卡。80 MHz 使用 149 信道，归档上限 5 MB/s。\n不支持时可选 2.4 GHz。单卡并发需要驱动和信道支持。\n留空时自动选唯一网卡，按主机生成固定热点名，随机生成热点密码。',
+        label(row(),'独立热点使用空闲网卡。80 MHz 使用 149 信道，归档上限 5 MB/s。\n长时间采集请用独立 5 GHz 网卡；2.4 GHz 拥挤易丢包，同卡并发在主机扫描/漫游时会周期性卡顿。\n留空时自动选唯一网卡，按主机生成固定热点名，随机生成热点密码。',
               9,SUB,justify='left').pack(anchor='w')
         entries={}
         for k,title in [('wifi_arm','主机无线网卡'),('wifi_cat','Cat 无线网卡'),('wifi_ssid','自建热点名称'),('wifi_password','WiFi 密码')]:

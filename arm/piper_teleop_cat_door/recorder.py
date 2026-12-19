@@ -22,14 +22,17 @@ from camera_usb import require_usb3
 from base_quality import inspect_base
 from storage import require_storage
 from link_timing import timing as link_timing
+from action_alignment import alignment_limits
 
 # The acquisition cutoff is independent of the stricter training/export check.
 CONTROL_SAMPLE_MAX_AGE = .05
 CONTROL_SAMPLE_STARTUP = 2.0
+# A camera fault ends only the recording (QualityAbort), never teleoperation.
+CAMERA_PAIR_TIMEOUT_S = .2
 
 
 class QualityAbort(RuntimeError):
-    """Abort the episode only. Camera, control and storage failures remain fatal."""
+    """Abort the episode only. Independent control and storage failures remain fatal."""
 
 
 def mark_arm_drops(report, dropped):
@@ -131,7 +134,7 @@ class CameraPairer:
             skew = anchor['t']-other['t']
             if abs(skew) <= self.max_skew:
                 if not anchor['clock_valid'] or not other['clock_valid']:
-                    raise RuntimeError('相机配对帧全局时间戳无效')
+                    raise QualityAbort('相机配对帧全局时间戳无效')
                 self.last[a_name], self.last[b_name] = anchor['number'], other['number']
                 return anchor, other
             # A genuine missing/expired frame or clock drift must not shift all
@@ -179,7 +182,7 @@ class CameraPairer:
             stamps = [frame['t'] for frame in selected]
             if max(stamps)-min(stamps) <= self.max_skew:
                 if not all(frame['clock_valid'] for frame in selected):
-                    raise RuntimeError('相机组时间戳无效，禁止采集')
+                    raise QualityAbort('相机组时间戳无效，禁止采集')
                 for name, frame in zip(self.names, selected):
                     self.last[name] = frame['number']
                 return selected
@@ -321,7 +324,8 @@ class Episode:
         partial = root / (name + '.partial.hdf5')
         self.path = str(partial)
         cam_names = [c['name'] for c in self.cfg['cameras']]
-        pairer = CameraPairer(cam_names, self.started, self.cfg['fps'], self.cfg.get('max_camera_skew_ms', 25)/1000)
+        camera_skew_ms, action_limit_ms = alignment_limits(self.cfg)
+        pairer = CameraPairer(cam_names, self.started, self.cfg['fps'], camera_skew_ms/1000)
         last_anchor, last_other = None, None
         duplicates, largest_skew = 0, 0.0
         last_sync = time.monotonic()
@@ -352,7 +356,8 @@ class Episode:
             with h5py.File(partial, 'x') as f:
                 created = True
                 f.attrs['quality_checked'] = False
-                f.attrs['image_action_export_limit_ms'] = self.cfg.get('max_image_action_skew_ms', 20)
+                f.attrs['image_action_export_limit_ms'] = action_limit_ms
+                f.attrs['camera_pair_skew_limit_ms'] = camera_skew_ms
                 f.attrs['control_sample_age_limit_s'] = CONTROL_SAMPLE_MAX_AGE
                 f.attrs['control_sample_hard_age_s'] = hard_sample_age or CONTROL_SAMPLE_MAX_AGE
                 f.attrs.update({'schema': 'piper_teleop_v1', 'sim': False, 'compress': True,
@@ -398,13 +403,16 @@ class Episode:
                     if self.duration and time.monotonic() - self.started >= self.duration:
                         self.stop.set()
                         break
-                    require_usb3(self.cameras.latest(), self.cfg)  # Also recheck while recording.
+                    try:
+                        require_usb3(self.cameras.latest(), self.cfg)  # Also recheck while recording.
+                    except RuntimeError as error:
+                        raise QualityAbort(str(error)) from error
                     with self.cameras.lock:
                         buffered = {name: list(self.cameras.buffers[name]) for name in cam_names}
                     pair = pairer.take(buffered)
                     if pair is None:
-                        if time.monotonic()-last_pair_at > .2:
-                            raise RuntimeError('相机组连续 200 ms 无法按时间戳对齐')
+                        if time.monotonic()-last_pair_at > CAMERA_PAIR_TIMEOUT_S:
+                            raise QualityAbort('相机组连续 %d ms 无法按时间戳对齐' % round(CAMERA_PAIR_TIMEOUT_S*1000))
                         time.sleep(.001)
                         continue
                     anchor, other = pair[:2]
@@ -447,7 +455,13 @@ class Episode:
                     max_sample_age = max(max_sample_age, sample_age)
                     batch.append('timing/control_sample_age', sample_age, 'float64')
                     batch.append('timing/control_command_ack_lag', command_ack_lag, 'float64')
-                    batch.append('timestamp', self.frames / self.cfg['fps'], 'float64')
+                    if not self.frames:
+                        origin = anchor['t']
+                        f.attrs['timestamp_source'] = 'anchor_monotonic_relative'
+                    elif anchor['t'] <= previous_anchor:
+                        raise QualityAbort('图像时间戳未严格递增')
+                    previous_anchor = anchor['t']
+                    batch.append('timestamp', anchor['t'] - origin, 'float64')
                     batch.append('timing/anchor_monotonic', anchor['t'], 'float64')
                     batch.append('timing/control_monotonic', sample['t'], 'float64')
                     batch.append('timing/action_sent_monotonic', sample['t_send'], 'float64')
@@ -472,7 +486,7 @@ class Episode:
                             ok, jpeg = cv2.imencode('.jpg', cv2.cvtColor(frame['rgb'], cv2.COLOR_RGB2BGR),
                                                     [cv2.IMWRITE_JPEG_QUALITY, 95])
                             if not ok:
-                                raise RuntimeError('JPEG 编码失败')
+                                raise QualityAbort('JPEG 编码失败')
                         batch.image(name_, jpeg)
                         batch.append('timing/' + name_ + '/capture_monotonic', frame['t'], 'float64')
                         batch.append('timing/' + name_ + '/arrival_monotonic', frame['arrival_t'], 'float64')
@@ -635,6 +649,11 @@ class Episode:
 def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
     report = {'issues': [], 'warnings': [], 'cameras': {}, 'fatal_error': error}
     frame_interval_limit = 1.8 / cfg['fps']
+    try:
+        camera_limit_ms, action_limit_ms = alignment_limits(cfg)
+    except ValueError as invalid:
+        report['issues'].append(str(invalid))
+        camera_limit_ms = action_limit_ms = 0.  # Every row fails, never exports.
     with h5py.File(path) as f:
         if f.attrs.get('operator_discarded', False):
             report['operator_discarded'] = True
@@ -704,7 +723,7 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
         if n and all(k in f and len(f[k]) == n for k in keys):
             skew = np.ptp(np.stack([f[key][:] for key in keys]), axis=0)
             report['camera_pair_skew_ms'] = metrics(skew * 1000)
-            if np.any(skew > cfg.get('max_camera_skew_ms', 25) / 1000):
+            if np.any(skew > camera_limit_ms / 1000):
                 report['issues'].append('相机组对齐时间差超过设定阈值')
             ts = f[keys[0]][:]
             if n > 1:
@@ -718,7 +737,7 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
         if n and 'timing/anchor_monotonic' in f and 'timing/action_sent_monotonic' in f:
             delta = (f['timing/anchor_monotonic'][:] - f['timing/action_sent_monotonic'][:]) * 1000
             report['image_passive_sample_skew_ms' if f.attrs.get('diagnostic', False) else 'image_action_skew_ms'] = metrics(delta)
-            limit = cfg.get('max_image_action_skew_ms', 20)
+            limit = action_limit_ms
             report['image_action_export_limit_ms'] = limit
             invalid = ~np.isfinite(delta) | (delta < 0) | (delta > limit)
             if np.any(invalid):

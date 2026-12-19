@@ -1,4 +1,5 @@
 """Authenticated direct transport and small, independently testable safety rules."""
+import base64
 import hashlib
 import hmac
 import json
@@ -39,6 +40,32 @@ def key_bytes(cfg):
     if len(key) != 32:
         raise RuntimeError('Invalid link key')
     return key
+
+
+# Preserve every bus timestamp as a binary64 value. 36 rows fit within
+# a normal MTU including the authenticated JSON envelope and base64.
+FRAME_ROW = struct.Struct('!HB8sd')
+FRAME_BATCH = 36
+
+
+def pack_feedback(rows):
+    return base64.b64encode(b''.join(
+        FRAME_ROW.pack(cid, len(data)//2, bytes.fromhex(data), stamp)
+        for cid, data, stamp in rows)).decode('ascii')
+
+
+def unpack_feedback(payload):
+    if not isinstance(payload, str) or len(payload) > FRAME_BATCH * FRAME_ROW.size * 4 // 3:
+        raise ValueError('Invalid feedback size')
+    data = base64.b64decode(payload, validate=True)
+    if not data or len(data) % FRAME_ROW.size:
+        raise ValueError('Truncated feedback')
+    rows = []
+    for cid, length, raw, stamp in FRAME_ROW.iter_unpack(data):
+        if length > 8 or cid > 0x7ff or not math.isfinite(stamp):
+            raise ValueError('Invalid feedback')
+        rows.append([cid, raw[:length].hex(), stamp])
+    return rows
 
 
 def encode(message, key):
@@ -86,6 +113,7 @@ def can_socket(channel):
 
 def udp_socket(cfg, port=0):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
     sock.setsockopt(socket.IPPROTO_IP, 8, 1)  # Linux IP_PKTINFO.
     tos = 0xC0 if cfg.get('connection_profile') == 'wifi' else 0xB8
     sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, tos)
@@ -97,6 +125,7 @@ def udp_socket(cfg, port=0):
 def endpoint_socket(port):
     """One CAN owner, explicitly paired interfaces; ingress checked per datagram."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
     sock.setsockopt(socket.IPPROTO_IP, 8, 1)
     sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)
     sock.bind(('0.0.0.0', port))
@@ -124,10 +153,13 @@ def receive_endpoint(sock, profiles):
     raise ValueError('Packet not on an allowlisted direct transport')
 
 
-def udp_send(sock, data, address, cfg):
+def udp_send(sock, data, address, cfg, tos=None):
     info = struct.pack('=I4s4s', socket.if_nametoindex(cfg['interface']),
                        socket.inet_aton(cfg['local_ip']), bytes(4))
-    sock.sendmsg([data], [(socket.IPPROTO_IP, 8, info)], 0, address)
+    ancillary = [(socket.IPPROTO_IP, 8, info)]
+    if tos is not None:
+        ancillary.append((socket.IPPROTO_IP, socket.IP_TOS, struct.pack('=i', tos)))
+    sock.sendmsg([data], ancillary, 0, address)
 
 
 def udp_receive(sock, cfg):
@@ -206,6 +238,11 @@ def validate_frames(frames, *, gripper_limit=LEGACY_GRIPPER_LIMIT):
 
 MAX_CLOCK_UNCERTAINTY = .0025
 CLOCK_SAMPLE_TTL = 1.0
+# A longer TTL never loosens the command gate: each sample's bound still grows
+# by CLOCK_RELATIVE_DRIFT and the packet uncertainty stays capped by the
+# route's clock_uncertainty. Past the cap, drift and not TTL ends the sample.
+CLOCK_SAMPLE_TTL_MAX = 10.0
+CLOCK_MAX_SAMPLES = 128
 CLOCK_RELATIVE_DRIFT = .0015  # seconds per second, budgeted for both hosts
 CLOCK_MEASUREMENT_MARGIN = .0001
 CLOCK_FUTURE_MARGIN = .001
@@ -273,7 +310,11 @@ def mild_future_error(now, sent, offset, uncertainty, max_uncertainty=MAX_CLOCK_
 
 
 class ClockMap:
-    def __init__(self, stable_samples=1, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
+    def __init__(self, stable_samples=1, max_uncertainty=MAX_CLOCK_UNCERTAINTY,
+                 sample_ttl=CLOCK_SAMPLE_TTL):
+        if not finite_number(sample_ttl) or not 0 < sample_ttl <= CLOCK_SAMPLE_TTL_MAX:
+            raise ValueError('校时样本有效期无效')
+        self.sample_ttl = sample_ttl
         self.max_uncertainty = max_uncertainty
         self.samples = []
         self.stable_samples = stable_samples
@@ -292,8 +333,9 @@ class ClockMap:
             return
         if self.samples and t3 <= self.samples[-1][0]:
             return
-        self.samples = [x for x in self.samples if 0 <= t3-x[0] < CLOCK_SAMPLE_TTL]
+        self.samples = [x for x in self.samples if 0 <= t3-x[0] < self.sample_ttl]
         self.samples.append((t3, rtt, offset))
+        del self.samples[:-CLOCK_MAX_SAMPLES]
         candidates = self.samples
         if self.stable_samples > 1:
             candidates = [sample for sample in self.samples
@@ -303,18 +345,19 @@ class ClockMap:
             lower = max(sample[2] - self.bound(sample, t3) for sample in candidates)
             upper = min(sample[2] + self.bound(sample, t3) for sample in candidates)
             if lower > upper:
-                # Leave the previous estimate in place until it expires or a
-                # fresh, consistent group replaces it.
+                # Correct bounds always overlap. Disjoint ones mean the drift
+                # budget or a timestamp failed, so the published estimate is
+                # suspect too. Fail closed until a consistent group arrives.
+                self._sample = (0.0, float('inf'), 0.0)
                 return
         self._sample = min(candidates, key=lambda sample: (
             self.bound(sample, t3), -sample[0]))
         return True
 
-    @staticmethod
-    def bound(sample, now):
+    def bound(self, sample, now):
         arrival, rtt, _ = sample
         age = max(0, now - arrival)
-        if age >= CLOCK_SAMPLE_TTL:
+        if age >= self.sample_ttl:
             return float('inf')
         return rtt/2 + age*CLOCK_RELATIVE_DRIFT + CLOCK_MEASUREMENT_MARGIN
 

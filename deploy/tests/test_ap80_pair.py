@@ -90,6 +90,15 @@ class Pair80(unittest.TestCase):
                     CAPS.replace('VHT Capabilities',''), CAPS.replace('* AP','')):
             with self.assertRaises(RuntimeError):
                 ap80.preflight(ARM,self.uid,lambda *args:raw)
+        # Units written by the previous release are still ours and get upgraded in place.
+        legacy = ap80._legacy_unit(ARM['name'],ARM['mac'],self.uid)
+        self.assertIn('StartLimitBurst=4', legacy)
+        ap80.UNIT.write_text(legacy)
+        self.assertTrue(ap80.owned(ARM['name'],ARM['mac'],self.uid))
+        current = ap80.unit(ARM['name'],ARM['mac'],self.uid)
+        self.assertIn('StartLimitIntervalSec=0', current)
+        self.assertIn('Restart=always', current)
+        self.assertNotIn('StartLimitBurst', current)
         ap80.UNIT.write_text('unrelated')
         with self.assertRaises(RuntimeError):
             ap80.preflight(ARM,self.uid,self.command)

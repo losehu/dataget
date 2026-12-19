@@ -9,6 +9,7 @@ import threading
 import time
 
 import numpy as np
+from action_alignment import alignment_limits
 from camera_roles import camera_manifest
 from link_timing import timing as link_timing
 from local_capture import local_event
@@ -43,7 +44,7 @@ class Samples:
         self.pairing = None
         if profile == 'wifi' and not diagnostic and not self.local_can:
             cfg = cfg or {}
-            self.limit_s = cfg.get('max_image_action_skew_ms', 20) / 1000
+            self.limit_s = alignment_limits(cfg)[1] / 1000
             self.hard_age = link_timing(profile)['control_sample_hard_age']
             self.wait_s = min(PAIR_WAIT_S, 1. / cfg.get('fps', 30))
             self.pairing = dict(waited_frames=0, recovered_frames=0, timeouts=0, max_wait_ms=0.)

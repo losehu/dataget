@@ -188,27 +188,45 @@ class ControlTiming:
         self.writer.join(.3)
 
     def write(self):
-        try:
-            worker = self.path.with_suffix('.worker.json')
-            temporary = worker.with_suffix(f'.{self.tid}.tmp')
-            temporary.write_text(json.dumps(dict(pid=os.getpid(),tid=self.tid)),encoding='utf-8')
-            temporary.replace(worker)
-            while not self.stopped.is_set() or self.pending:
+        registered = False
+        retry = .2
+        while not self.stopped.is_set() or self.pending:
+            event_data = None
+            try:
+                if not registered:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    worker = self.path.with_suffix('.worker.json')
+                    temporary = worker.with_suffix(f'.{self.tid}.tmp')
+                    temporary.write_text(json.dumps(dict(pid=os.getpid(), tid=self.tid)), encoding='utf-8')
+                    temporary.replace(worker)
+                    registered = True
                 if not self.pending:
                     self.stopped.wait(.2)
                     continue
                 if self.path.exists() and self.path.stat().st_size >= 8 << 20:
                     self.path.replace(self.path.with_suffix('.jsonl.1'))
+                # Keep the event queued until close succeeds. The producer may
+                # evict it if the bounded buffer fills during a disk outage.
+                event_data = self.pending[0]
+                event, cycle, next_start, reason = event_data
+                report = cycle.report()
+                report.update(event=event, tid=self.tid, next_start_mono=next_start,
+                              interval_ms=(next_start-cycle.started)*1000,
+                              limit_ms=self.limit*1000, reason=reason)
                 with self.path.open('a', encoding='utf-8') as stream:
-                    while self.pending:
-                        try:
-                            event, cycle, next_start, reason = self.pending.popleft()
-                        except IndexError:
-                            break
-                        report = cycle.report()
-                        report.update(event=event, tid=self.tid, next_start_mono=next_start,
-                                      interval_ms=(next_start-cycle.started)*1000,
-                                      limit_ms=self.limit*1000, reason=reason)
-                        stream.write(json.dumps(report, ensure_ascii=False)+'\n')
-        except (OSError, ValueError) as error:
-            print('ARM control timing log: '+str(error), flush=True)
+                    stream.write(json.dumps(report, ensure_ascii=False)+'\n')
+                if self.pending and self.pending[0] is event_data:
+                    self.pending.popleft()
+                retry = .2
+            except ValueError as error:
+                # A malformed diagnostic event must not block later entries.
+                if self.pending and self.pending[0] is event_data:
+                    self.pending.popleft()
+                print('ARM invalid timing event: '+str(error), flush=True)
+            except OSError as error:
+                if self.stopped.is_set():
+                    return
+                registered = False
+                print('ARM control timing log: '+str(error), flush=True)
+                self.stopped.wait(retry)
+                retry = min(5., retry * 2)

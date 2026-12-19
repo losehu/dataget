@@ -360,6 +360,24 @@ class FollowIntegration(unittest.TestCase):
         self.assertIn('ArithmeticError', link.rx_failure)
         link.stop_actor.assert_called_once_with(link.rx_failure)
 
+    def test_negotiated_packed_feedback_keeps_monotonic_stamp(self):
+        def scenario():
+            yield from self.connect()
+            link = self.link
+            self.assertTrue(link.metadata['packed_feedback_v1'])
+            inbox = arm.queue.Queue()
+            link.receivers.add(inbox)
+            now = self.now + self.offset
+            data = cat.pack_feedback([[0x261, '11'*8, now-.003]])
+            msg = dict(type='FRAMES', seq=link.remote_sequence+1, boot=link.boot,
+                       tx_raw=now, packed=data)
+            self.rx.append(arm.encode(msg, link.key))
+            self.pump()
+            frame = inbox.get_nowait()
+            self.assertEqual(frame.arbitration_id, 0x261)
+            self.assertAlmostEqual(frame.timestamp, self.now-.003, places=5)
+        self.exercise(scenario)
+
     def test_feedback_fifo_drained_between_full_and_eviction(self):
         class Drained(arm.queue.Queue):
             def put_nowait(self, value):

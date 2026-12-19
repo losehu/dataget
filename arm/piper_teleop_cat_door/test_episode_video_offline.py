@@ -99,6 +99,41 @@ class VideoTest(unittest.TestCase):
             video.extract(src, unpacked)
         return src
 
+    def test_variable_capture_times_are_shared_by_video_and_parquet(self):
+        src = self.record(codec='hevc')
+        times = np.arange(COUNT)/FPS
+        times[5:] += .009
+        with h5py.File(src, 'r+') as f:
+            f['timing/cam0/capture_monotonic'][:] = 10 + times
+            f['timing/action_sent_monotonic'][:] = 10 + times
+        with patch.object(exporter, '_encode_hevc', side_effect=AssertionError('lossy re-encode')):
+            exporter.export(self.raw, self.out)
+        table = pq.read_table(next(self.out.rglob('*.parquet')))
+        np.testing.assert_allclose(table['timestamp'].to_numpy(), times, atol=1e-6)
+        with av.open(str(next(self.out.rglob('*.mp4')))) as video_file:
+            actual = [float(frame.pts * frame.time_base) for frame in video_file.decode(video=0)]
+        np.testing.assert_allclose(actual, times, atol=1e-6)
+        def packets(path):
+            with av.open(path) as media:
+                return [bytes(p) for p in media.demux(video=0) if p.size]
+        self.assertEqual(packets(io.BytesIO(self.hevc)), packets(str(next(self.out.rglob('*.mp4')))))
+
+    def test_variable_jpeg_and_invalid_capture_grid(self):
+        src = self.record(jpeg=True)
+        times = np.arange(COUNT)/FPS
+        times[6:] += .01
+        with h5py.File(src, 'r+') as f:
+            f['timing/cam0/capture_monotonic'][:] = 10 + times
+            f['timing/action_sent_monotonic'][:] = 10 + times
+        exporter.export(self.raw, self.out)
+        with av.open(str(next(self.out.rglob('*.mp4')))) as media:
+            actual = [float(frame.pts * frame.time_base) for frame in media.decode(video=0)]
+        np.testing.assert_allclose(actual, times, atol=1e-6)
+        with h5py.File(src, 'r+') as f:
+            f['timing/cam0/capture_monotonic'][1] = 10.
+            with self.assertRaises(ValueError):
+                exporter.capture_grid(f, 'cam0', COUNT)
+
     def test_hevc_extraction_and_export_are_exact(self):
         excluded = self.record(2, jpeg=True)
         with h5py.File(excluded, 'r+') as f:
