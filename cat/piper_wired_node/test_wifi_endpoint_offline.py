@@ -75,6 +75,29 @@ class EndpointTests(unittest.TestCase):
         self.assertTrue(self.command('wifi', .01, resume_token=ack['resume_token'])['ok'])
         self.send.assert_called_once()
 
+    def test_wifi_hb_deducts_transit_and_never_advances_target(self):
+        msg = dict(self.message, raw_sent=999.96, control_age=.01, ui_age=.02)
+        self.state.target_until.value = 100.11
+        node.renew_wifi_heartbeat(self.state, self.recovery, msg, WIFI_TIMING)
+        self.assertAlmostEqual(self.state.peer_until.value, 100.259)
+        self.assertAlmostEqual(self.state.control_until.value, 100.299)
+        self.assertAlmostEqual(self.state.ui_until.value, 100.739)
+        self.assertEqual(self.state.target_until.value, 100.11)
+
+    def test_wifi_hb_cannot_revive_latch_expired_lease_or_accept_old_stamp(self):
+        msg = dict(self.message, raw_sent=999.999, control_age=0., ui_age=0.)
+        with patch.object(node, 'renew_lease') as renew:
+            for name in ('peer_until','control_until','ui_until','target_until'):
+                deadline = getattr(self.state, name)
+                deadline.value = 99.999
+                node.renew_wifi_heartbeat(self.state, self.recovery, msg, WIFI_TIMING)
+                deadline.value = 100.4
+            for sent in (999.939, 1000.01):
+                node.renew_wifi_heartbeat(self.state, self.recovery, dict(msg, raw_sent=sent), WIFI_TIMING)
+            self.state.latched.value = True
+            node.renew_wifi_heartbeat(self.state, self.recovery, msg, WIFI_TIMING)
+            renew.assert_not_called()
+
     def test_lease_limits_and_local_guard(self):
         for timing, expected in ((WIRED_TIMING, (.12, .19, .58)), (WIFI_TIMING, (.3, .34, .78))):
             node.renew_lease(self.state, self.recovery, 100., dict(control_age=.01, ui_age=.02), timing)

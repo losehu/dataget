@@ -212,6 +212,9 @@ class Link:
         self.sequence = 0
         self.remote_sequence = -1
         self.feedback_seq = {}
+        # PING and PONG are owned by the same network thread. The two
+        # echoed timestamps identify a request without changing the wire.
+        self.wifi_pings = collections.deque(maxlen=32)
         self.can_progress = {}
         self.clock = LinkClock(self.timing['clock_uncertainty'])
         self.clock_recovery = None
@@ -285,6 +288,8 @@ class Link:
                     if self.trace:
                         self.trace.write(0, message, len(packet))
                     break
+            if kind == 'PING' and (self.cfg or {}).get('connection_profile') == 'wifi':
+                self.wifi_pings.append((message['boot'], message['operation'], sent, raw))
             if timing is not None:
                 timing.mark('udp_sent')
             return sent, estimate
@@ -544,15 +549,44 @@ class Link:
             self.actor = None
             raise
 
+    def _match_wifi_pong(self, message, arrived):
+        # A high reply sequence alone is not proof of recent link progress.
+        # Check the full trip against ClockMap's 100 ms sample limit, before
+        # any sequence or watchdog update. No remote offset is needed here.
+        if message.get('clock_domain') != RAW_CLOCK:
+            return False
+        t0, t2 = message.get('t0'), message.get('t2')
+        start, rx, tx = (message.get(k) for k in ('raw_t0', 'raw_t1', 'raw_t2'))
+        if not all(map(finite_number, (t0, t2, start, rx, tx))):
+            return False
+        elapsed = raw_time() - start
+        if not (0 <= arrived - t0 <= .100 and 0 <= tx - rx <= elapsed <= .100):
+            return False
+        recovery = self.clock_recovery
+        if recovery is not None and start < recovery.started_raw:
+            return False
+        key = (self.boot, self.operation, t0, start)
+        try:
+            index = self.wifi_pings.index(key)
+        except ValueError:
+            return False
+        # A reply to any older probe is obsolete even if the peer assigned
+        # it a higher reply number. Never count a probe twice.
+        for _ in range(index + 1):
+            self.wifi_pings.popleft()
+        return True
+
     def _accept_reply(self, message, arrived):
         # Authenticate and verify the sender and boot before calling this.
         # Only global forward progress may refresh the independent watchdog.
         seq, kind = message.get('seq'), message['type']
         if type(seq) is not int or seq < 1:
             return False
-        if self.cfg.get('connection_profile') != 'wifi' or not (
-                self.metadata and self.metadata.get('wifi_order_v1') is True):
+        if self.cfg.get('connection_profile') != 'wifi':
             return seq > self.remote_sequence
+        if not (self.metadata and self.metadata.get('wifi_order_v1') is True):
+            return seq > self.remote_sequence and (
+                kind != 'PONG' or self._match_wifi_pong(message, arrived))
         tx = message.get('tx_raw')
         if not finite_number(tx):
             return False
@@ -601,6 +635,8 @@ class Link:
             return True
         if kind in ('STATUS', 'PONG'):
             if seq <= self.feedback_seq.get(kind, -1):
+                return False
+            if kind == 'PONG' and not self._match_wifi_pong(message, arrived):
                 return False
             self.feedback_seq[kind] = seq
             return True
@@ -712,6 +748,7 @@ class Link:
                             self.stop_actor('LubanCat 已重启，停止保护')
                         if self.boot != message['boot']:
                             self.remote_sequence = -1
+                            self.wifi_pings.clear()
                             with self.lock:
                                 self.clock = LinkClock(self.timing['clock_uncertainty'])
                                 self.clock_recovery = None

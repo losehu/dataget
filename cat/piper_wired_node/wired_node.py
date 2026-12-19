@@ -307,6 +307,21 @@ def renew_lease(state, recovery, at, message, timing=WIRED_TIMING):
     state.ui_until.value = at+max(0, timing['ui_lease']-ages[1])
 
 
+def renew_wifi_heartbeat(state, recovery, message, timing):
+    # Check the old deadlines and publish the new ones under the same lock
+    # as the independent guard. A late HB must never revive an expired lease.
+    with state.lock:
+        at = time.monotonic()
+        if state.latched.value or guard_reason(state, at):
+            return
+        age = age_inputs(message, at)
+        if not valid_age(*age, timing['command_age'], timing['clock_uncertainty']):
+            return
+        now_raw, sent_raw, offset, uncertainty = age
+        transit = max(0., now_raw - (sent_raw + offset) + uncertainty)
+        renew_lease(state, recovery, at - transit, message, timing)
+
+
 def guard_reason(state, now, parent_alive=True):
     if not state.armed.value:
         return None
@@ -523,7 +538,7 @@ def main():
     operation = None
     used_operations = set()
     last_traced_stop = None
-    client_seq = motion_seq = -1
+    client_seq = motion_seq = heartbeat_seq = ping_seq = stop_seq = -1
     wifi_order = False
     sequence = 0
     pending = []
@@ -762,7 +777,7 @@ def main():
                                     except (OSError, RuntimeError, ValueError):
                                         continue
                                 link = route_timing(arrived_cfg)
-                                client_seq = motion_seq = -1
+                                client_seq = motion_seq = heartbeat_seq = ping_seq = stop_seq = -1
                                 wifi_order = (arrived_cfg.get('connection_profile') == 'wifi'
                                               and domain == RAW_CLOCK
                                               and message.get('wifi_order_v1') is True)
@@ -791,27 +806,44 @@ def main():
                             if log_rx:
                                 log_rx.write(1, message, result=-3)
                             continue
-                        # Heartbeats and clock probes must not supersede motion.
-                        # All motion types share ONE fence. An older HB never
-                        # renews a lease. Independent STOP is handled above.
+                        # WiFi uses one wire counter, but each stream compares
+                        # against its own progress. CLAIM/CMD/TARGET must never
+                        # overtake each other. STOP above remains unconditional.
                         seq = message.get('seq')
                         motion = kind in ('CMD', 'TARGET', 'CLAIM')
                         stopping = kind == 'HB' and message.get('stop') is True
-                        if (type(seq) is not int or seq < 1 or
-                                seq <= (motion_seq if wifi_order and (motion or stopping) else client_seq)):
+                        floor = client_seq
+                        if wifi_order:
+                            if motion:
+                                floor = motion_seq
+                            elif kind == 'HB':
+                                floor = stop_seq if stopping else heartbeat_seq
+                            elif kind == 'PING':
+                                floor = ping_seq
+                        if type(seq) is not int or seq < 1 or seq <= floor:
                             if log_rx:
                                 log_rx.write(1, message, result=-2)
                             continue
-                        if kind == 'TARGET' and (operation is None or operation != message.get('operation')
-                                                 or subscriber_clock != RAW_CLOCK
-                                                 or arrived_cfg.get('connection_profile') != 'wifi'):
+                        if ((kind == 'TARGET' and (operation is None or operation != message.get('operation')
+                                                  or subscriber_clock != RAW_CLOCK
+                                                  or arrived_cfg.get('connection_profile') != 'wifi'))
+                                or (wifi_order and kind == 'HB' and operation != message.get('operation'))):
                             if log_rx:
                                 log_rx.write(1, message, result=-3)
                             continue
                         reordered = seq <= client_seq
                         client_seq = max(client_seq, seq)
-                        if motion or stopping:
+                        if motion:
                             motion_seq = seq
+                        elif stopping:
+                            # A later target cannot suppress a still-valid stop.
+                            # Do not move the motion fence backwards either.
+                            stop_seq = seq
+                            motion_seq = max(motion_seq, seq)
+                        elif kind == 'HB':
+                            heartbeat_seq = seq
+                        elif kind == 'PING':
+                            ping_seq = seq
                         if log_rx:
                             log_rx.write(1, message, result=1 if reordered else 0)
                         if message.get('clock_domain') != subscriber_clock:
@@ -832,6 +864,8 @@ def main():
                                     raise ValueError('Follower is already owned by a running operation')
                                 operation = message['operation']
                                 used_operations.add(operation)
+                                heartbeat_seq = max(heartbeat_seq, seq)
+                                stop_seq = max(stop_seq, seq)
                                 state.armed.value = False
                                 state.stop_reason.value = b''
                                 state.latched.value = False
@@ -844,6 +878,9 @@ def main():
                             emit('ACK', request=message['request'], ok=True)
                         elif kind == 'HB':
                             if operation != message.get('operation'):
+                                continue
+                            if wifi_order and not message.get('stop'):
+                                renew_wifi_heartbeat(state, clock_recovery, message, link)
                                 continue
                             at = time.monotonic()
                             if not valid_age(*age_inputs(message, at), link['command_age'],

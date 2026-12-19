@@ -175,6 +175,145 @@ class FollowIntegration(unittest.TestCase):
             self.assertEqual(before, link.peer_seen.value)
         self.exercise(scenario)
 
+    def test_continuous_targets_cannot_starve_heartbeats_or_clock_probes(self):
+        def scenario():
+            yield from self.connect()
+            start = self.now
+            self.tx.clear()
+            pongs = 0
+            for n in range(1, 157):
+                self.now = start + n/120
+                if n % 3 == 0:
+                    self.link.send('HB', control_age=0., ui_age=0., stop=False)
+                if n % 6 == 0:
+                    self.link.send('PING')
+                self.link.submit_target(target(n, False))
+                # Deliver the newer motion first, then PING, then HB.
+                self.tx.reverse()
+                self.now += .0005
+                yield
+                pongs += sum(arm.decode(p, self.link.key)['type'] == 'PONG' for p in self.rx)
+                self.now += .0005
+                self.pump()
+                self.tx.clear()  # use the schedule above instead of pump's periodic probes
+                self.assertEqual([r.seq for r in self.link.drain_targets()], [n])
+            self.assertEqual(pongs, 26)
+            self.assertEqual(len(self.writes), 156)
+            self.assertFalse(self.stop.is_set())
+        self.exercise(scenario)
+
+    def test_hb_and_ping_duplicates_and_stale_session_do_not_renew(self):
+        def scenario():
+            yield from self.connect()
+            link = self.link
+            self.tx.clear()
+            with patch.object(cat, 'renew_lease', wraps=cat.renew_lease) as renew:
+                for _ in range(2):
+                    link.send('HB', control_age=0., ui_age=0., stop=False)
+                    link.send('PING')
+                    self.now += .001
+                newest = list(self.tx)[-2:]
+                self.tx.reverse()
+                self.tx.extend(newest)
+                yield
+                self.assertEqual(renew.call_count, 1)
+                self.assertEqual(sum(arm.decode(p, link.key)['type'] == 'PONG' for p in self.rx), 1)
+                other = dict(arm.decode(newest[0], link.key), seq=99999, operation='previous')
+                self.tx.append(arm.encode(other, link.key))
+                link.send('HB', control_age=0., ui_age=0., stop=False)
+                yield
+                self.assertEqual(renew.call_count, 2)
+        self.exercise(scenario)
+
+    def test_valid_stop_heartbeat_overtaken_by_target_cancels_pending_motion(self):
+        def scenario():
+            yield from self.connect()
+            self.tx.clear()
+            self.link.send('HB', control_age=0., ui_age=0., stop=True)
+            self.link.submit_target(target(1, False))
+            self.tx.reverse()
+            yield
+            self.assertEqual(self.writes, [])
+            self.assertEqual(self.records, [])
+            self.now += .025
+            yield
+            self.pump()
+            self.assertTrue(self.stop.is_set())
+        self.exercise(scenario)
+
+    def test_wifi_only_matches_live_clock_requests_once_before_peer_progress(self):
+        def scenario():
+            yield from self.connect()
+            l = self.link
+            self.tx.clear()
+            self.now += .001
+            l.send('PING')
+            self.now += .001
+            yield
+            pong, = [m for m in (arm.decode(p, l.key) for p in self.rx) if m['type']=='PONG']
+            self.rx.clear()
+            before = l.peer_seen.value
+            self.now += .001
+            for override in (dict(t0=pong['t0']-.01), dict(raw_t0=pong['raw_t0']-.01),
+                             dict(raw_t1=pong['raw_t2']+.01), dict(clock_domain='wrong')):
+                self.rx.append(arm.encode(dict(pong, **override), l.key))
+            self.pump()
+            self.assertEqual(l.peer_seen.value, before)
+            self.rx.append(arm.encode(pong, l.key))
+            self.pump()
+            self.assertEqual(l.peer_seen.value, self.now)
+            self.now += .002
+            self.rx.append(arm.encode(dict(pong, seq=pong['seq']+1), l.key))
+            self.pump()
+            self.assertLess(l.peer_seen.value, self.now)
+        self.exercise(scenario)
+
+    def test_superseded_probe_and_pre_resync_probe_never_count_as_progress(self):
+        def scenario():
+            yield from self.connect()
+            link = self.link
+            self.tx.clear()
+            for _ in range(2):
+                self.now += .001
+                link.send('PING')
+            yield
+            old, new = [m for m in (arm.decode(p, link.key) for p in self.rx) if m['type']=='PONG']
+            self.rx.clear()
+            self.assertTrue(link._accept_reply(new, self.now))
+            self.assertFalse(link._accept_reply(dict(old, seq=new['seq']+1), self.now))
+            self.now += .001
+            link.send('PING')
+            yield
+            probe, = [m for m in (arm.decode(p, link.key) for p in self.rx) if m['type']=='PONG']
+            self.now += .001
+            link.clock_recovery = arm.FollowClockRecovery('test', self.now, link.timing)
+            self.assertFalse(link._accept_reply(probe, self.now))
+        self.exercise(scenario)
+
+    def test_wifi_late_or_previous_operation_pong_never_renews_watchdog(self):
+        def scenario():
+            yield from self.connect()
+            link = self.link
+            self.tx.clear()
+            self.now += .001
+            link.send('PING')
+            self.now += .0005
+            yield
+            packet, = [p for p in self.rx if arm.decode(p, link.key)['type']=='PONG']
+            self.rx.clear()
+            before = (link.peer_seen.value, link.remote_sequence, link.clock._sample, len(link.rtts))
+            op = link.operation
+            link.operation = 'next'
+            # Check the receive gate directly during the synthetic handover.
+            self.assertFalse(link._accept_reply(arm.decode(packet, link.key), self.now))
+            link.operation = op
+            self.now += .16
+            self.rx.append(packet)
+            self.pump()
+            self.assertEqual((link.peer_seen.value, link.remote_sequence, link.clock._sample,
+                              len(link.rtts)), before)
+        self.exercise(scenario)
+
     def test_wifi_probe_overtakes_command_but_older_motion_never_replays(self):
         def scenario():
             yield from self.connect()
