@@ -1,4 +1,5 @@
 """Run in the collection venv. Set PIPER_TEST_TK=1 for the real Tk dialog."""
+import gc
 import json
 import os
 from pathlib import Path
@@ -84,7 +85,10 @@ class ViewTests(unittest.TestCase):
         import numpy as np
         from camera_preview import CameraPane
         root = tk.Tk()
+        # Finalize Tk cycles on the owning thread before later threaded tests.
+        self.addCleanup(gc.collect)
         self.addCleanup(root.destroy)
+        self.addCleanup(root.update_idletasks)
         pane = CameraPane(root, camera(2))
         pane.pack()
         root.update()
@@ -123,7 +127,10 @@ class ViewTests(unittest.TestCase):
         from camera_preview import CameraPane
         root = tk.Tk()
         root.withdraw()
+        # Finalize Tk cycles on the owning thread before later threaded tests.
+        self.addCleanup(gc.collect)
         self.addCleanup(root.destroy)
+        self.addCleanup(root.update_idletasks)
         images = self.stream.latest()
         for frame in images.values():
             frame['rgb'] = np.zeros((32, 16, 3), dtype=np.uint8)

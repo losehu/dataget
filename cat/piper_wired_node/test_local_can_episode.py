@@ -110,7 +110,8 @@ class LocalCanEpisode(unittest.TestCase):
             if fault == 'old_action' and i in (5, 6, 7):
                 continue
             data, action = command(i, kind)
-            feed.send(sent, kind, data)
+            if fault != 'three_lost' or i not in (5, 6, 7):
+                feed.send(sent, kind, data)
             payloads.append(data.ljust(56, b'\0'))
             if fault == 'missing_arm' and i == 7:
                 continue
@@ -122,6 +123,8 @@ class LocalCanEpisode(unittest.TestCase):
                 action[0] += .1
             age = .339 if fault == 'old_base' and i == 7 else .01
             rows.append(dict(t=t, t_send=sent + .004, cat_sent=key,
+                             target_backfilled=((fault == 'history' and i == 7) or
+                                                (fault == 'three_lost' and i in (5, 6, 7))),
                              action=action, state=np.full(7, -2.), state_times=np.full(4, t),
                              leader=np.full(7, i), leader_times=np.full(4, t-.001),
                              leader_raw=np.full(7, -i), leader_hold=i == 3,
@@ -131,12 +134,13 @@ class LocalCanEpisode(unittest.TestCase):
         # Only the original Cat timestamp can recover the right metadata.
         for i in range(3):
             anchor = ep.started + .012 + (3 + 4*i) / 120. + .003
-            for frames in cameras.buffers.values():
-                frames.append(dict(t=anchor, arrival_t=anchor+.01, number=i, clock_valid=True,
+            for name, frames in cameras.buffers.items():
+                delta = -.006 if name == 'cam1' and fault in ('earlier_view', 'late_view') else 0
+                frames.append(dict(t=anchor + delta, arrival_t=anchor+.01, number=i, clock_valid=True,
                                    device_ms=anchor*1000, domain='synthetic', jpeg=b'offline'))
         ctrl.add(rows[0])
         late = deque()
-        if fault == 'late_local':
+        if fault in ('late_local', 'late_view'):
             # Deliver the final two cycles only after the image was written.
             for _ in range(10):
                 late.appendleft(feed.packets.pop())
@@ -171,6 +175,34 @@ class LocalCanEpisode(unittest.TestCase):
         ctrl.request_stop.assert_not_called()
         self.rows, self.feedback, self.stamps, self.payloads = rows, np.array(feedback), stamps, payloads
         return ep
+
+    def test_reject_mixed_version_history_and_choose_before_all_views(self):
+        ep = self.record(fault='history')
+        self.assertTrue(ep.quality_only)
+        self.assertIn('历史补发', ep.error)
+        ep = self.record(fault='earlier_view')
+        self.assertEqual(ep.quality['issues'], [])
+        self.assertAlmostEqual(ep.quality['view_action_skew_ms']['cam1']['max'], 5.33333, places=3)
+        with h5py.File(ep.path) as f:
+            np.testing.assert_array_equal(f['leader/qpos'][:][:, 0], [2, 6, 10])
+
+    def test_late_arrivals_cannot_reselect_action_after_first_view(self):
+        ep = self.record(fault='late_view')
+        self.assertEqual(ep.quality['issues'], [])
+        with h5py.File(ep.path) as f:
+            np.testing.assert_array_equal(f['leader/qpos'][:][:, 0], [2, 6, 10])
+            self.assertTrue(np.all(f['timing/action_sent_monotonic'][:] <=
+                                   f['timing/cam1/capture_monotonic'][:]))
+
+    def test_three_lost_targets_expose_real_gap_even_with_intent_history(self):
+        ep = self.record(fault='three_lost')
+        self.assertEqual(ep.quality['target_backfilled_samples'], 3)
+        self.assertEqual(ep.quality['target_backfilled_frames'], 0)
+        self.assertTrue(any('图像-动作' in s for s in ep.quality['issues']))
+        with h5py.File(ep.path) as f:
+            self.assertEqual(len(f['local_can/commands/monotonic']), 10)
+            self.assertAlmostEqual(f['timing/control_sample_age'][1], .028)
+            np.testing.assert_array_equal(f['leader/qpos'][:][:, 0], [3, 4, 11])
 
     def test_direct_base_uses_actual_can_time_even_on_late_realign(self):
         for stream in (False, True):

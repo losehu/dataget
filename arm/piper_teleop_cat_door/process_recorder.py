@@ -55,7 +55,8 @@ def writer_process(cfg, task, incoming, status, initial, counters, history,
 
         def sample_before(self, stamp):
             with lock:
-                samples = [sample for sample in self.history if sample['t_send'] <= stamp]
+                samples = [sample for sample in self.history if sample['t_send'] <= stamp
+                           and not sample.get('target_backfilled')]
             if not samples:
                 raise RuntimeError('保存进程缺少图像之前的真实控制样本')
             return samples[-1]

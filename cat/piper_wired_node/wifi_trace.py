@@ -1,7 +1,8 @@
-"""Bounded WiFi timing metadata. No credentials, control payloads or lease updates."""
+"""Bounded link timing metadata. No credentials, control payloads or lease updates."""
 import fcntl
 import hashlib
 import itertools
+import json
 import mmap
 import os
 from pathlib import Path
@@ -57,7 +58,12 @@ def attach(sock, role, enabled):
     if not enabled or not isinstance(sock, socket.socket):
         return None
     try:
-        return Trace(sock, role)
+        trace = Trace(sock, role)
+        try:
+            trace.notifier = _start_writer(role)
+        except Exception as exc:
+            print('自动停机快照不可用', type(exc).__name__, flush=True)
+        return trace
     except Exception as exc:
         try:
             print('WiFi 时序诊断不可用', type(exc).__name__, flush=True)
@@ -70,6 +76,7 @@ class Trace:
     def __init__(self, sock, role, *, directory=None, capacity=CAPACITY):
         if role not in ('host', 'cat'):
             raise ValueError('Invalid endpoint')
+        self.notifier = None
         self.socket = sock
         self.buf = _allocate(directory or trace_dir(), role, capacity)
         self.capacity = capacity
@@ -142,11 +149,27 @@ class Trace:
             pass
 
     def close(self):
+        if self.notifier is not None:
+            notify(self.notifier, 'close', time.monotonic())
+            self.notifier.close()
+            self.notifier = None
         self.buf.close()
 
 
 def read_trace(path):
     """Return a consistent snapshot of the latest rows, oldest first."""
+    if str(path).endswith('.json.gz'):
+        import gzip
+        with gzip.open(path, 'rt') as f:
+            report = json.load(f)
+        if report.get('version') != 1:
+            raise ValueError('Unknown capture format')
+        for n, session, seq, mono, wall, kernel, count, size, result, d, k in report['rows']:
+            yield dict(n=n, session=session, seq=seq, mono_ns=mono, wall_ns=wall,
+                       kernel_ns=kernel, drops=count if d == 1 else -1,
+                       outq_bytes=count if d == 0 else -1, size=size, result=result,
+                       direction=report['directions'][d], kind=report['kinds'][k])
+        return
     with open(path, 'rb') as f:
         header = f.read(HEADER.size)
         if len(header) != HEADER.size:
@@ -167,3 +190,111 @@ def read_trace(path):
                    kernel_ns=kernel, drops=drops if direction == 1 else -1,
                    outq_bytes=drops if direction == 0 else -1, size=length, result=result,
                    direction=DIRECTIONS[direction], kind=KINDS[kind])
+
+
+# A separate, low-priority process owns compression and all diagnostic files.
+# The safety processes only post a best-effort, nonblocking local datagram.
+def notify(channel, event, at, **values):
+    if channel is None:
+        return
+    try:
+        body = json.dumps(dict(event=event, mono_ns=int(at*1e9), **values),
+                          allow_nan=False, separators=(',', ':')).encode()
+        if len(body) <= 2048:
+            channel.send(body, socket.MSG_DONTWAIT)
+    except Exception:
+        pass
+
+
+def _start_writer(role):
+    import subprocess
+    import sys
+    sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    with receiver, open(trace_dir() / (role+'.bin'), 'rb') as ring:
+        sender.setblocking(False)
+        args = [sys.executable, '-B', str(Path(__file__).resolve()), role,
+                str(receiver.fileno()), str(ring.fileno()), str(os.getpid())]
+        child = subprocess.Popen(args, pass_fds=(receiver.fileno(), ring.fileno()),
+                                 stdin=subprocess.DEVNULL, start_new_session=True)
+    # Reap even if the operator closes and reopens the window during capture.
+    import threading
+    threading.Thread(target=child.wait, name='trace-reaper', daemon=True).start()
+    return sender
+
+
+WINDOW_NS = 10_000_000_000
+MAX_REPORTS = 8
+
+
+def _save(folder, role, ring, events, final):
+    import gzip
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError('unsafe incident directory')
+    start = min(e['mono_ns'] for e in events) - WINDOW_NS
+    end = max(e['mono_ns'] for e in events) + WINDOW_NS
+    magic, count, size = HEADER.unpack_from(ring)
+    if magic != MAGIC or size != ROW.size or not 0 < count <= CAPACITY:
+        raise ValueError('invalid trace')
+    # Same consistency guards as read_trace. Do not pin the producer's mmap.
+    rows = [r[:-1] for i, r in enumerate(ROW.iter_unpack(ring[HEADER.size:]))
+            if r[0] and r[0] == r[-1] and (r[0]-1) % count == i and start <= r[3] <= end]
+    rows.sort()
+    name = folder / ('%s-%d-%d.json.gz' % (role, os.getpid(), events[0]['mono_ns']))
+    fd, temp = tempfile.mkstemp(dir=folder)
+    try:
+        with os.fdopen(fd, 'wb') as dest, gzip.GzipFile(fileobj=dest, mode='wb', compresslevel=1) as gz:
+            data = dict(version=1, role=role, final=final, events=events, start_ns=start, end_ns=end,
+                        saved_ns=time.monotonic_ns(), directions=DIRECTIONS, kinds=KINDS,
+                        fields='n session seq mono_ns wall_ns kernel_ns drops_or_outq size result direction kind'.split(),
+                        rows=rows)
+            gz.write(json.dumps(data, separators=(',', ':')).encode())
+        os.replace(temp, name)
+        paths = sorted(folder.glob(role+'-*.json.gz'), key=lambda p: p.stat().st_mtime_ns)
+        for old in paths[:-MAX_REPORTS]:
+            old.unlink(missing_ok=True)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def _writer(role, receiver, ring, parent, folder):
+    # Save immediately in case of restart, then replace after the post-roll.
+    # An overlapping stop joins the same bounded capture.
+    receiver.settimeout(.25)
+    events = []
+    def save(final):
+        try:
+            _save(folder, role, ring, events, final)
+        except Exception as error:
+            print('保存停机时序失败', type(error).__name__, flush=True)
+    while True:
+        try:
+            event = json.loads(receiver.recv(2048))
+        except socket.timeout:
+            event = None
+        if event and event['event'] != 'close':
+            if len(events) < 32:
+                events.append(event)
+                if len(events) == 1:
+                    save(False)
+        closing = (event and event['event'] == 'close') or os.getppid() != parent
+        due = events and time.monotonic_ns() >= max(e['mono_ns'] for e in events) + WINDOW_NS
+        if events and (closing or due):
+            save(bool(due))
+            events.clear()
+        if closing:
+            return
+
+
+if __name__ == '__main__':
+    import sys
+    _, role, rx, fd, parent = sys.argv
+    try:
+        if hasattr(os, 'sched_setscheduler'):
+            os.sched_setscheduler(0, os.SCHED_OTHER, os.sched_param(0))
+        os.nice(10)
+    except OSError:
+        pass
+    with socket.socket(fileno=int(rx)) as channel, mmap.mmap(int(fd), 0, access=mmap.ACCESS_READ) as ring:
+        _writer(role, channel, ring, int(parent), Path.home()/'.cache'/'piper-stop-traces')

@@ -63,6 +63,28 @@ class PreviewIsolation(unittest.TestCase):
             preview.stream(self.conn, self.shutdown, KEY, NONCE, 'usb_rndis',
                            preview.PREVIEW_RATES['usb_rndis'], CFG)
 
+    def test_slow_report_does_not_delay_capture_health(self):
+        blocked, release = threading.Event(), threading.Event()
+        seen = []
+        def disk():
+            blocked.set()
+            release.wait(1)
+            return dict(done=True)
+        def publish(status):
+            if blocked.is_set() and not release.is_set() and status['cameras']:
+                seen.append(status)
+                self.feed(len(seen)+1)
+                if len(seen) == 10:
+                    release.set()
+                    self.shutdown.set()
+        self.feed(1)
+        self.conn.send.side_effect = len
+        self.recorder.status.side_effect = disk
+        self.stream(publish)
+        self.assertEqual(len(seen), 10)
+        self.assertGreater(seen[-1]['t'] - seen[0]['t'], .2)
+        self.assertTrue(all(s['record'] is None for s in seen))
+
     def test_bad_dht_skips_one_view_and_keeps_workers_alive(self):
         # Keep the JPEG markers, segment lengths and resolution intact.
         index = self.jpeg.index(b'\xff\xc4') + 4

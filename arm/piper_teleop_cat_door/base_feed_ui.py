@@ -14,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import subprocess
+from collector_support import StatusCache
 import sys
 import threading
 import time
@@ -55,6 +56,8 @@ def start(app):
         app.base_feed = dict(bar=bar, proc=None, next_start=0, shown=None, settings=path,
                              cfg=cfg, note=None, reader=base_feed.Reader(cfg),
                              status=base_feed.expand(cfg.get('status_path') or base_feed.STATUS))
+        state = app.base_feed
+        state['cache'] = StatusCache(state['status'], state['reader'].shm.open_read)
         _spawn(app)
     except Exception as error:                      # noqa: BLE001 - 采集必须照常启动
         print('base feed UI disabled:', error)
@@ -65,15 +68,15 @@ def _spawn(app):
     state = app.base_feed
     state['next_start'] = time.monotonic() + 20
     state['proc'] = None
-    if not FEED.exists():
-        state['note'] = ('底盘手柄：未安装 ' + str(FEED), '#ffdc8c')
-        state['next_start'] = time.monotonic() + 3600
-        return
     threading.Thread(target=_spawn_worker, args=(state,), name='base-feed-spawn',
                      daemon=True).start()
 
 
 def _spawn_worker(state):
+    if not FEED.exists():
+        state['note'] = ('底盘手柄：未安装 ' + str(FEED), '#ffdc8c')
+        state['next_start'] = time.monotonic() + 3600
+        return
     try:
         state['proc'] = subprocess.Popen(
             [sys.executable, str(FEED), '--settings', str(state['settings']),
@@ -98,11 +101,14 @@ def status(app):
             if -.01 <= time.monotonic() - published <= STATUS_TIMEOUT:
                 return report
         return {}
-    try:
-        data = json.loads(Path(state['status']).read_text())
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return state['cache'].value
+
+
+def _fresh(state, max_age):
+    reader = state['reader']
+    if reader.shm.map is None:
+        return False, None
+    return reader.fresh(max_age=max_age)
 
 
 def _cat_max_age(cfg):
@@ -165,7 +171,7 @@ def record_block_reason(app):
         if not state or not state['cfg'].get('require_for_record'):
             return None
         max_age = float(state['cfg'].get('max_age_s') or .3)
-        fresh, age = state['reader'].fresh(max_age=max_age)
+        fresh, age = _fresh(state, max_age)
         if fresh:
             return None
         if age is None:
@@ -236,7 +242,7 @@ def _tick(app):
         return
     report = status(app)
     max_age = float(state['cfg'].get('max_age_s') or .3)
-    fresh, age = state['reader'].fresh(max_age=max_age)
+    fresh, age = _fresh(state, max_age)
     if not report:
         text, color = '底盘手柄：等待数据源…', '#ffdc8c'
     elif not fresh:
@@ -269,6 +275,7 @@ def close(app):
     proc = state['proc']
     state['proc'] = None
     try:
+        state['cache'].close()
         state['reader'].close()
     except Exception:                               # noqa: BLE001
         pass

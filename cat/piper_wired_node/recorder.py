@@ -550,11 +550,12 @@ class Episode:
                                    image_transport='local capture to local disk; network preview may skip frames')
                 if self.timeline is not None:
                     f.attrs.update(local_can_version=1,
+                        action_alignment='latest real CAN submission at or before earliest capture, checked against each view',
                         action_semantics='Quantized joint and gripper targets from successful local SocketCAN batches',
                         state_semantics='Measured follower angles and gripper width from local CAN RX packets',
                         observation_feedback_alignment='latest_local_packet_per_group_at_or_before_image',
                         time_alignment='Cat monotonic V4L2, CAN RX and completed enqueue. Host input joined by exact Cat enqueue timestamp.',
-                        control_semantics='ARM control snapshots for diagnostics. Training action and observations/qpos come from local_can.',
+                        control_semantics='ARM intent and diagnostic samples. target_backfilled rows never reached CAN. Training action and observations/qpos come from local_can.',
                         local_can_payload='feedback: 8 bytes per CAN ID. commands: 0x155 first 32 bytes or 0x15a all 56 bytes including gripper.')
                 writer = None
                 if hardware:
@@ -599,15 +600,16 @@ class Episode:
                     largest_skew = max(largest_skew, skew)
                     duplicates += int(other['number'] == last_other)
                     # Image pairing does not wait for ARM metadata.
+                    cutoff = min(frame['t'] for frame in pair)
                     if self.timeline is not None:
-                        sample = self.timeline.sample_before(anchor['t'])
+                        sample = self.timeline.sample_before(anchor['t'], cutoff)
                         self.timeline.flush_packets(f)
                         ready = sample is not None
                         if not ready and self.frames:
                             raise QualityAbort('Cat 本地 CAN 记录缺少图像之前的有效样本')
                     else:
                         live_from = getattr(self.controller, 'live_from', float('-inf'))
-                        ready = live_from is not None and anchor['t'] >= live_from
+                        ready = live_from is not None and cutoff >= live_from
                     if not ready:
                         if time.monotonic() - startup_at > CONTROL_SAMPLE_STARTUP:
                             raise QualityAbort('录制启动 2 秒内没有与图像匹配的实时控制样本')
@@ -622,7 +624,7 @@ class Episode:
                                   'state_times': np.full(4, anchor['t']), 'leader_times': np.full(4, anchor['t'])}
                     elif self.timeline is None:
                         try:
-                            sample = self.controller.sample_before(anchor['t'])
+                            sample = self.controller.sample_before(cutoff)
                         except QualityAbort:
                             self.flush_frame_batch(root, f, batch)
                             raise
@@ -644,6 +646,8 @@ class Episode:
                     batch.append('timing/state_source_monotonic', sample['state_times'], 'float64')
                     batch.append('observations/qpos', sample['state'], 'float32')
                     batch.append('action', sample['action'], 'float32')
+                    if self.timeline is not None:
+                        batch.append('timing/action_cutoff_monotonic', cutoff, 'float64')
                     if self.timeline is None:
                         batch.append('timing/control_command_ack_lag', sample['t_send'] - sample['t'], 'float64')
                         batch.append('timing/control_monotonic', sample['t'], 'float64')
@@ -935,6 +939,8 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             if count != n or not count:
                 report['issues'].append('Cat 本地动作与主机辅助数据未完整匹配，禁止训练导出')
         report['frames'] = n
+        from action_alignment import inspect_actions
+        inspect_actions(f, cfg, report, n)
         if error:
             report['issues'].append('异常中止: ' + error)
         if n < 2:

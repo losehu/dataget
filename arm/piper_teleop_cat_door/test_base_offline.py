@@ -85,12 +85,16 @@ def feed_checks():
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                             universal_newlines=True)
     reader = base_feed.Reader(settings)
-    samples, deadline = [], time.monotonic() + 4
+    # Match Controller.run's deadline pacing. A relative sleep per iteration
+    # accumulates scheduler delay and can simulate only ~85 Hz on macOS.
+    tick = time.monotonic()
+    samples, deadline = [], tick + 4
     while time.monotonic() < deadline:            # 120 Hz 控制循环那一侧
         now = time.monotonic()
         u, stamp = reader.sample(now)
         samples.append((now, u, stamp))
-        time.sleep(1 / 120)
+        tick = max(tick + 1 / 120, time.monotonic())
+        time.sleep(max(0., tick - time.monotonic()))
     fresh = [(now, u, stamp) for now, u, stamp in samples if not math.isnan(stamp)]
     check('120 Hz 取样期间拿到底盘指令', len(fresh) > 300, '%d/%d' % (len(fresh), len(samples)))
     # 起步的 1 秒是 SSH/子进程启动，本来就没有数据；之后不允许有空洞
@@ -365,6 +369,10 @@ def ui_checks():
              'expected_hz': HZ, 'shm_path': str(shm_path), 'status_path': str(folder / 'status.json')},
             **extra)))
         ui.start(app)
+        if shm_path.exists():
+            end = time.monotonic() + 1
+            while not ui.status(app) and time.monotonic() < end:
+                time.sleep(.002)
         return app
 
     off = types.SimpleNamespace(window=object(), config_path=folder / 'config.json')

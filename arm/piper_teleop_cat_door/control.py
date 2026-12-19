@@ -8,6 +8,7 @@ import time
 import types
 
 import can
+import wifi_trace
 import numpy as np
 from collector_support import describe, follow_settings
 from control_timing import ControlTiming, current_cycle, request_realtime
@@ -332,9 +333,10 @@ class Controller:
             owner.assert_live()
         get_link().begin_control(self.heartbeat, self.ui_heartbeat, self.armed, self.stop,
                                  self.stop_async)
+        self.stop_trace = getattr(getattr(get_link(), 'trace', None), 'notifier', None)
         self.guard = ctx.Process(target=watchdog, args=(os.getpid(), self.heartbeat, self.ui_heartbeat,
                                  self.armed, self.stop, self.closed, (cfg['leader'], cfg['follower']),
-                                 get_link().peer_seen, self.watchdog_code))
+                                 get_link().peer_seen, self.watchdog_code, self.stop_trace))
         self.guard.start()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -462,7 +464,7 @@ class Controller:
 
     def sample_before(self, t):
         with self.lock:
-            candidates = [s for s in self.history if s['t_send'] <= t]
+            candidates = [s for s in self.history if s['t_send'] <= t and not s.get('target_backfilled')]
         if not candidates:
             raise RuntimeError('没有图像之前的完整控制样本')
         return candidates[-1]
@@ -1110,6 +1112,11 @@ class Controller:
                 errors = emergency((self.cfg['leader'], self.cfg['follower']))
                 if errors:
                     self.error = (self.error or '') + ' 急停发送失败: ' + str(errors)
+            if getattr(self, 'stop_trace', None) is not None:
+                wifi_trace.notify(self.stop_trace, 'control_end', self.stop_context.get('mono', time.monotonic()),
+                                  guard=self.watchdog_code.value, control=self.heartbeat.value,
+                                  ui=self.ui_heartbeat.value, episode=self.stop_context.get('episode'),
+                                  queue=self.stop_context.get('queue_depth'))
             if probe is not None:
                 probe.close()
             ep = self.episode

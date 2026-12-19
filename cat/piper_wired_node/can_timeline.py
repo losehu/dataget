@@ -120,13 +120,17 @@ class CanTimeline:
             history.popleft()
         return history[0] if history and history[0][0] <= anchor else None
 
-    def sample_before(self, anchor):
+    def sample_before(self, anchor, cutoff=None):
         self.receive()
-        action = self._before(self.commands, anchor)
+        # Keep feedback at the original anchor. A shared action must already
+        # have been submitted when the earliest view was captured.
+        cutoff = anchor if cutoff is None else min(anchor, cutoff)
+        action = self._before(self.commands, cutoff)
         packets = [self._before(self.feedback[k], anchor) for k in FEEDBACK]
         if action is None or None in packets:
             return None
         self.last_anchor = anchor
+        self.last_cutoff = cutoff
         state = position([p[1] for p in packets])
         sent, kind, data = action
         return dict(t_send=sent, action=target(kind, data), state=state,
@@ -135,7 +139,7 @@ class CanTimeline:
     def final_key(self):
         if self.last_anchor is None:
             return 0.
-        return self._before(self.commands, self.last_anchor)[0]
+        return self._before(self.commands, self.last_cutoff)[0]
 
     def realign_late(self, f):
         # Uncommon: the Cat process received a delayed packet with an earlier
@@ -149,7 +153,8 @@ class CanTimeline:
             stamps = f[prefix+'monotonic'][:]
             ids = f[prefix+'first_id'][:]
             if name == 'commands':
-                chosen = np.searchsorted(stamps, anchors, side='right')-1
+                cutoffs = f['timing/action_cutoff_monotonic'][:]
+                chosen = np.searchsorted(stamps, cutoffs, side='right')-1
                 if np.any(chosen < 0):
                     raise QualityAbort('本地命令晚于图像')
                 sent = stamps[chosen]
@@ -248,6 +253,10 @@ class CanTimeline:
             fields = '主臂和手柄' if self.has_base else '主臂'
             raise QualityAbort('有 %d 帧找不到同一次下发的%s数据，禁止训练导出' %
                                (int(missing.sum()), fields))
+        if 'control/target_backfilled' in f:
+            flags = f['control/target_backfilled'][:]
+            if flags.shape != keys.shape or np.any(flags[which]):
+                raise QualityAbort('历史补发目标不能用作实际下发动作')
         # The local command always wins. Reject disagreement instead of
         # silently attaching metadata from a different operation.
         if not np.allclose(f['control/action'][:][which], f['action'][:], atol=1e-6, rtol=0):

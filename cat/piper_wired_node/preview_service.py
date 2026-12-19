@@ -324,6 +324,23 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
                     recorder.fail(error)
                 finally:
                     stopped.set()
+    # status() shares the recorder command lock and commits the report to
+    # disk. Only immutable, completed snapshots cross into camera health.
+    record_snapshot = None
+    def publish_record():
+        nonlocal record_snapshot
+        while not stopped.is_set():
+            try:
+                record_snapshot = recorder.status()
+            except OSError:
+                # status() already notifies the safety endpoint on write failure.
+                record_snapshot = None
+                stopped.wait(.2)
+            except Exception as error:
+                record_snapshot = None
+                recorder.fail(error)
+            stopped.wait(.025)
+
     def publish_health():
         while not stopped.wait(.025):
             try:
@@ -335,7 +352,7 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
                 status=dict(type='ACQUISITION',t=time.monotonic(),profile=profile,
                     width=cameras_cfg['width'],height=cameras_cfg['height'],fps=cameras_cfg['fps'],error=error,
                     cameras={name:{k:f.get(k) for k in ['t','arrival_t','number','usb_speed_mbps','factory_serial']} for name,f in frames.items()},
-                    record=recorder.status())
+                    record=record_snapshot)
                 if detail:
                     status['camera_detail'] = detail
                 local_event(status)
@@ -345,7 +362,7 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
     closed_reason = 'Preview session closed'
     preview_thread = None
     try:
-        for function in (receive_commands,publish_health):
+        for function in (receive_commands,publish_health,publish_record):
             worker=threading.Thread(target=function,daemon=True);worker.start();threads.append(worker)
         if listener is None:
             preview_loop(conn, key, cameras, cameras_cfg, profile, preview_rate, stopped, shutdown)

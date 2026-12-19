@@ -210,6 +210,41 @@ class FollowIntegration(unittest.TestCase):
             self.assertEqual(self.records, [])
         self.exercise(scenario)
 
+    def test_fatal_receiver_error_is_not_cleared_by_route_check(self):
+        link = object.__new__(arm.Link)
+        link.stop_actor = Mock()
+        link.run = Mock(side_effect=ArithmeticError('bad rx'))
+        with self.assertRaises(ArithmeticError):
+            link._receive_loop()
+        link.route_error = None
+        self.assertFalse(link.healthy())
+        self.assertIn('ArithmeticError', link.rx_failure)
+        link.stop_actor.assert_called_once_with(link.rx_failure)
+
+    def test_feedback_fifo_drained_between_full_and_eviction(self):
+        class Drained(arm.queue.Queue):
+            def put_nowait(self, value):
+                try:
+                    super().put_nowait(value)
+                except arm.queue.Full:
+                    self.get_nowait()  # concurrent consumer completes
+                    raise
+
+        def scenario():
+            yield from self.connect()
+            link = self.link
+            now = self.now + self.offset
+            inbox = Drained(maxsize=1)
+            inbox.put_nowait(None)
+            link.receivers.add(inbox)
+            msg = dict(type='FRAMES', seq=link.remote_sequence+1, boot=link.boot,
+                       tx_raw=now, frames=[[0x261, '11'*8, now]])
+            self.rx.append(arm.encode(msg, link.key))
+            self.pump()
+            self.assertEqual(inbox.get_nowait().arbitration_id, 0x261)
+            self.assertFalse(self.stop.is_set())
+        self.exercise(scenario)
+
     def test_joint_reordering_never_replaces_newer_data_or_renews_watchdog(self):
         def scenario():
             yield from self.connect()
@@ -279,13 +314,13 @@ class FollowIntegration(unittest.TestCase):
             self.pump()
             confirmed = self.link.drain_targets()
             # #2 was superseded on the Cat and never written to CAN (writes
-            # above). #3 carried it, so the recording has no gap: it is
+            # above). #3 carried it, so only the host intent history is
             # stamped at its host send time, between the two real writes.
             self.assertEqual([c.seq for c in confirmed], [1, 2, 3])
             self.assertEqual([c.recovered for c in confirmed], [False, True, False])
             self.assertAlmostEqual(confirmed[1].local, old_sent)
-            self.assertEqual(len(self.records), 3)
-            for ack, (stamp, kind, payload), frames in zip(confirmed, self.records, (first, old, latest)):
+            self.assertEqual(len(self.records), 2)
+            for ack, (stamp, kind, payload), frames in zip((confirmed[0], confirmed[2]), self.records, (first, latest)):
                 self.assertEqual(ack.sent, stamp)
                 self.assertAlmostEqual(ack.local, stamp-self.offset)
                 self.assertEqual(kind, frames[0][0])
@@ -366,7 +401,7 @@ class FollowIntegration(unittest.TestCase):
 
         self.exercise(scenario)
 
-    def test_lost_target_packets_are_recorded_from_history_never_replayed(self):
+    def test_lost_target_packets_remain_intent_only_never_replayed(self):
         def scenario():
             yield from self.connect()
             sent, frames = {}, {}
@@ -414,15 +449,13 @@ class FollowIntegration(unittest.TestCase):
             # Only packets that arrived were ever written to CAN.
             initial = [cat.MIT_MODE_FRAME] + frames[1]
             self.assertEqual(self.writes, [initial, frames[3], frames[6], frames[11]])
-            recorded = [2, 3, 4, 5, 6, 8, 9, 10, 11]
+            recorded = [3, 6, 11]
             self.assertEqual(len(self.records), 1 + len(recorded))
             stamps = [stamp for stamp, _, _ in self.records]
             self.assertEqual(stamps, sorted(set(stamps)))  # strictly increasing
             for n, (stamp, kind, payload) in zip(recorded, self.records[1:]):
                 self.assertEqual(payload, b''.join(data for _, data in frames[n]))
-                if n in (2, 4, 5, 8, 9, 10):
-                    # Host send time on the Cat clock, not an invented CAN time.
-                    self.assertAlmostEqual(stamp, sent[n] + self.offset, places=6)
+                self.assertAlmostEqual(stamp, sent[n] + self.offset + .0005, places=6)
             self.assertFalse(self.stop.is_set())
 
         self.exercise(scenario)

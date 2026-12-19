@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from collector_support import StatusCache
 import threading
 import time
 import tkinter as tk
@@ -91,6 +92,7 @@ def start(app):
             return
         bar = ArchiveBar(app.window)
         state = dict(bar=bar, proc=None, shown=None, settings=path, note=None, closed=threading.Event())
+        state["cache"] = StatusCache(STATUS)
         app.live_archive = state
         _notice(state, '启动中', NORMAL)
         state['worker'] = threading.Thread(target=_supervise, args=(state,),
@@ -170,11 +172,8 @@ def _tick(app):
     if note:
         _notice(state, *note)
         return
-    try:
-        status = json.loads(STATUS.read_text())
-    except (OSError, ValueError):
-        return
-    if not isinstance(status, dict):
+    status = state['cache'].value
+    if not status:
         return
     now = time.time()
     if now - float(status.get('updated') or 0) > 30 and status.get('state') not in ('stopped', 'not_installed'):
@@ -241,4 +240,5 @@ def close(app):
     state = getattr(app, 'live_archive', None)
     if state:
         state['closed'].set()
+        state['cache'].close()
         state['proc'] = None

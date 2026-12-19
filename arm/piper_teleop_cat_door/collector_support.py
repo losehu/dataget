@@ -2,6 +2,7 @@
 import json
 import os
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -81,3 +82,27 @@ class SerialJobs:
     def close(self):
         self.closed = True
         self.pool.shutdown(wait=True)
+
+
+class StatusCache:
+    """Single background reader. Never run open/stat/JSON parsing on Tk."""
+    def __init__(self, path, prepare=None):
+        self.path, self.prepare = Path(path), prepare
+        self.value = {}
+        self.closed = threading.Event()
+        self.worker = threading.Thread(target=self.run, name='collector-status', daemon=True)
+        self.worker.start()
+
+    def run(self):
+        while not self.closed.is_set():
+            try:
+                if self.prepare:
+                    self.prepare()
+                data = json.loads(self.path.read_text())
+                self.value = data if isinstance(data, dict) else {}
+            except (ValueError, OSError):
+                self.value = {}
+            self.closed.wait(.1)
+
+    def close(self):
+        self.closed.set()

@@ -96,7 +96,8 @@ class Samples:
         # Only the recorder thread waits. The receiver can continue adding
         # samples. Neither the camera nor the control loop waits on this frame.
         with self.arrived:
-            sample = next((s for s in reversed(self.history) if s['t_send'] <= stamp), None)
+            sample = next((s for s in reversed(self.history) if s['t_send'] <= stamp
+                           and not s.get('target_backfilled')), None)
             if sample is None:
                 raise QualityAbort('缺少图像之前的真实控制样本')
             stats = self.pairing
@@ -119,7 +120,7 @@ class Samples:
             for candidate in reversed(self.history):
                 if candidate is sample:
                     break
-                if sample['t_send'] < candidate['t_send'] <= stamp:
+                if sample['t_send'] < candidate['t_send'] <= stamp and not candidate.get('target_backfilled'):
                     sample = candidate
                     break
             if stamp - sample['t_send'] <= self.limit_s:

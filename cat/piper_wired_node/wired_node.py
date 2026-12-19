@@ -377,7 +377,7 @@ def check_can_event(events, channel, expected):
     check_can_index(channel, expected)
 
 
-def guard_process(parent, channel, state, can_index=None):
+def guard_process(parent, channel, state, can_index=None, notifier=None):
     bus = can_socket(channel)
     last_stop = 0.0
     last_failure = float('-inf')
@@ -418,6 +418,9 @@ def guard_process(parent, channel, state, can_index=None):
             if failure is not None:
                 print('DAMPING_SEND_FAILED: ' + str(failure), flush=True)
             if report:
+                wifi_trace.notify(notifier, 'board_guard', now, reason=report['reason'],
+                                  peer_in_ms=report['peer_in_ms'], control_in_ms=report['control_in_ms'],
+                                  ui_in_ms=report['ui_in_ms'])
                 print(json.dumps(report), flush=True)
             if not alive:
                 orphan_started = now if orphan_started is None else orphan_started
@@ -507,9 +510,10 @@ def main():
     boot = uuid.uuid4().hex
     ctx = mp.get_context('spawn')
     state = GuardState(ctx)
-    guard = ctx.Process(target=guard_process, args=(os.getpid(), cfg['can_channel'], state, can_index))
+    trace = wifi_trace.attach(sock, 'cat', True)
+    guard = ctx.Process(target=guard_process, args=(os.getpid(), cfg['can_channel'], state, can_index),
+                        kwargs={'notifier': getattr(trace, 'notifier', None)})
     guard.start()
-    trace = wifi_trace.attach(sock, 'cat', any(p.get('connection_profile') == 'wifi' for p in profiles))
     running = True
     subscriber = None
     subscriber_cfg = None
@@ -548,7 +552,7 @@ def main():
         # The independent watchdog sends STOP from a separate socket.
         # Its one-off ACKs cannot be matched to the subscriber's RX stream.
         log_tx = (trace if address == subscriber and endpoint is subscriber_cfg
-                  and endpoint and endpoint.get('connection_profile') == 'wifi' else None)
+                  and endpoint else None)
         packet = b''
         ordered = wifi_order and address == subscriber and endpoint is subscriber_cfg
         if ordered:
@@ -646,8 +650,8 @@ def main():
                 targets.confirm(message, reply, resumed, recovered)
         emit('ACK', request=message.get('request'), **reply)
         if feed.batch is not None and reply['ok'] and message.get('follow') is True:
-            for _, stamp, frames in recovered:
-                feed.batch.append((stamp, None, frames))
+            # History stays on the explicitly marked host intent stream only.
+            # The recorder tap is exclusively for successful CAN submissions.
             feed.batch.append((reply['sent'], None, message['frames']))
         if rejection:
             report_time_rejection(message, subscriber_cfg, *rejection)
@@ -726,7 +730,7 @@ def main():
                         if trace and subscriber_cfg and subscriber_cfg.get('connection_profile') == 'wifi':
                             trace.write(1, result=-5)
                         continue
-                    log_rx = trace if arrived_cfg.get('connection_profile') == 'wifi' else None
+                    log_rx = trace
                     message = None
                     time_failure = None
                     try:
@@ -877,9 +881,13 @@ def main():
                 last_status = now
             # Include latches raised by the independent guard. Subsequent stop
             # heartbeats for the same CLAIM must not flood the trace.
-            if (trace and operation and operation != last_traced_stop and state.latched.value
-                    and subscriber_cfg.get('connection_profile') == 'wifi'):
+            if trace and operation and operation != last_traced_stop and state.latched.value:
                 trace.write(2, 'TRIP')
+                wifi_trace.notify(getattr(trace, 'notifier', None), 'board_latch', now,
+                                  session=trace.session, profile=subscriber_cfg.get('connection_profile'),
+                                  received_target=targets.highest,
+                                  last_can=targets.applied[-1][1] if targets.applied else None,
+                                  camera_status=acquisition.get('t') if acquisition else None)
                 last_traced_stop = operation
             # Never serialize or send recording data in the CAN/ACK path.
             if feed.batch:

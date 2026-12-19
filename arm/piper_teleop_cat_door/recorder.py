@@ -414,7 +414,8 @@ class Episode:
                     duplicates += int(other['number'] == last_other)
                     # The START history can predate the first usable live sample.
                     live_from = getattr(self.controller, 'live_from', float('-inf'))
-                    if live_from is None or anchor['t'] < live_from:
+                    cutoff = min(frame['t'] for frame in pair)
+                    if live_from is None or cutoff < live_from:
                         if time.monotonic() - startup_at > CONTROL_SAMPLE_STARTUP:
                             raise QualityAbort('录制启动 2 秒内没有与图像匹配的实时控制样本')
                         skipped += 1
@@ -428,7 +429,7 @@ class Episode:
                                   'state_times': np.full(4, anchor['t']), 'leader_times': np.full(4, anchor['t'])}
                     else:
                         try:
-                            sample = self.controller.sample_before(anchor['t'])
+                            sample = self.controller.sample_before(cutoff)
                         except QualityAbort:
                             batch.flush(f)
                             raise
@@ -644,6 +645,8 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             report['issues'].append('相机时间戳配对丢弃无法匹配的帧: ' + str(pairing_dropped))
         n = len(f.get('action', []))
         report['frames'] = n
+        from action_alignment import inspect_actions
+        inspect_actions(f, cfg, report, n)
         if error:
             report['issues'].append('异常中止: ' + error)
         if n < 2:

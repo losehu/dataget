@@ -204,7 +204,7 @@ class Link:
         self.last_follow_ok = float('-inf')
         self.key = key_bytes(self.cfg)
         self.sock = udp_socket(self.cfg)
-        self.trace = wifi_trace.attach(self.sock, 'host', self.cfg.get('connection_profile') == 'wifi')
+        self.trace = wifi_trace.attach(self.sock, 'host', True)
         self.peer = (self.cfg['peer_ip'], self.cfg['control_port'])
         self.client = uuid.uuid4().hex
         self.operation = None
@@ -228,12 +228,13 @@ class Link:
         self.tx_retries = 0
         self.error = None
         self.route_error = None
+        self.rx_failure = None
         self.route_checked = time.monotonic()
         self.rtts = collections.deque(maxlen=1000)
         self.last_rpc_rtt_ms = None
         self.route_thread = threading.Thread(target=self.monitor_route, name='Ethernet-route-check', daemon=True)
         self.route_thread.start()
-        self.thread = threading.Thread(target=self.run, name='Ethernet-CAN', daemon=True)
+        self.thread = threading.Thread(target=self._receive_loop, name='Ethernet-CAN', daemon=True)
         self.thread.start()
 
     def send(self, kind, *, clock_map=None, **fields):
@@ -372,7 +373,8 @@ class Link:
 
     def healthy(self):
         now = time.monotonic()
-        return (self.metadata is not None and self.clock.uncertainty <= self.timing['clock_uncertainty']
+        return (not getattr(self, 'rx_failure', None) and self.metadata is not None
+                and self.clock.uncertainty <= self.timing['clock_uncertainty']
                 and now-self.peer_seen.value <= self.timing['peer_timeout'] and self.route_error is None
                 and now-self.route_checked <= .6)
 
@@ -630,6 +632,15 @@ class Link:
         elif message['raw_t0'] >= recovery.started_raw:
             recovery.clock.observe_pong(message, received)
 
+    def _receive_loop(self):
+        try:
+            self.run()
+        except Exception as exc:
+            self.error = '从臂通信接收线程异常退出：%s %s' % (type(exc).__name__, exc)
+            self.rx_failure = self.error
+            self.stop_actor(self.error)
+            raise
+
     def run(self):
         request_realtime('ack')
         trace = self.trace
@@ -761,7 +772,11 @@ class Link:
                                     try:
                                         receiver.put_nowait(frame)
                                     except queue.Full:
-                                        receiver.get_nowait()
+                                        try:
+                                            receiver.get_nowait()
+                                        except queue.Empty:
+                                            # The consumer drained the FIFO after Full.
+                                            pass
                                         receiver.put_nowait(frame)
                     self.error = None
             except (OSError, ValueError, KeyError, RuntimeError) as error:
@@ -777,7 +792,7 @@ class Link:
         if self.trace:
             self.trace.close()
         with self.lock:
-            for done, result, _ in self.pending.values():
+            for done, result, *_ in self.pending.values():
                 result.update(ok=False, error='连接方式已切换')
                 done.set()
 

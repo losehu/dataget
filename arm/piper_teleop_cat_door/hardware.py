@@ -13,6 +13,7 @@ import threading
 import time
 
 import can
+import wifi_trace
 import numpy as np
 from wired_client import open_bus, get_link, RemoteBus
 from wired_common import LEGACY_GRIPPER_LIMIT, checked_gripper_effort
@@ -199,7 +200,7 @@ def emergency(channels):
     return errors
 
 
-def watchdog(parent_pid, heartbeat, ui_heartbeat, armed, stop, closed, channels, network_last=None, reason_code=None):
+def watchdog(parent_pid, heartbeat, ui_heartbeat, armed, stop, closed, channels, network_last=None, reason_code=None, notifier=None):
     """Independent process; catches stalled GUI/control threads and main-process death."""
     while not closed.wait(.02):
         if not armed.is_set():
@@ -215,8 +216,12 @@ def watchdog(parent_pid, heartbeat, ui_heartbeat, armed, stop, closed, channels,
             stop.set()
             # Hardware emergency stop is latched. Repeat briefly, then exit so an
             # orphaned watchdog cannot indefinitely fight a later operator reset.
-            for _ in range(10):
+            for attempt in range(10):
                 emergency(channels)
+                if not attempt and reason:
+                    wifi_trace.notify(notifier, 'watchdog', now, guard=reason,
+                                      control=heartbeat.value, ui=ui_heartbeat.value,
+                                      peer=network_last.value if network_last is not None else None)
                 if closed.wait(.05):
                     break
             return

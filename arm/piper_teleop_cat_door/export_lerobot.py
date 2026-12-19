@@ -18,6 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from camera_roles import camera_manifest, write_export_camera_manifest, validate_recorded_camera_manifest
 from episode_video import copy_mp4, decode_mp4, embedded_mp4, frame_count, iter_rgb
+from action_alignment import inspect_actions
 from storage import MOUNT, require_nvidia_path, require_storage
 
 
@@ -107,6 +108,15 @@ def export(raw, output, include_diagnostics=False):
                     print('skip unreviewed or quality-flagged episode:', p.name)
                     continue
             recorded_cfg=json.loads(f.attrs['config_json'])
+            if not f.attrs.get('diagnostic', False):
+                audit = {'issues': []}
+                if 'action' not in f or not len(f['action']):
+                    print('skip missing actions:', p.name)
+                    continue
+                inspect_actions(f, recorded_cfg, audit, len(f['action']))
+                if audit['issues']:
+                    print('skip invalid per-view/action timing:', p.name, audit['issues'])
+                    continue
             if not f.attrs.get('diagnostic', False) and 'timing/control_sample_age' in f:
                 ages = np.asarray(f['timing/control_sample_age'][:], dtype=float) * 1000
                 limit = float(recorded_cfg.get('max_image_action_skew_ms', 20))

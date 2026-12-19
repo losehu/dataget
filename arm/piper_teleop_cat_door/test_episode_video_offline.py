@@ -70,6 +70,8 @@ class VideoTest(unittest.TestCase):
             f.create_dataset('action', data=np.arange(COUNT * 7).reshape(COUNT, 7))
             f.create_dataset('observations/qpos', data=np.ones((COUNT, 7)))
             f.create_dataset('timing/control_sample_age', data=np.zeros(COUNT))
+            f['timing/cam0/capture_monotonic'] = 10. + np.arange(COUNT)/FPS
+            f['timing/action_sent_monotonic'] = 10. + np.arange(COUNT)/FPS
             if jpeg:
                 ds = f.create_dataset('observations/images/cam0', (COUNT,), dtype=h5py.vlen_dtype('uint8'))
                 for i in range(COUNT):
@@ -174,6 +176,20 @@ class VideoTest(unittest.TestCase):
                         fn(source, self.out)
                     self.assertEqual(set(self.root.iterdir()), {self.raw})
                 path.unlink()
+
+    def test_reaudit_even_with_clean_old_quality_report(self):
+        path = self.record()
+        with h5py.File(path, 'r+') as f:
+            f['control/cat_sent'] = f['timing/action_sent_monotonic'][:]
+            f['control/target_backfilled'] = np.arange(COUNT) == 1
+        with self.assertRaisesRegex(ValueError, 'No complete'):
+            exporter.export(self.raw, self.out)
+        with h5py.File(path, 'r+') as f:
+            f['control/target_backfilled'][1] = False
+            f['timing/cam0/capture_monotonic'][1] -= .001
+        with self.assertRaisesRegex(ValueError, 'No complete'):
+            exporter.export(self.raw, self.out)
+        self.assertFalse(self.out.exists())
 
     def test_reject_quality_and_missing_mount(self):
         source = self.record()

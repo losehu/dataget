@@ -1,5 +1,6 @@
 """ARM offline tests. Mock all hardware. Keyboard events use an isolated Xvfb window."""
 import errno
+import gc
 import json
 import os
 from pathlib import Path
@@ -214,6 +215,7 @@ class DoorTests(unittest.TestCase):
     def test_archive_columns_stay_fixed(self):
         ui = teleop.live_archive_ui
         window = teleop.tk.Tk()
+        self.addCleanup(gc.collect)
         self.addCleanup(window.destroy)
         bar = ui.ArchiveBar(window)
         now = time.time()
@@ -238,6 +240,8 @@ class DoorTests(unittest.TestCase):
             self.assertIn(status['error'], bar.details.get())
 
     def _exercise_tk(self, press_keys=False):
+        # Prevent a later worker thread from finalizing this Tcl interpreter.
+        self.addCleanup(gc.collect)
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'config.json'
             cfg = json.loads((ROOT / 'config.json').read_text())
@@ -267,6 +271,7 @@ class DoorTests(unittest.TestCase):
                 try:
                     app.preset_label.set(PRESETS['standard'])
                     app.change_preset()
+                    until(lambda: not app.config_pending)
                     self.assertEqual(json.loads(path.read_text())['follow_preset'], 'standard')
                     ctrl = Mock(ready=True, leader_holding=False, home_request=None, error=None,
                                 cfg={'mit_assist':{'enabled':False}}, ui_heartbeat=NS(value=0),
@@ -333,6 +338,7 @@ class DoorTests(unittest.TestCase):
                     ctrl.ready = False
                     app.preset_label.set(PRESETS['door'])
                     app.change_preset()
+                    until(lambda: not app.config_pending)
                     self.assertEqual(json.loads(path.read_text())['follow_preset'], 'door')
                     motion.assert_not_called()
                     self.assertFalse(errors)

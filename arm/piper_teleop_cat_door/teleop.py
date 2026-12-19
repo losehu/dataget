@@ -139,15 +139,24 @@ class App:
                 (self.control and getattr(self.control, 'guard', None) and self.control.guard.is_alive())):
             self.status.set('请先停止跟随，完成保存和审查，再切换档位。')
             return
-        try:
-            write_config(self.config_path, dict(self.cfg, follow_preset=requested))
-        except (ValueError, OSError) as error:
-            self.status.set('档位未切换，保存失败：' + describe(error))
-            return
-        self.cfg['follow_preset'] = requested
-        self.preset_label.set(PRESETS[requested])
-        self.log('follow_preset_changed', preset=requested, previous=old)
-        self.status.set('已选择%s，下一次手动启动跟随时生效。' % PRESETS[requested])
+        def saved():
+            self.cfg['follow_preset'] = requested
+            self.preset_label.set(PRESETS[requested])
+            self.log('follow_preset_changed', preset=requested, previous=old)
+            self.status.set('已选择%s，下一次手动启动跟随时生效。' % PRESETS[requested])
+        self._save_settings(dict(self.cfg, follow_preset=requested), '档位未切换，保存失败', saved)
+
+    def _save_settings(self, cfg, failure, saved=None):
+        snapshot = dict(cfg)
+        self.config_pending = True
+        def complete(_, error):
+            self.config_pending = False
+            if error:
+                self.status.set(failure + '：' + describe(error))
+                self.log('config_error', reason=describe(error))
+            elif saved:
+                saved()
+        self.jobs.submit(lambda: write_config(self.config_path, snapshot), complete)
 
     def _submit_library(self, name, work, done):
         # Only one state transition can be in flight. No Tk calls on the writer.
@@ -187,18 +196,21 @@ class App:
             ViewDialog(self, Cameras)
             return
         installer = Path.home()/'.local/share/piper-installer/install.sh'
-        if not installer.is_file():
-            self.status.set('请从完整安装包运行 ./install.sh --rebind')
-            return
         if not messagebox.askokcancel('配置视角', '关闭采集窗口并打开视角设置？请等待归档结束后再连接。'):
             return
         import subprocess
-        try:
+        def launch():
+            if not installer.is_file():
+                raise FileNotFoundError('请从完整安装包运行 ./install.sh --rebind')
             subprocess.Popen(['/bin/bash',str(installer),'--rebind'],start_new_session=True)
-        except OSError as error:
-            self.status.set('部署助手启动失败：'+str(error))
-            return
-        self.close()
+        def launched(_, error):
+            self.busy = False
+            if error:
+                self.status.set('部署助手启动失败：' + str(error))
+            else:
+                self.close()
+        self.busy = True
+        self.jobs.submit(launch, launched)
 
     def change_camera_mode(self, unused=None):
         requested=next(name for name,mode in self.camera_modes.items() if mode['label']==self.mode_label.get())
@@ -252,11 +264,9 @@ class App:
                 error_text=result['error']
                 self.status.set(('切换失败，已恢复%s：%s' % (PROFILES[self.transport_name]['label'],error_text))
                                 if error_text else '已切换到%s；数据仍存 LubanCat，请手动启动跟随。' % PROFILES[self.transport_name]['label'])
-                try:
-                    write_config(self.config_path, self.cfg)
-                    self.log('connection_changed',profile=self.transport_name,requested=requested,
-                             recovered=bool(error_text),motion_started=False)
-                except OSError as caught:self.status.set('连接已切换，配置保存失败：'+str(caught))
+                self._save_settings(self.cfg, '连接已切换，配置保存失败')
+                self.log('connection_changed', profile=self.transport_name, requested=requested,
+                         recovered=bool(error_text), motion_started=False)
             else:
                 self.transport_failed=any(getattr(self,n,None) is None for n in ('cameras','follower','library'))
                 self.status.set('连接切换失败：'+explain(error, self.cfg))
@@ -314,12 +324,9 @@ class App:
                 self.cfg=new_cfg
                 self.mode_name=chosen
                 self.cameras_ready=False
-                try:
-                    write_config(self.config_path, self.cfg)
-                    self.log('camera_mode_changed',mode=chosen,width=new_cfg['width'],height=new_cfg['height'],fps=new_cfg['fps'])
-                    self.status.set(('相机已切换：' if chosen==requested else '切换失败，已恢复原模式：')+self.camera_modes[chosen]['label'])
-                except OSError as caught:
-                    self.status.set('预览已切换，配置保存失败：'+str(caught))
+                self._save_settings(self.cfg, '预览已切换，配置保存失败')
+                self.log('camera_mode_changed',mode=chosen,width=new_cfg['width'],height=new_cfg['height'],fps=new_cfg['fps'])
+                self.status.set(('相机已切换：' if chosen==requested else '切换失败，已恢复原模式：')+self.camera_modes[chosen]['label'])
             else:
                 self.status.set('相机切换失败：'+explain(error, self.cfg))
             self.mode_label.set(self.camera_modes[self.mode_name]['label'])
@@ -352,6 +359,13 @@ class App:
     def log(self, event, **details):
         record = json.dumps({'time': datetime.datetime.now().astimezone().isoformat(),
                              'event': event, **details}, ensure_ascii=False)
+        if not self.jobs.closed:
+            self.jobs.pool.submit(self._append_log, event, record)
+        else:
+            self._append_log(event, record)  # shutdown, after the guard is disarmed
+
+    @staticmethod
+    def _append_log(event, record):
         try:
             with (ROOT / 'operations.jsonl').open('a') as f:
                 f.write(record + '\n')
@@ -479,10 +493,12 @@ class App:
                 vector, _ = self.leader.vector(leader=True)
             except RuntimeError:
                 vector, _ = self.leader.vector()
-            self.cfg['leader_gripper_closed_raw'] = int(round(vector[6] * 1e6))
-            write_config(self.config_path, self.cfg)
-            self.log('software_gripper_baseline', raw=self.cfg['leader_gripper_closed_raw'])
-            self.status.set('主夹爪闭合基准已保存；记录单位仍为米。请检查开合预览数值。')
+            baseline = int(round(vector[6] * 1e6))
+            def saved():
+                self.cfg['leader_gripper_closed_raw'] = baseline
+                self.log('software_gripper_baseline', raw=baseline)
+                self.status.set('已保存主夹爪闭合基准，请检查开合预览数值。')
+            self._save_settings(dict(self.cfg, leader_gripper_closed_raw=baseline), '夹爪基准保存失败', saved)
         except Exception as e:
             self.status.set(explain(e, self.cfg))
 
@@ -761,7 +777,7 @@ class App:
                     self.network_status.set('%s %s → %s · 往返 %.1f ms · 断连阻尼急停，重连须手动启动' %
                         (transport_label(link.cfg),link.cfg['local_ip'],link.cfg['peer_ip'],rtt))
             except (OSError,RuntimeError) as error:
-                self.network_status.set('%s连接异常：禁止跟随；%s' % (transport_label(),error))
+                self.network_status.set('%s连接异常：禁止跟随；%s' % (transport_label(self.cfg),error))
         if self.control:
             self.control.ui_heartbeat.value = time.monotonic()
             request = getattr(self.control, 'home_request', None)
@@ -776,7 +792,7 @@ class App:
                 self.start_button.configure(state='disabled' if active else 'normal',
                                             text='跟随中' if self.control.ready else ('准备/回位中…' if active else '回位并启动跟随'))
                 self.follow_status.set(('跟随中 · 主臂静默，追到最后位置后保持；在线检查正常'
-                                        if self.control.leader_holding else '跟随中 · ARM → %s → LubanCat · 120 Hz' % transport_label())
+                                        if self.control.leader_holding else '跟随中 · ARM → %s → LubanCat · 120 Hz' % transport_label(self.cfg))
                                        if self.control.ready else (device_names(self.control.phase, self.cfg) if active else
                                        '已停止：' + explain(self.control.error or '未取得停机原因，请检查日志', self.cfg)))
                 if self.control.ready and self.saved_control is not self.control:
@@ -910,8 +926,8 @@ class App:
 
     def _report_episode(self, ep):
         self.task_entry.configure(state='normal')
-        print(json.dumps({'path': ep.path, 'frames': ep.frames, 'error': ep.error,
-                          'quality': ep.quality}, ensure_ascii=False), flush=True)
+        report = dict(path=ep.path, frames=ep.frames, error=ep.error, quality=ep.quality)
+        self.jobs.pool.submit(lambda: print(json.dumps(report, ensure_ascii=False), flush=True))
 
     def _registered(self, ep, entry):
         self.last_ep = ep

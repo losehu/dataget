@@ -89,6 +89,19 @@ class RecordingTests(unittest.TestCase):
                 with self.assertRaises(cat.QualityAbort):
                     ctrl.sample_before(.1)
 
+    def test_legacy_pairing_ignores_backfill_even_when_it_arrives_late(self):
+        ctrl = local.Samples(profile='wifi', cfg=self.cfg)
+        ctrl.episode = SimpleNamespace(started=0., append_raw=Mock(), stop=threading.Event())
+        ctrl.add(sample(.968))
+        def arrive(*args, **kwargs):
+            ctrl.history.append(dict(sample(.99), target_backfilled=True))
+            return False
+        with patch.object(ctrl.arrived, 'wait_for', side_effect=arrive):
+            self.assertAlmostEqual(ctrl.sample_before(1.)['t_send'], .97)
+        ctrl.add(sample(1.001))
+        self.assertAlmostEqual(ctrl.sample_before(1.)['t_send'], .97)
+        self.assertEqual(ctrl.pairing['recovered_frames'], 0)
+
     def test_wifi_pairing_deadline_and_finish(self):
         ctrl = local.Samples(profile='wifi', cfg=self.cfg)
         stop = threading.Event()
@@ -259,6 +272,13 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual(cat.inspect_quality(path, self.cfg)['target_backfilled_samples'], 1)
 
     def test_cat_synthetic_frames(self):
+        # Keep the synthetic clock near zero even on a long-running host.
+        # At > 2**20 seconds one float ULP exceeds the 7-place ms assertion.
+        origin = time.monotonic()
+        clock = SimpleNamespace(monotonic=lambda: time.monotonic() - origin + 100., sleep=time.sleep)
+        patcher = patch.object(cat, 'time', clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         ctrl = local.Samples()
         ctrl.request_stop = Mock()
         cams = SimpleNamespace(counter_snapshot=lambda: {}, latest=lambda: {}, lock=threading.Lock(),
@@ -441,6 +461,9 @@ class RecordingTests(unittest.TestCase):
                 f.attrs.update(complete=True, review_status='accepted', quality_checked=True,
                                config_json=json.dumps(self.cfg), quality_json=json.dumps(quality))
                 if idx == 3:
+                    f['timing/action_sent_monotonic'] = [1., 1.033]
+                    for cam in self.cfg['cameras']:
+                        f['timing/'+cam['name']+'/capture_monotonic'] = [1.001, 1.034]
                     f['timing/control_sample_age'] = [.001, .021]
                     f['action'] = np.ones((2, 7))
         with self.assertRaisesRegex(ValueError, 'No complete'):
@@ -464,6 +487,10 @@ class RecordingTests(unittest.TestCase):
             exporter.export(raw, output)
         with h5py.File(source, 'r+') as f:
             f.attrs['quality_json'] = json.dumps({'issues': []})
+            f['action'] = np.zeros((2, 7))
+            f['timing/action_sent_monotonic'] = [1., 1.033]
+            for camera in self.cfg['cameras']:
+                f['timing/' + camera['name'] + '/capture_monotonic'] = [1.001, 1.034]
         def write(files, stage):
             self.assertEqual(files, [source])
             (stage/'result').write_text('test')
