@@ -21,10 +21,10 @@ def compact_counter(text):
     problem = re.search(r'带问题 (\d+)', text)
     pending = re.search(r'待审查 (\d+) 条', text)
     next_id = re.search(r'下次编号 (\d+)', text)
-    total = re.search(r'累计采集 (\d+)', text)
+    today = re.search(r'今日采集 (\d+)', text)
     session = re.search(r'本次 (\d+)', text)
-    return '累计采集 %s · 本次 %s   |   板上 %s · 问题 %s · 待审 %s · 下条 %s' % (
-        total[1] if total else retained[1], session[1] if session else '0',
+    return '今日采集 %s · 本次 %s   |   板上 %s · 问题 %s · 待审 %s · 下条 %s' % (
+        today[1] if today else '0', session[1] if session else '0',
         retained[1], problem[1] if problem else '0',
         pending[1] if pending else '0', next_id[1] if next_id else '—')
 

@@ -20,7 +20,7 @@ from PIL import Image, ImageTk
 from control import Controller, PassiveSampler, LEADER_MOUNT_RIGHT
 from hardware import Cameras, CanReader, FramesUnavailable, arm_locks, check_interfaces, emergency, transmit, query_firmware, restore_leader_drag
 from recorder import Episode
-from library import Library
+from library import Library, collected_today
 from arm_view import ArmView
 from home_dialog import HomePlanDialog
 from wired_client import open_bus, get_link
@@ -836,8 +836,8 @@ class App:
         if self.library:
             try:
                 counts = self.library.counts()
-                self.counter.set('累计采集 %d 条（含已归档） | 板上保留 %d 条（合格 %d · 带问题 %d） | 本次 %d 条 | 待审查 %d 条 | 下次编号 %06d' %
-                                 (counts['collected'], counts['accepted'] + counts['retained_issues'], counts['accepted'], counts['retained_issues'],
+                self.counter.set('今日采集 %d 条（含已归档） | 板上保留 %d 条（合格 %d · 带问题 %d） | 本次 %d 条 | 待审查 %d 条 | 下次编号 %06d' %
+                                 (collected_today(counts), counts['accepted'] + counts['retained_issues'], counts['accepted'], counts['retained_issues'],
                                   self.session_saved, counts['pending'], self.library.data['next_id']))
             except OSError:
                 self.counter.set('LubanCat 数据目录离线')

@@ -130,12 +130,40 @@ class CatalogTest(unittest.TestCase):
             if '.pending.' not in path.name:
                 path.unlink()  # simulate already-verified archive removal
         lib._publish(lib._scan_recordings())
-        self.assertEqual(lib.counts(), dict(accepted=0, retained_issues=0, collected=2,
-                                            pending=1, discarded=1))
+        counts = lib.counts()
+        self.assertEqual(library.collected_today(counts), 2)
+        del counts['collected_by_day']
+        self.assertEqual(counts, dict(accepted=0, retained_issues=0, collected=2,
+                                      pending=1, discarded=1))
         lib.close()
         again = self.open()
         self.assertEqual(again.counts()['collected'], 2)
+        self.assertEqual(library.collected_today(again.counts()), 2)
         self.assertEqual(again.data['next_id'], 6)
+
+    def test_today_counts_only_retained_rows_reserved_today(self):
+        lib = self.open()
+        for kind, keep in [('pending', True), ('aborted', True), ('pending', False)]:
+            lib.decide(lib.pending(self.episode(lib.reserve(), kind)), keep)
+        lib.cancel(lib.reserve(), 'test')
+        lib.pending(self.episode(lib.reserve()))  # awaiting review: not counted yet
+        # Two rows from yesterday, one expressed in UTC, and one undated row.
+        yesterday = library.datetime.date.today() - library.datetime.timedelta(days=1)
+        old = library.datetime.datetime.combine(yesterday, library.datetime.time(9, 30)).astimezone()
+        rows = [dict(lib.data['episodes'][0], id=90, created=old.isoformat()),
+                dict(lib.data['episodes'][0], id=91, created=(old + library.datetime.timedelta(
+                    hours=1)).astimezone(library.datetime.timezone.utc).isoformat()),
+                {k: v for k, v in dict(lib.data['episodes'][0], id=92).items() if k != 'created'}]
+        lib.data = dict(lib.data, episodes=lib.data['episodes'] + rows)
+        lib._publish(lib._scan_recordings())
+        counts = lib.counts()
+        self.assertEqual(counts['collected'], 5)
+        self.assertEqual(library.collected_today(counts), 2)
+        self.assertEqual(library.collected_today(counts, yesterday), 2)
+        # After midnight the same snapshot reads 0 without any new publish.
+        tomorrow = library.datetime.date.today() + library.datetime.timedelta(days=1)
+        self.assertEqual(library.collected_today(counts, tomorrow), 0)
+        self.assertEqual(library.collected_today({}), 0)
 
     def test_orphan_not_reassigned_or_reused(self):
         p = self.episode(999001, 'aborted').path
