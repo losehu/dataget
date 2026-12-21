@@ -204,8 +204,9 @@ class HomingFeedbackGuard:
         return True
 
 
-# Handoff limits only. Completion still requires 0.5 deg for 0.5 seconds.
-FINAL_MOVEJ_MAX_DEG = 2.5
+# The final low-speed correction is limited to the checked standby envelope.
+# Completion still requires 0.5 deg for 0.5 seconds.
+FINAL_MOVEJ_MAX_DEG = 2.75
 FINAL_MOVEJ_MODE = (1, 1, 5, 0, 0, 0, 0, 0)
 
 
@@ -412,7 +413,7 @@ class Controller:
             request = dict(leader_first=tick is not None, plan=plan, prims=result['prims'], summary=plan.summary(), start=start,
                            png=result['png'], speed=hc['joint_speed_deg_s'],
                            leader_speed_pct=hc['leader_speed_pct'],
-                           finish_movej=hc['planner'] == 'standby')
+                           finish_movej_limit_deg=FINAL_MOVEJ_MAX_DEG if hc['planner'] == 'standby' else None)
             self.home_decision.clear()
             self.home_approved = False
             ready = time.monotonic()
@@ -711,7 +712,9 @@ class Controller:
                 except RuntimeError as error:
                     raise RuntimeError('回零轨迹跟踪异常（可能碰到东西）：%s' % error)
             degrees = np.degrees(q[:6])
-            arm.error = float(np.max(np.abs(np.degrees(q[:6]-target))))
+            difference = np.degrees(q[:6]-target)
+            worst_joint = int(np.argmax(np.abs(difference)))
+            arm.error = float(abs(difference[worst_joint]))
             if arm.reached and arm.error > 1:
                 raise RuntimeError(arm.channel + ' 已回位后位置偏离，停止保护')
             if arm.error < arm.best_error-.1:
@@ -729,8 +732,10 @@ class Controller:
                     if arm.endpoint_sent is None or source <= arm.endpoint_sent:
                         return
                     if observed-arm.endpoint_sent > 1.0:
-                        raise RuntimeError('%s 轨迹结束后未满足 MOVE J 切换条件，最大误差 %.2f°，停止保护'
-                                           % (arm.channel, arm.error))
+                        raise RuntimeError(
+                            '%s 轨迹结束后未满足 MOVE J 切换条件，J%d 偏差 %+.2f°，要求各关节 ≤ %.2f° 且反馈连续，停止保护'
+                            % (arm.channel, worst_joint + 1, difference[worst_joint], FINAL_MOVEJ_MAX_DEG)
+                        )
                     if (arm.error > FINAL_MOVEJ_MAX_DEG or observed-source > .05
                             or max(ts[:3])-source > .05):
                         arm.near_since = None
@@ -749,7 +754,7 @@ class Controller:
                     arm.previous = arm.settled_since = None
                     arm.best_error, arm.last_progress = arm.error, now
                     print('从臂切换 MOVE J 5%%，各关节误差(°) %s' %
-                          np.round(degrees-np.degrees(target), 3).tolist(), flush=True)
+                          np.round(difference, 3).tolist(), flush=True)
                     return
                 if source <= arm.final_sent:
                     return
@@ -763,9 +768,8 @@ class Controller:
             arm.done = arm.settled_since is not None and source-arm.settled_since >= .5
             arm.reached = arm.reached or arm.done
             if not stable and now-arm.last_progress > 5:
-                worst = int(np.argmax(np.abs(degrees-np.degrees(target)))) + 1
                 raise RuntimeError('%s 回位 5 秒无进展，停止保护（J%d 误差 %.2f°）' %
-                                   (arm.channel, worst, arm.error))
+                                   (arm.channel, worst_joint + 1, arm.error))
 
         leader = make_arm(self.cfg['leader'], self.leader, leader_bus)
         finish_movej = False

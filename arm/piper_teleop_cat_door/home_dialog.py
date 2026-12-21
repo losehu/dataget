@@ -19,8 +19,9 @@ class HomePlanDialog:
                 '离地最低点：起点 %.0f mm → 全程最低 %.0f mm（不会比起点更低）· 规划 %.1f 秒'
                 % (start, sm['method'], sm['duration_s'], request['speed'], request['leader_speed_pct'],
                    sm['start_ground_clearance_mm'], sm['min_ground_clearance_mm'], sm['planning_s']))
-        if request.get('finish_movej'):
-            text += '\n从臂走完预览轨迹后，距待机位各关节均不超过 2.5° 时切换 MOVE J 5% 完成回位。'
+        finish_limit = request.get('finish_movej_limit_deg')
+        if finish_limit is not None:
+            text += '\n从臂走完预览轨迹后，各关节距待机位不超过 %.2f° 且反馈连续时，切换 MOVE J 5%% 完成回位。' % finish_limit
         tk.Label(self.top, text=text, font=FONT, bg='white', justify='left', anchor='w').pack(fill='x', padx=10, pady=(8, 2))
         tk.Label(self.top, text='橙色＝当前位置　绿色＝回零位置　紫色＝动画　蓝线＝夹爪末端路径　灰色＝车体　棕色＝地面',
                  font=FONT, bg='white', fg='#555').pack(fill='x', padx=10)

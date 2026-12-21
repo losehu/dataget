@@ -15,7 +15,7 @@ class FinalMoveJ(TestCase):
         self.first_sample = self.switch = None
         self.modes = []
         self.residual = 1.991
-        self.stuck = self.cancel = self.freeze = False
+        self.stuck = self.cancel = self.freeze = self.excursion = False
         self.reader = NS(channel='netcan0', mode=None, vector=self.follower,
                          status=lambda: (bytes([1, 0, 1]), [True]*6))
         self.leader = NS(channel='can0', vector=lambda: (np.r_[self.target,0],self.stamps()),
@@ -39,6 +39,8 @@ class FinalMoveJ(TestCase):
         q = self.pose()
         if self.switch is not None and not self.stuck:
             q = self.target + (q-self.target)*max(0., 1.-(self.now-self.switch)/.25)
+        if self.excursion and self.switch is not None and self.now-self.switch >= .02:
+            q[1] = self.target[1] + np.radians(2.9)
         stamps = self.stamps()
         if self.freeze and self.now > 101.30:
             stamps[:] = 101.298
@@ -73,12 +75,26 @@ class FinalMoveJ(TestCase):
         self.assertEqual(self.modes[0][3],0xAD)
         self.assertTrue(all(m == (1,1,5,0,0,0,0,0) for m in self.modes[self.modes.index(ctl.FINAL_MOVEJ_MODE):]))
 
+    def test_residual_observed_on_arm_can_finish_at_low_speed(self):
+        self.residual = 2.61
+        self.c.home_plan.waypoints[0] = self.pose()
+        self.exercise()
+        self.assertGreaterEqual(self.switch-self.first_sample, self.duration+.12)
+        self.assertGreaterEqual(self.now-self.switch, .5)
+
     def test_too_far(self):
-        self.residual = 3.
+        self.residual = 2.76
         self.c.home_plan.waypoints[0] = self.pose()
         with self.assertRaisesRegex(RuntimeError,'切换条件'):
             self.exercise()
         self.assertIsNone(self.switch)
+
+    def test_excursion_after_handoff_still_stops(self):
+        self.residual = 2.61
+        self.excursion = True
+        self.c.home_plan.waypoints[0] = self.pose()
+        with self.assertRaisesRegex(RuntimeError, '末段 MOVE J 偏差.*超限'):
+            self.exercise()
 
     def test_stall_after_handoff(self):
         self.stuck = True
