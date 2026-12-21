@@ -77,7 +77,11 @@ class PreviewIntegration(unittest.TestCase):
         capture = NS(CameraFailure=CaptureFailure, CameraNotReady=NotReady,
                      LocalCameras=Mock(return_value=self.capture),
                      local_event=lambda status: self.link.last_status.update(acquisition=status))
-        with patch.dict(sys.modules, local_capture=capture, camera_modes=load('camera_modes'),
+        with patch.dict(sys.modules, board_library=load('board_library'),
+                        storage=NS(LOCAL=root)):
+            catalog_service=load('catalog_service')
+        self.catalog_root=root
+        with patch.dict(sys.modules, catalog_service=catalog_service, local_capture=capture, camera_modes=load('camera_modes'),
                         local_recorder=NS(LocalRecorder=Mock(return_value=self.recorder)),
                         wired_common=NS(ROOT=root, assert_wired=lambda _: None, config=None, key_bytes=None),
                         transport_profiles=NS(endpoint_profiles=None)):
@@ -146,6 +150,29 @@ class PreviewIntegration(unittest.TestCase):
         shape = (216, 384, 3) if split and self.profile['connection_profile'] == 'wifi' else (270, 480, 3)
         self.assertTrue(all(f['rgb'].shape == shape for f in viewer.previews().values()))
         return viewer
+
+    def test_board_catalog_round_trip(self):
+        from board_catalog import BoardCatalog
+        import h5py
+        self.recorder.lock=threading.Lock()
+        viewer=self.connect()
+        ui=BoardCatalog('/mnt/piper_cat',lambda:viewer)
+        self.addCleanup(ui.close)
+        idx=ui.reserve()
+        file=self.catalog_root/'raw'/('episode_%06d.pending.hdf5'%idx)
+        file.parent.mkdir(exist_ok=True)
+        with h5py.File(file,'w') as f:
+            f.attrs.update(episode_id=idx,complete=True,quality_checked=True)
+            f.create_dataset('action',data=[1,2,3])
+        self.recorder.report=dict(request='abc',path=str(file),quality=dict(issues=[]),frames=3)
+        self.assertEqual(viewer.catalog_rpc('report',request='abc')['result']['frames'],3)
+        row=ui.pending(NS(episode_id=idx,start_rejected=False,request='abc',quality=dict(issues=[])))
+        self.assertEqual(ui.decide(row,True)['status'],'accepted')
+        self.assertEqual(ui.decide(row,True)['status'],'accepted')
+        self.assertEqual(ui.counts()['accepted'],1)
+        with self.assertRaises(RuntimeError):
+            ui.decide(row,False)
+        self.assertFalse(viewer.errors)
 
     def test_wired_split_preserves_existing_dimensions(self):
         self.profile['connection_profile'] = 'ethernet'

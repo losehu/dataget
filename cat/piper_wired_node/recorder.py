@@ -557,6 +557,9 @@ class Episode:
                         time_alignment='Cat monotonic V4L2, CAN RX and completed enqueue. Host input joined by exact Cat enqueue timestamp.',
                         control_semantics='ARM intent and diagnostic samples. target_backfilled rows never reached CAN. Training action and observations/qpos come from local_can.',
                         local_can_payload='feedback: 8 bytes per CAN ID. commands: 0x155 first 32 bytes or 0x15a all 56 bytes including gripper.')
+                if self.timeline is not None and self.cfg.get('independent_recording'):
+                    f.attrs.update(recording_mode='cat_independent_v1',
+                                   leader_semantics='No host trajectory or control samples stored')
                 writer = None
                 if hardware:
                     # Identify the format even if importing/starting the encoder fails.
@@ -632,7 +635,10 @@ class Episode:
                     # separate cycle-to-enqueue statistic on every transport.
                     sample_age = anchor['t'] - sample['t_send']
                     try:
-                        stale_samples += classify_control_sample_age(sample_age, hard_sample_age) == 'stale'
+                        if self.timeline is not None:
+                            stale_samples += sample_age > CONTROL_SAMPLE_MAX_AGE
+                        else:
+                            stale_samples += classify_control_sample_age(sample_age, hard_sample_age) == 'stale'
                     except QualityAbort as error:
                         # Preserve the last one or two previously valid rows
                         # for inspection in the aborted file.
@@ -752,7 +758,10 @@ class Episode:
                         max_sample_age = float(ages.max())
                         stale_samples = int((ages > CONTROL_SAMPLE_MAX_AGE).sum())
                     self.timeline.join_local_base(f)
-                    self.timeline.join_host(f)
+                    if not self.cfg.get('independent_recording'):
+                        self.timeline.join_host(f)
+                    from action_alignment import finalize_feedback
+                    finalize_feedback(f, self.append_batch)
                 elif (self.cfg.get('recording_host') == 'cat' and not self.diagnostic
                         and not self.discard_requested and 'control/state_times' in f):
                     # Later control samples may contain feedback captured before
@@ -936,10 +945,16 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
                 command_batches=len(f.get('local_can/commands/monotonic', [])),
                 realigned_frames=int(f.attrs.get('local_can_realigned_frames', 0)),
                 host_metadata_matched_frames=count)
-            if count != n or not count:
+            if f.attrs.get('recording_mode') == 'cat_independent_v1':
+                report['recording_mode'] = 'cat_independent_v1'
+                report['local_can'].pop('host_metadata_matched_frames')
+                if bool(f.attrs.get('operator_discarded')):
+                    report['local_can']['host_metadata_matched_frames'] = 0
+            elif count != n or not count:
                 report['issues'].append('Cat 本地动作与主机辅助数据未完整匹配，禁止训练导出')
         report['frames'] = n
-        from action_alignment import inspect_actions
+        from action_alignment import inspect_actions, FEEDBACK_LABEL
+        feedback_labels = f.attrs.get('action_source') == FEEDBACK_LABEL
         inspect_actions(f, cfg, report, n)
         if error:
             report['issues'].append('异常中止: ' + error)
@@ -1042,11 +1057,13 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
         if n and 'timing/anchor_monotonic' in f and 'timing/action_sent_monotonic' in f:
             anchors = f['timing/anchor_monotonic'][:]
             delta = (anchors - f['timing/action_sent_monotonic'][:]) * 1000
-            report['image_passive_sample_skew_ms' if f.attrs.get('diagnostic', False) else 'image_action_skew_ms'] = metrics(delta)
+            report['image_passive_sample_skew_ms' if f.attrs.get('diagnostic', False) else ('image_command_skew_ms' if feedback_labels else 'image_action_skew_ms')] = metrics(delta)
             limit = cfg.get('max_image_action_skew_ms', 20)
             report['image_action_export_limit_ms'] = limit
             invalid = ~np.isfinite(delta) | (delta < 0) | (delta > limit)
-            if np.any(invalid):
+            if feedback_labels:
+                report['command_skew_over_limit_frames'] = int(invalid.sum())
+            elif np.any(invalid):
                 report['issues'].append('图像-动作时间差有 %d 帧不在 0–%g ms 范围，禁止训练导出' %
                                         (int(invalid.sum()), limit))
             if 'timing/control_monotonic' in f:
@@ -1076,7 +1093,7 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             report['control_timing_gaps'] = gaps
             report['control_interval_ms'] = metrics(deltas * 1000)
             if gaps:
-                report['issues'].append('控制样本间隔异常 %d 次（最大 %.2f ms，阈值 %.2f ms）' %
+                report['warnings' if feedback_labels else 'issues'].append('控制样本间隔异常 %d 次（最大 %.2f ms，阈值 %.2f ms）' %
                                         (gaps, deltas.max() * 1000, interval_limit * 1000))
             if np.any(deltas <= 0):
                 report['issues'].append('控制样本时间戳未严格递增')
@@ -1092,7 +1109,9 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
                 text = ('图像配到的控制样本偏旧 %d 帧（共 %d 帧，占 %.2f%%，最大 %.1f ms，阈值 %.0f ms）'
                         % (stale, len(ages), ratio * 100, ages.max(), limit))
                 # 偶尔几帧只是标记；占比过高说明这条的时间对齐整体不可信，挑出来人工审。
-                report['issues' if ratio > .02 else 'warnings'].append(text)
+                if feedback_labels:
+                    text = '原始指令诊断（不作为训练动作）：' + text
+                report['issues' if ratio > .02 and not feedback_labels else 'warnings'].append(text)
         if 'timing/control_command_ack_lag' in f:
             # Retain the legacy column name. It excludes the ACK return trip.
             lag = np.asarray(f['timing/control_command_ack_lag'][:], dtype=float) * 1000

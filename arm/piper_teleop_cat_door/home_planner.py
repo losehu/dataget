@@ -132,8 +132,12 @@ def hull2d(p):
 
     def half(points):
         h = []
-        for q in points:
-            while len(h) >= 2 and np.cross(h[-1] - h[-2], q - h[-2]) <= 0:
+        # Equivalent 2D determinant, avoiding one NumPy dispatch per turn.
+        for q in points.tolist():
+            while len(h) >= 2:
+                a, b = h[-2], h[-1]
+                if (b[0]-a[0])*(q[1]-a[1]) - (b[1]-a[1])*(q[0]-a[0]) > 0:
+                    break
                 h.pop()
             h.append(q)
         return h

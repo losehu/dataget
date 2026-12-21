@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from control import Controller, PassiveSampler, LEADER_MOUNT_RIGHT
+from control import leader_first, Controller, PassiveSampler, LEADER_MOUNT_RIGHT
 from hardware import Cameras, CanReader, FramesUnavailable, arm_locks, check_interfaces, emergency, transmit, query_firmware, restore_leader_drag
 from recorder import Episode
 from library import Library, collected_today
@@ -42,6 +42,8 @@ ROOT = Path(__file__).resolve().parent
 class App:
     def __init__(self, cfg, config_path, diagnostic_seconds=0):
         self.cfg, self.config_path = cfg, config_path
+        self.early_home = self.read_early_home()
+        self.start_label = '主臂先回 5% · 从臂确认后跟随' if self.early_home else '回位并启动跟随'
         self.control = None
         self.home_dialog = None
         self.episode = None
@@ -72,8 +74,12 @@ class App:
         # 0.1 ms: with 1 ms, a 1 ms-CPU control step was stretched to 13-17 ms
         # waiting for the GIL behind UI/preview threads (GIL convoy).
         sys.setswitchinterval(.0001)
-        self.library = None if diagnostic_seconds else Library(cfg['data_root'], write_behind=True)
+        from board_catalog import BoardCatalog
         self.cameras = Cameras(cfg)
+        self.library = None if diagnostic_seconds else (
+            BoardCatalog(cfg['data_root'], lambda: self.cameras) if cfg.get('record_on_nvidia')
+            else Library(cfg['data_root'], write_behind=True))
+        self.initial_catalog = True
         self.leader, self.follower = CanReader(cfg['leader']), CanReader(cfg['follower'])
         self.window = tk.Tk()
         self.jobs = SerialJobs(self.window)
@@ -120,8 +126,7 @@ class App:
         live_archive_ui.start(self)
         base_feed_ui.start(self)
         self.window.after(100, self.tick)
-        if self.library and self.library.counts()['pending']:
-            self._record_notice('等待审查', '有待审记录，点“待审”可继续核对')
+
 
     def _record_notice(self, phase, text):
         """UI state between recordings, including reservation, review and commit."""
@@ -258,6 +263,8 @@ class App:
         def complete():
             if result:
                 for name,resource in result['resources'].items():setattr(self,name,resource)
+                if hasattr(self.library,'catalog_camera'):
+                    self.library.catalog_camera(lambda: self.cameras)
                 self.transport_name=result['profile']
                 self.cfg['connection_profile']=self.transport_name
                 self.transport_failed=False
@@ -277,7 +284,7 @@ class App:
             self.transport_label.set(PROFILES[self.transport_name]['label'])
             self.busy=self.switching_transport=False
             self.transport_selector.configure(state='readonly');self.mode_selector.configure(state='readonly')
-            self.start_button.configure(state='disabled' if self.transport_failed else 'normal',text='回位并启动跟随')
+            self.start_button.configure(state='disabled' if self.transport_failed else 'normal',text=self.start_label)
             if self.close_after_transport:self.close()
         self.window.after(0,complete)
 
@@ -502,6 +509,11 @@ class App:
         except Exception as e:
             self.status.set(explain(e, self.cfg))
 
+    @staticmethod
+    def read_early_home():
+        path = ROOT / 'home_plan.json'
+        return path.exists() and leader_first(json.loads(path.read_text()))
+
     def start_motion(self):
         if not self.idle_for_setup():
             return
@@ -581,6 +593,9 @@ class App:
         self.last_ctrl_error = None
         if self.record_phase == '录制失败':
             self._record_notice(None, '未开始记录')
+        if self.read_early_home() != self.early_home:
+            self.status.set('主臂启动方式已更改，请重新打开程序后再回位。')
+            return
         self.log('operator_requested_start_follow', preset=selected_preset(self.cfg))
         try:
             link = get_link()
@@ -592,7 +607,8 @@ class App:
             self.log('follow_start_failed', reason=describe(error), preset=selected_preset(self.cfg))
             self.status.set('未启动：' + explain(error, self.cfg))
             return
-        self.status.set('自动准备与双臂回位：先规划从臂回零轨迹并弹窗确认（确认前不使能、不动）。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。'
+        self.status.set('检查后主臂先以 5% 回位，勿拖动。请支撑从臂，确认轨迹后从臂才运动。Esc 停止双臂。'
+                        if self.early_home else '自动准备与双臂回位：先规划从臂回零轨迹并弹窗确认（确认前不使能、不动）。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。'
                         if self.control.home_cfg.get('enabled') else
                         '自动准备与双臂同时回位中：J1=-90°，其余0°。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。')
 
@@ -790,7 +806,7 @@ class App:
             if not self.diagnostic_seconds:
                 active = self.control.thread.is_alive()
                 self.start_button.configure(state='disabled' if active else 'normal',
-                                            text='跟随中' if self.control.ready else ('准备/回位中…' if active else '回位并启动跟随'))
+                                            text='跟随中' if self.control.ready else ('准备/回位中…' if active else self.start_label))
                 self.follow_status.set(('跟随中 · 主臂静默，追到最后位置后保持；在线检查正常'
                                         if self.control.leader_holding else '跟随中 · ARM → %s → LubanCat · 120 Hz' % transport_label(self.cfg))
                                        if self.control.ready else (device_names(self.control.phase, self.cfg) if active else
@@ -836,6 +852,10 @@ class App:
         if self.library:
             try:
                 counts = self.library.counts()
+                if getattr(self,'initial_catalog',False):
+                    self.initial_catalog = False
+                    if counts['pending'] and not self.episode and not self.busy:
+                        self._record_notice('等待审查', '有待审记录，点“待审”可继续核对')
                 self.counter.set('今日采集 %d 条（含已归档） | 板上保留 %d 条（合格 %d · 带问题 %d） | 本次 %d 条 | 待审查 %d 条 | 下次编号 %06d' %
                                  (collected_today(counts), counts['accepted'] + counts['retained_issues'], counts['accepted'], counts['retained_issues'],
                                   self.session_saved, counts['pending'], self.library.data['next_id']))
@@ -1007,7 +1027,7 @@ class App:
             self._record_notice(None, ('✓ 已保留' if keep else '已丢弃') + '第 %06d 条 · 回车开始下一条' % saved['id'])
             quality = saved.get('quality', {})
             report = '已丢弃；' if not keep else ('已标记质量问题；' if quality.get('issues') else '质量通过；')
-            for key, label in [('camera_pair_skew_ms', '相机间'), ('image_action_skew_ms', '图像与动作')]:
+            for key, label in [('camera_pair_skew_ms', '相机间'), ('image_feedback_skew_ms', '图像与从臂反馈'), ('image_action_skew_ms', '图像与动作')]:
                 value = quality.get(key, {}).get('max')
                 if value is not None:
                     report += '%s最大时间差 %.1f ms；' % (label, value)
@@ -1114,6 +1134,7 @@ def main():
     parser.add_argument('--config', type=Path, default=ROOT / 'config.json')
     parser.add_argument('--check', action='store_true', help='read-only CAN + camera check; firmware queries only, no motion')
     parser.add_argument('--diagnostic', type=float, default=0, help='read-only camera recording test, seconds; never training data')
+    parser.add_argument('--connection-prepared', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     cfg = json.loads(args.config.read_text())
     if not args.check and not args.diagnostic:
@@ -1121,7 +1142,18 @@ def main():
         if cfg.get('use_motion_process') is True:
             from wired_client import use_motion_process
             use_motion_process()
-        ensure_startup_connection(cfg)
+        if args.connection_prepared:
+            # The picker already selected and mounted this link. Never retry via
+            # the legacy fallback chooser after a different link was selected.
+            from wired_common import config, assert_wired
+            network = config()
+            cfg['connection_profile'] = current_profile(network)
+            assert_wired(network)
+            require_storage(cfg)
+            Path(cfg['data_root']).stat()
+            get_link().require_ready(4)
+        else:
+            ensure_startup_connection(cfg)
     check_interfaces(cfg)
     if args.check:
         readers = [CanReader(cfg[c]) for c in ('leader', 'follower')]

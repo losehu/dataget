@@ -70,12 +70,13 @@ class LocalCanEpisode(unittest.TestCase):
             np.testing.assert_allclose(row['state'], [np.pi/180] + [0.]*6)
             self.assertLess(max(ages), 25.)
 
-    def record(self, kind=0x155, fault=None, *, local_base=False, control_stream=False):
+    def record(self, kind=0x155, fault=None, *, local_base=False, control_stream=False, independent=False):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         cfg = dict(data_root=folder.name, fps=30, control_hz=120, width=32, height=32,
                    max_image_action_skew_ms=20, connection_profile='wifi', camera_backend='synthetic',
                    cameras=[dict(name='cam%d' % n, serial=str(n)) for n in range(3)])
+        cfg["independent_recording"] = independent
         if local_base:
             cfg.update(base_command_source='cat_local', base_command_required=True,
                        base_command_max_age_s=.3, base_command_control_stream=control_stream)
@@ -138,7 +139,8 @@ class LocalCanEpisode(unittest.TestCase):
                 delta = -.006 if name == 'cam1' and fault in ('earlier_view', 'late_view') else 0
                 frames.append(dict(t=anchor + delta, arrival_t=anchor+.01, number=i, clock_valid=True,
                                    device_ms=anchor*1000, domain='synthetic', jpeg=b'offline'))
-        ctrl.add(rows[0])
+        if not independent:
+            ctrl.add(rows[0])
         late = deque()
         if fault in ('late_local', 'late_view'):
             # Deliver the final two cycles only after the image was written.
@@ -155,7 +157,7 @@ class LocalCanEpisode(unittest.TestCase):
                 if ep.frames == 3 and late:
                     feed.packets.extend(late)
                     late.clear()
-                for row in rows[1:]:
+                for row in ([] if independent else rows[1:]):
                     ctrl.add(row)
                 ep.finish()
             return {}
@@ -182,7 +184,7 @@ class LocalCanEpisode(unittest.TestCase):
         self.assertIn('历史补发', ep.error)
         ep = self.record(fault='earlier_view')
         self.assertEqual(ep.quality['issues'], [])
-        self.assertAlmostEqual(ep.quality['view_action_skew_ms']['cam1']['max'], 5.33333, places=3)
+        self.assertAlmostEqual(ep.quality['view_command_skew_ms']['cam1']['max'], 5.33333, places=3)
         with h5py.File(ep.path) as f:
             np.testing.assert_array_equal(f['leader/qpos'][:][:, 0], [2, 6, 10])
 
@@ -198,11 +200,50 @@ class LocalCanEpisode(unittest.TestCase):
         ep = self.record(fault='three_lost')
         self.assertEqual(ep.quality['target_backfilled_samples'], 3)
         self.assertEqual(ep.quality['target_backfilled_frames'], 0)
-        self.assertTrue(any('图像-动作' in s for s in ep.quality['issues']))
+        self.assertEqual(ep.quality['issues'], [])
+        self.assertEqual(ep.quality['command_skew_over_limit_frames'],1)
+        self.assertEqual(ep.quality['image_feedback_skew_ms']['invalid'],0)
         with h5py.File(ep.path) as f:
             self.assertEqual(len(f['local_can/commands/monotonic']), 10)
             self.assertAlmostEqual(f['timing/control_sample_age'][1], .028)
             np.testing.assert_array_equal(f['leader/qpos'][:][:, 0], [3, 4, 11])
+
+    def test_bad_feedback_and_label_are_rejected(self):
+        from action_alignment import inspect_actions
+        for key in ('action','observations/qpos','timing/action_feedback_monotonic',
+                    'timing/state_source_monotonic','original_command','timing/cam2/capture_monotonic'):
+            ep = self.record()
+            with h5py.File(ep.path,'r+') as f:
+                cfg = json.loads(f.attrs['config_json'])
+                data=f[key][:]
+                data[0] -= .03
+                f[key][:]=data
+                report = {'issues':[]}
+                inspect_actions(f,cfg,report,3)
+                self.assertTrue(report['issues'],key)
+
+    def test_independent_recording(self):
+        from action_alignment import inspect_actions
+        for kind in (0x155,0x15a):
+            with self.subTest(kind=kind), patch('base_local.Reader') as reader:
+                reader.return_value.samples.side_effect = lambda stamps: [
+                    ((.4,-.2,0.),t-.001) for t in stamps]
+                ep = self.record(kind, 'late_local', local_base=True, independent=True)
+                self.assertIsNone(ep.error)
+                self.assertEqual(ep.quality['issues'],[])
+                self.assertEqual(ep.quality['recording_mode'],'cat_independent_v1')
+                with h5py.File(ep.path,'r+') as f:
+                    self.assertNotIn('control/t',f)
+                    self.assertNotIn('leader/qpos',f)
+                    np.testing.assert_array_equal(f['action'][:], f['observations/qpos'][:][[1,2,2]])
+                    np.testing.assert_allclose(f['base/command'][:],[[.4,-.2,0.]]*3)
+                    self.assertEqual(len(f['local_can/commands/monotonic']),13)
+                    data=f['original_command'][:]
+                    data[1,0]+=.1
+                    f['original_command'][:]=data
+                    report={'issues':[]}
+                    inspect_actions(f,json.loads(f.attrs['config_json']),report,3)
+                    self.assertTrue(report['issues'])
 
     def test_direct_base_uses_actual_can_time_even_on_late_realign(self):
         for stream in (False, True):
@@ -302,7 +343,10 @@ class LocalCanEpisode(unittest.TestCase):
                     np.testing.assert_allclose(f['observations/qpos'][:], self.feedback[chosen])
                     np.testing.assert_array_equal(f['timing/state_source_monotonic'][:],
                                                   np.array(self.stamps).reshape(-1, 4)[chosen])
-                    for src, dest in [('action', 'action'), ('leader', 'leader/qpos'),
+                    np.testing.assert_array_equal(f['action'][:], f['observations/qpos'][:][[1,2,2]])
+                    np.testing.assert_array_equal(f['timing/action_feedback_monotonic'][:],
+                                                  f['timing/state_source_monotonic'][:][[1,2,2]])
+                    for src, dest in [('action', 'original_command'), ('leader', 'leader/qpos'),
                                       ('leader_raw', 'leader/raw_qpos'), ('base_cmd', 'base/command'),
                                       ('t', 'timing/control_monotonic'), ('leader_hold', 'timing/leader_hold'),
                                       ('leader_times', 'timing/leader_source_monotonic'),
@@ -332,7 +376,11 @@ class LocalCanEpisode(unittest.TestCase):
             with self.subTest(fault=fault):
                 ep = self.record(fault=fault)
                 self.assertIsNone(ep.error)
-                self.assertTrue(any(issue in s for s in ep.quality['issues']), ep.quality['issues'])
+                if fault == 'old_action':
+                    self.assertEqual(ep.quality['issues'], [])
+                    self.assertEqual(ep.quality['command_skew_over_limit_frames'],1)
+                else:
+                    self.assertTrue(any(issue in s for s in ep.quality['issues']), ep.quality['issues'])
                 with h5py.File(ep.path, 'r') as f:
                     anchors = f['timing/anchor_monotonic'][:]
                     self.assertTrue(np.all(f['timing/action_sent_monotonic'][:] <= anchors))

@@ -21,6 +21,7 @@ Settings: the app's live_archive.json (NOT config.json, which teleop.py rewrites
 follow start), overridden by the command line.
 """
 import argparse
+import follow_gate
 import contextlib
 import ctypes
 import datetime
@@ -525,7 +526,8 @@ class Archiver:
                                  current=dict(rel=rel, done=got, size=s[2],
                                               mb_s=round((got - base) / 1e6 / max(time.monotonic() - t0, 1e-3), 1)))
                 elif kind == 'pause':
-                    self.publish(state='paused_recording' if head.get('recording') else 'paused_quiet',
+                    self.publish(state='paused_follow' if head.get('following') else
+                                 'paused_recording' if head.get('recording') else 'paused_quiet',
                                  recording=bool(head.get('recording')))
                     t0, base = time.monotonic(), got
                 elif kind == 'end':
@@ -823,6 +825,10 @@ class Archiver:
         result = 0
         while not stop:
             try:
+                if follow_gate.active():
+                    self.publish(state='paused_follow',current=None)
+                    time.sleep(.25)
+                    continue
                 self.maintain_compressor()
                 peer = mounted_peer()
                 if remote is not None and peer != self.status.get('peer'):

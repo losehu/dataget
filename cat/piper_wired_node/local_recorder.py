@@ -235,6 +235,12 @@ class LocalRecorder:
                 if 'requested_wall' in message:
                     cfg.update(record_requested_wall=message['requested_wall'],
                                record_requested_monotonic=message['requested_nvidia_monotonic'])
+                # Do not accept an arbitrary config flag as a format negotiation.
+                cfg.pop('independent_recording', None)
+                if message.get('local_record_v1') is True:
+                    if diagnostic or message.get('history') or not message.get('has_controller'):
+                        raise ValueError('无效的板端独立采集请求')
+                    cfg['independent_recording'] = True
                 samples=Samples(diagnostic, profile=self.profile, cfg=cfg, local_can=not diagnostic)
                 for sample in message.get('history',[]):samples.add(sample)
                 controller=samples if message.get('has_controller') else None
@@ -260,6 +266,10 @@ class LocalRecorder:
                     raise ValueError('Invalid ARM drop count')
                 if dropped:
                     self.episode.arm_dropped_samples = max(self.episode.arm_dropped_samples, dropped)
+                if (kind in ('SEAL','SAMPLES') and
+                        getattr(self.episode,'cfg',{}).get('independent_recording')):
+                    self.episode.finish('独立采集拒绝主机辅助流',quality_only=True)
+                    return
                 if kind=='SAMPLES':
                     if not self.episode.stop.is_set():
                         try:

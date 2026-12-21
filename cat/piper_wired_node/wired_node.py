@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """NVIDIA CAN endpoint. Passive until a new operator-authorized control lease."""
 from collections import deque
+import base64
 import errno
 import fcntl
 import json
@@ -15,6 +16,8 @@ import struct
 import time
 import uuid
 import wifi_trace
+from compact_wire import AcquisitionStatusEncoder, EFFORT_V1, STATUS_V1, TARGET_MAGIC, TARGET_V1, decode_target
+from effort_trace import EffortTrace
 
 from wired_common import (CAN_FRAME, age_rejection, assert_wired, can_socket, config, damping_stop,
                           LEGACY_GRIPPER_LIMIT, checked_gripper_effort,
@@ -40,6 +43,90 @@ RECOVERED = 'history'  # third element of an ACK tail entry: recorded, never on 
 def route_timing(route):
     """Only the locally paired ingress, never command data, selects timing."""
     return link_timing((route or {}).get('connection_profile'))
+
+
+DRIVERS = tuple(range(0x261, 0x267))
+SAFETY_IDS = (0x2A1, 0x2A8) + DRIVERS
+
+
+# Only coalesce continuous measurements. Preserve firmware replies, mode
+# transitions and other events in full and in order. The recorder has its
+# own unfiltered CAN tap, upstream of this network encoding.
+SENSORS = frozenset((*range(0x251, 0x257), *range(0x2A5, 0x2A9)))
+SAMPLE = struct.Struct('!Hd8s')
+
+
+def feedback_batches(pending, compact):
+    if compact:
+        latest, events = {}, []
+        for item in pending:
+            cid, data, stamp = item
+            if cid in SENSORS and len(data) == 16:
+                latest[cid] = SAMPLE.pack(cid, stamp, bytes.fromhex(data))
+            elif cid not in DRIVERS:
+                events.append(item)
+        packed = base64.b64encode(b''.join(latest.values())).decode('ascii')
+        if packed:
+            yield dict(snapshot=packed, frames=events[:8])
+            events = events[8:]
+        pending = events
+    for start in range(0, len(pending), 12):
+        yield dict(frames=pending[start:start+12])
+
+
+class FollowerGuard:
+    """Check on CAN arrival, before each follow write and without any UDP traffic."""
+    def __init__(self):
+        self.samples = {}
+        self.active = False
+        self.limit = .25
+
+    def observe(self, cid, data, stamp):
+        if cid not in SAFETY_IDS:
+            return None
+        if len(data) != 8:
+            return '从臂 CAN 长度异常 ' + hex(cid)
+        old = self.samples.get(cid)
+        if old and stamp < old[1]:
+            return '从臂 CAN 时间戳倒退 ' + hex(cid)
+        self.samples[cid] = (data, stamp)
+        if cid == 0x2A1:
+            if data[1] or any(data[6:8]):
+                return '从臂保护 arm_status=%d error=%d' % (data[1], int.from_bytes(data[6:8], 'big'))
+            if data[0] != 1 or data[2] not in (1, 6):
+                return '从臂控制模式异常'
+        elif cid == 0x2A8:
+            if data[6] & 0x3f or data[7]:
+                return '从臂夹爪故障或模式异常'
+        elif data[5] != 0x40:
+            return '从臂 J%d 驱动故障或失能 flags=0x%02x' % (cid-0x260, data[5])
+        return None
+
+    def check(self, now):
+        for cid in SAFETY_IDS:
+            sample = self.samples.get(cid)
+            if not sample or not 0 <= now-sample[1] <= self.limit:
+                return '从臂本地 CAN 反馈超时 ' + hex(cid)
+        return None
+
+    def begin(self, now, timing):
+        self.limit = max(.25, timing['follower_feedback_stale'])
+        reason = self.check(now)
+        if reason:
+            return reason
+        if self.active:
+            return None
+        for cid in SAFETY_IDS:
+            reason = self.observe(cid, *self.samples[cid])
+            if reason:
+                return reason
+        self.active = True
+        return None
+
+    def summary(self):
+        # Oldest CAN timestamp, never the time of the retransmission.
+        return dict(flags=[self.samples[c][0][5] for c in DRIVERS],
+                    oldest=min(self.samples[c][1] for c in DRIVERS))
 
 
 class GuardState:
@@ -222,11 +309,13 @@ def pong_fields(message):
 
 
 def apply_command(bus, state, recovery, operation, message, timing=WIRED_TIMING, *,
-                  gripper_limit=LEGACY_GRIPPER_LIMIT):
+                  gripper_limit=LEGACY_GRIPPER_LIMIT, safety=None, remote_effort=True):
     """Apply one authenticated, sequenced command under the watchdog lock."""
     frames = validate_frames(message['frames'], gripper_limit=gripper_limit)
     readonly = all(cid == 0x4AF for cid, _ in frames)
     ids = [cid for cid, _ in frames]
+    if not remote_effort and (any(cid in MIT_IDS for cid in ids) or MIT_MODE_FRAME in frames):
+        raise ValueError('MIT 跟随需要高频电流订阅')
     mit_target = message.get('follow') is True and ids[:6] == MIT_IDS
     follow_target = (message.get('follow') is True and ids[:3] == [0x155, 0x156, 0x157]) or mit_target
     follow_mode = message.get('follow') is True and frames in ([FOLLOW_MODE_FRAME], [MIT_MODE_FRAME])
@@ -287,6 +376,10 @@ def apply_command(bus, state, recovery, operation, message, timing=WIRED_TIMING,
             state.armed.value = True
         if refresh_mode:
             frames.insert(0, MIT_MODE_FRAME if refresh_mode == 'mit' else FOLLOW_MODE_FRAME)
+        if safety is not None and not readonly and (safety.active or message.get('follow') is True):
+            reason = safety.begin(time.monotonic(), timing)
+            if reason:
+                raise ValueError(reason)
         send_can(bus, frames)
         sent_at = time.monotonic()
         if streaming:
@@ -541,6 +634,13 @@ def main():
     client_seq = motion_seq = heartbeat_seq = ping_seq = stop_seq = -1
     wifi_order = False
     sequence = 0
+    compact = False
+    compact_status = None
+    binary_target = False
+    effort_subscription = False
+    remote_effort = True
+    effort_trace = EffortTrace.open(wifi_trace.trace_dir())
+    safety = FollowerGuard()
     pending = []
     high_speed_sent = {}
     last_status = last_frames = 0.0
@@ -593,6 +693,7 @@ def main():
 
     def trip(force=False, reason='ARM 请求停止'):
         nonlocal last_damping_failure
+        safety.active = False
         failure = None
         targets.pending = None
         with state.lock:
@@ -646,7 +747,8 @@ def main():
             if not streaming and targets.highest and any(cid != 0x4AF for cid, _ in message['frames']):
                 raise ValueError('跟随中禁止混用同步运动指令')
             reply, rejection, resumed = apply_command(
-                bus, state, clock_recovery, operation, message, link, gripper_limit=gripper_limit)
+                bus, state, clock_recovery, operation, message, link, gripper_limit=gripper_limit,
+                safety=safety if compact else None, remote_effort=remote_effort)
         except (ValueError, KeyError, TypeError, OSError) as error:
             reject(message, subscriber, subscriber_cfg, error)
             if isinstance(error, RejectedCommandTime):
@@ -697,6 +799,13 @@ def main():
                     elif (local.get('type')=='ACQUISITION' and isinstance(local.get('t'),(int,float))
                           and 0<=time.monotonic()-local['t']<=.5):
                         acquisition=local
+            if safety.active:
+                if state.latched.value:
+                    safety.active = False
+                else:
+                    reason = safety.check(time.monotonic())
+                    if reason:
+                        trip(reason=reason)
             if bus in ready:
                 for _ in range(128):
                     try:
@@ -719,14 +828,23 @@ def main():
                         if level == 1 and kind == 35:
                             sec, ns = struct.unpack('=qq', value[:16])
                             stamp -= max(0, time.time()-(sec+ns/1e9))
+                    if cid in SAFETY_IDS:
+                        reason = safety.observe(cid, data[:length], stamp)
+                        if safety.active and reason:
+                            trip(reason=reason)
+                        if safety.active and cid in DRIVERS:
+                            continue
                     if (cid in (0x2A1, 0x2A5, 0x2A6, 0x2A7, 0x2A8, 0x4AF)
                             or 0x261 <= cid <= 0x266 or 0x150 <= cid <= 0x15F):
                         pending.append([cid, data[:length].hex(), stamp])
                         if feed.batch is not None and length == 8 and 0x2A5 <= cid <= 0x2A8:
                             feed.batch.append((stamp, cid, data))
-                    elif 0x251 <= cid <= 0x256 and stamp - high_speed_sent.get(cid, 0.0) >= .009:
-                        high_speed_sent[cid] = stamp   # joint current feedback, ~100 Hz each
-                        pending.append([cid, data[:length].hex(), stamp])
+                    elif 0x251 <= cid <= 0x256:
+                        if effort_trace is not None and length == 8:
+                            effort_trace.append(stamp, cid, data)
+                        if remote_effort and stamp - high_speed_sent.get(cid, 0.0) >= .009:
+                            high_speed_sent[cid] = stamp   # joint current feedback, ~100 Hz each
+                            pending.append([cid, data[:length].hex(), stamp])
             if sock in ready or targets.pending:
                 for _ in range(64):
                     try:
@@ -749,7 +867,12 @@ def main():
                     message = None
                     time_failure = None
                     try:
-                        message = decode(packet, key)
+                        if packet.startswith(TARGET_MAGIC):
+                            if (not binary_target or arrived_cfg is not subscriber_cfg or address != subscriber):
+                                raise ValueError('Binary TARGET from unnegotiated peer')
+                            message = decode_target(packet, key, client=client_id, boot=boot)
+                        else:
+                            message = decode(packet, key)
                         kind = message['type']
                         if kind == 'STOP':
                             failure = trip(force=True)
@@ -776,6 +899,16 @@ def main():
                                         assert_wired(arrived_cfg)
                                     except (OSError, RuntimeError, ValueError):
                                         continue
+                                compact = message.get('driver_guard_v1') is True
+                                compact_status = AcquisitionStatusEncoder() if message.get(STATUS_V1) is True else None
+                                if compact_status is not None:
+                                    compact_status.revision = sequence
+                                binary_target = (message.get(TARGET_V1) is True and domain == RAW_CLOCK
+                                                 and arrived_cfg.get('connection_profile') == 'wifi')
+                                effort_subscription = message.get(EFFORT_V1) is True and effort_trace is not None
+                                remote_effort = True
+                                high_speed_sent.clear()
+                                safety.active = False
                                 link = route_timing(arrived_cfg)
                                 client_seq = motion_seq = heartbeat_seq = ping_seq = stop_seq = -1
                                 wifi_order = (arrived_cfg.get('connection_profile') == 'wifi'
@@ -789,7 +922,14 @@ def main():
                             if log_rx:
                                 log_rx.pair(client_id, boot)
                                 log_rx.write(1, message)
-                            features = {}
+                            features = {'driver_guard_v1': True} if compact else {}
+                            if compact_status is not None:
+                                features[STATUS_V1] = True
+                                compact_status.next_full = 0.
+                            if binary_target:
+                                features[TARGET_V1] = True
+                            if effort_subscription:
+                                features[EFFORT_V1] = True
                             if arrived_cfg.get('connection_profile') == 'wifi' and domain == RAW_CLOCK:
                                 if wifi_order:
                                     features['wifi_order_v1'] = True
@@ -859,13 +999,21 @@ def main():
                             if reason is not None:
                                 time_failure = (at, reason, None, None, age[0])
                                 raise ValueError(reason)
+                            effort_mode = message.get('effort_feedback', 'full') if effort_subscription else 'full'
+                            if effort_mode not in ('local', 'full'):
+                                raise ValueError('Invalid effort feedback subscription')
                             with state.lock:
                                 if state.armed.value and not state.latched.value:
                                     raise ValueError('Follower is already owned by a running operation')
+                                remote_effort = effort_mode == 'full'
+                                high_speed_sent.clear()
+                                if not remote_effort:
+                                    pending[:] = [frame for frame in pending if not 0x251 <= frame[0] <= 0x256]
                                 operation = message['operation']
                                 used_operations.add(operation)
                                 heartbeat_seq = max(heartbeat_seq, seq)
                                 stop_seq = max(stop_seq, seq)
+                                safety.active = False
                                 state.armed.value = False
                                 state.stop_reason.value = b''
                                 state.latched.value = False
@@ -902,8 +1050,8 @@ def main():
                             report_time_rejection(message, arrived_cfg, *time_failure)
             now = time.monotonic()
             if subscriber and pending and now-last_frames >= link['frames_interval']:
-                for start in range(0, len(pending), 12):
-                    emit('FRAMES', frames=pending[start:start+12])
+                for batch in feedback_batches(pending, safety.active):
+                    emit('FRAMES', **batch)
                 pending.clear()
                 last_frames = now
             elif not subscriber:
@@ -912,9 +1060,11 @@ def main():
                 fresh=acquisition if acquisition and now-acquisition['t']<=.2 else None
                 if fresh and fresh['profile']!=subscriber_cfg.get('connection_profile','ethernet'):
                     fresh=None
-                emit('STATUS', latched=bool(state.latched.value), armed=bool(state.armed.value),
+                extra = {'drivers': safety.summary()} if safety.active and not state.latched.value else {}
+                emit('STATUS', **extra, latched=bool(state.latched.value), armed=bool(state.armed.value),
                      stop_reason=state.stop_reason.value.decode('utf-8', 'replace'),
-                     operation=operation, remote_time=now,acquisition=fresh)
+                     operation=operation, remote_time=now,
+                     **(compact_status.encode(fresh, now) if compact_status is not None else {'acquisition': fresh}))
                 last_status = now
             # Include latches raised by the independent guard. Subsequent stop
             # heartbeats for the same CLAIM must not flood the trace.
@@ -949,6 +1099,8 @@ def main():
             sock.close()
             if trace:
                 trace.close()
+            if effort_trace is not None:
+                effort_trace.close()
             local_sock.close();Path(local_path).unlink(missing_ok=True)
             feed.close()
             if can_events is not None:

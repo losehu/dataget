@@ -18,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from camera_roles import camera_manifest, write_export_camera_manifest, validate_recorded_camera_manifest
 from episode_video import copy_mp4, decode_mp4, embedded_mp4, frame_count, iter_rgb
-from action_alignment import inspect_actions
+from action_alignment import inspect_actions, FEEDBACK_LABEL
 from storage import MOUNT, require_nvidia_path, require_storage
 
 
@@ -117,7 +117,8 @@ def export(raw, output, include_diagnostics=False):
                 if audit['issues']:
                     print('skip invalid per-view/action timing:', p.name, audit['issues'])
                     continue
-            if not f.attrs.get('diagnostic', False) and 'timing/control_sample_age' in f:
+            if (not f.attrs.get('diagnostic', False) and 'timing/control_sample_age' in f
+                    and f.attrs.get('action_source') != FEEDBACK_LABEL):
                 ages = np.asarray(f['timing/control_sample_age'][:], dtype=float) * 1000
                 limit = float(recorded_cfg.get('max_image_action_skew_ms', 20))
                 if (not np.isfinite(limit) or limit <= 0 or not np.isfinite(ages).all()
@@ -160,6 +161,11 @@ def _write_dataset(files, partial):
             n = len(f['action'])
             if n < 2 or this_fps <= 0:
                 raise ValueError('Invalid frame count or fps: ' + str(source))
+            source_kind = f.attrs.get('action_source', 'command')
+            if config0 is None:
+                action_kind = source_kind
+            elif source_kind != action_kind:
+                raise ValueError('请分开导出原始指令和从臂实测动作录像')
             if config0 is None:
                 config0, fps, cameras = cfg, this_fps, names
                 camera_roles = camera_manifest(cfg)
@@ -208,13 +214,13 @@ def _write_dataset(files, partial):
                 st[key] = encode(f['observations/images/' + name], path, fps, cfg['width'], cfg['height'])
             episodes.append({'episode_index': index, 'tasks': [task], 'length': n})
             episode_stats.append({'episode_index': index, 'stats': st})
-            provenance.append({'episode_index': index, 'source': str(source.resolve()),
+            provenance.append({'episode_index': index, 'source': str(source.resolve()), 'action_source': source_kind,
                                'diagnostic': bool(f.attrs.get('diagnostic', False)),
                                'measured_fps': measured, 'units': str(f.attrs['units']),
                                'camera_roles': camera_manifest(cfg)})
             total += n
             print('exported', index, n, source.name, flush=True)
-    info = {'codebase_version': 'v2.1', 'robot_type': 'piper_single_follower',
+    info = {'codebase_version': 'v2.1', 'robot_type': 'piper_single_follower', 'action_source': action_kind,
             'total_episodes': len(files), 'total_frames': total, 'total_tasks': len(tasks),
             'total_videos': len(files) * len(cameras), 'total_chunks': (len(files)+999)//1000,
             'chunks_size': 1000, 'fps': fps, 'splits': {'train': '0:%d' % len(files)},

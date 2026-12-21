@@ -102,9 +102,9 @@ class HostReceiptRules(unittest.TestCase):
         return dict(target_seq=n, request=request, operation='op', ok=True,
                     sent=tail[-1][1], applied=tail)
 
-    def test_carried_history_is_sent_only_when_negotiated(self):
+    def test_never_send_carried_history(self):
         self.assertNotIn('history', self.submit(1))
-        self.assertEqual([e[0] for e in self.submit(2)['history']], [1])
+        self.assertNotIn('history', self.submit(2))
         self.link.metadata.pop('target_history_v1')
         self.assertNotIn('history', self.submit(3))
 

@@ -58,7 +58,12 @@ def reopen(cfg, cancelled):
         follower=CanReader(cfg['follower'])
         cameras=Cameras(cfg)
         wait_cameras(cameras,cancelled)
-        library=Library(cfg['data_root'], write_behind=True)
+        if cfg.get('record_on_nvidia'):
+            from board_catalog import BoardCatalog
+            library=BoardCatalog(cfg['data_root'],lambda: cameras)
+            library.rpc('summary',pending=True)
+        else:
+            library=Library(cfg['data_root'], write_behind=True)
         return dict(follower=follower,cameras=cameras,library=library)
     except Exception:
         for resource in (cameras,follower,library):

@@ -1,6 +1,8 @@
 """Camera adapter preserving the original recorder's buffers and health contract."""
 from collections import deque
 import hmac
+import queue
+import uuid
 import json
 import socket
 import struct
@@ -35,6 +37,8 @@ class Cameras:
         self.socket = None
         self.nonce=None
         self.tx_lock=threading.Lock()
+        self.catalog_waiters = {}
+        self.catalog_lock = threading.Lock()
         self.keepalive = self.preview_thread = self.preview_socket = None
         self.split_preview = False
         self.want_base_status = False
@@ -131,11 +135,21 @@ class Cameras:
         latest = float('-inf')
         while not self._ended.is_set() and not self.closed.is_set():
             length = struct.unpack('!I', self.exact(4))[0]
-            if not 1 <= length <= 4096:
+            if not 1 <= length <= 1048576:
                 raise ValueError('录制控制消息长度异常')
             deadline = time.monotonic()+2
             body = self.exact(length, deadline=deadline)
             signature = self.exact(32, deadline=deadline)
+            if hmac.compare_digest(signature, hmac.digest(
+                    link.key, b'catalog-v1'+self.nonce+body, 'sha256')):
+                reply = json.loads(body)
+                with self.catalog_lock:
+                    waiter = self.catalog_waiters.pop(reply['token'], None)
+                if waiter:
+                    waiter.put_nowait(reply)
+                continue
+            if length > 4096:
+                raise ValueError('录制状态消息长度异常')
             if self.want_base_status and hmac.compare_digest(
                     signature, hmac.digest(link.key, b'base-status-v1'+self.nonce+body, 'sha256')):
                 try:
@@ -361,6 +375,28 @@ class Cameras:
         from camera_usb import require_usb3
         require_usb3(self.capture_snapshot(wait_for_refresh=False), self.cfg)
 
+    def catalog_rpc(self, op, **fields):
+        token = uuid.uuid4().hex
+        waiter = queue.Queue(1)
+        with self.catalog_lock:
+            self.catalog_waiters[token] = waiter
+        try:
+            self.send_record(dict(type='CATALOG', token=token, op=op, **fields))
+            for _ in range(100):
+                try:
+                    reply = waiter.get(timeout=.1)
+                except queue.Empty:
+                    if self._ended.is_set() or self.closed.is_set():
+                        break
+                    continue
+                if 'error' in reply:
+                    raise RuntimeError(reply['error'])
+                return reply
+            raise RuntimeError('板端目录回复中断，请核对待审列表')
+        finally:
+            with self.catalog_lock:
+                self.catalog_waiters.pop(token, None)
+
     def send_record(self,message):
         if self.closed.is_set() or self.errors or self.socket is None or self.nonce is None:
             raise RuntimeError('LubanCat 记录控制连接尚未就绪')
@@ -372,7 +408,8 @@ class Cameras:
     def send_keepalive(self):
         try:
             while not self._ended.wait(.25):
-                packet = {'type':'KEEPALIVE'}
+                import follow_gate
+                packet = {'type':'KEEPALIVE', 'following':follow_gate.active()}
                 if self.split_preview and self.want_base_status:
                     packet['base_status_v1'] = True
                 self.send_record(packet)

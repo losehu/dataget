@@ -369,7 +369,24 @@ def verify_cat(path, episode_id, frames, status, *, abort_report=None):
         cams = [c['name'] for c in cfg['cameras']]
         _check(cams and len(set(cams)) == len(cams) and set(f[IMAGES]) == set(cams),
                'Cat camera set mismatch')
-        if 'leader/qpos' in f:
+        if attrs.get('recording_mode') == 'cat_independent_v1' and attrs.get('complete'):
+            _check(attrs.get('recording_host')=='cat' and attrs.get('local_can_version')==1
+                   and attrs.get('action_source')=='follower_next_qpos_v1'
+                   and cfg.get('independent_recording') is True and len(cams)==3
+                   and bool(attrs.get('quality_checked')), 'unverified independent recording')
+            quality=json.loads(attrs['quality_json'])
+            _check(quality.get('recording_mode')=='cat_independent_v1', 'missing independent quality report')
+            for group,width in [('commands',56),('feedback',8)]:
+                base='local_can/'+group+'/'
+                count=len(f[base+'monotonic'])
+                _check(count>0 and f[base+'payload'].shape==(count,width)
+                       and f[base+'first_id'].shape==(count,), 'incomplete local CAN '+group)
+            for key,width in [('original_command',7), ('observations/qpos',7), ('action',7),
+                              ('timing/state_source_monotonic',4),('timing/action_feedback_monotonic',4)]:
+                _check(f[key].shape==(frames,width), 'invalid independent field '+key)
+            for key in ['timing/action_sent_monotonic','timing/action_cutoff_monotonic']:
+                _check(f[key].shape==(frames,), 'invalid independent time '+key)
+        elif 'leader/qpos' in f:
             _check(len(f['leader/qpos']) == frames, 'unaligned leader/qpos')
         else:
             _check(_unjoined_local_can(attrs, status, aborted), 'missing leader/qpos')

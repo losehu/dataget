@@ -10,4 +10,11 @@ if ! flock -n 9; then
 fi
 python="/home/arm/piper_teleop_cat/.venv-py310/bin/python"
 [[ -x $python ]] || python=/home/arm/piper_teleop/.venv-py310/bin/python
+if [[ -f startup_connection.py && -x /usr/local/libexec/piper-app-channel ]]; then
+  # Hold the collector lock through selection, AP setup and UI startup.
+  if [[ $# == 0 ]]; then
+    "$python" -u startup_connection.py >>logs/ui.log 2>&1 || exit 1
+    set -- --connection-prepared
+  fi
+fi
 exec "$python" -u teleop.py "$@" >> logs/ui.log 2>&1

@@ -161,7 +161,11 @@ class FirmwareHeartbeat:
 
     def run(self):
         try:
-            with open_bus(channel=self.channel, interface='socketcan') as bus:
+            # This socket sleeps between queries. Keep continuous joint traffic
+            # out of its kernel receive queue, especially during path planning.
+            # CanReader has its own unfiltered socket for motion and errors.
+            with open_bus(channel=self.channel, interface='socketcan',
+                          can_filters=[dict(can_id=0x4AF, can_mask=0x7FF, extended=False)]) as bus:
                 while not self.stop.is_set():
                     start = time.monotonic()
                     sent_wall = time.time()
@@ -388,12 +392,23 @@ class CanReader:
         return self.get([0x2A1] + list(range(0x261, 0x267)) + [0x2A8], max_age=max(.25, self.max_age))
 
     def status(self, require_enabled=False, allow_estop=False):
-        frames = self.status_frames()
+        # Keep full raw feedback for reset, homing and legacy peers. Once
+        # following uses a summary, never fall back to stale per-joint packets.
+        link = get_link() if require_enabled and self.channel == 'netcan0' else None
+        snapshot = getattr(link, 'driver_snapshot', None)
+        if snapshot is not None and snapshot[0] == link.operation:
+            _, stamp, flags = snapshot
+            if time.monotonic()-stamp > max(.25, self.max_age):
+                raise FramesUnavailable('netcan0 从臂驱动状态摘要超时')
+            frames = self.get([0x2A1, 0x2A8], max_age=max(.25, self.max_age))
+        else:
+            frames = self.status_frames()
+            flags = [d[5] for d, _ in frames[1:7]]
         status = frames[0][0]
-        enabled = [bool(d[5] & 0x40) for d, _ in frames[1:7]]
-        faults = [d[5] & 0xBF for d, _ in frames[1:7]]
+        enabled = [bool(f & 0x40) for f in flags]
+        faults = [f & 0xBF for f in flags]
         bad_state = status[1] != 0 and not (allow_estop and status[1] == 1)
-        if bad_state or int.from_bytes(status[6:8], 'big') or any(faults) or frames[7][0][6] & 0x3F:
+        if bad_state or int.from_bytes(status[6:8], 'big') or any(faults) or frames[-1][0][6] & 0x3F:
             raise RuntimeError(self.channel + ' 保护/故障: arm_status=%d error=%d drivers=%s' %
                                (status[1], int.from_bytes(status[6:8], 'big'), faults))
         if require_enabled and not all(enabled):

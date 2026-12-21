@@ -645,7 +645,8 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             report['issues'].append('相机时间戳配对丢弃无法匹配的帧: ' + str(pairing_dropped))
         n = len(f.get('action', []))
         report['frames'] = n
-        from action_alignment import inspect_actions
+        from action_alignment import inspect_actions, FEEDBACK_LABEL
+        feedback_labels = f.attrs.get('action_source') == FEEDBACK_LABEL
         inspect_actions(f, cfg, report, n)
         if error:
             report['issues'].append('异常中止: ' + error)
@@ -717,11 +718,13 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
                         report['issues'].append('平均采样率偏离设定超过 0.5 FPS')
         if n and 'timing/anchor_monotonic' in f and 'timing/action_sent_monotonic' in f:
             delta = (f['timing/anchor_monotonic'][:] - f['timing/action_sent_monotonic'][:]) * 1000
-            report['image_passive_sample_skew_ms' if f.attrs.get('diagnostic', False) else 'image_action_skew_ms'] = metrics(delta)
+            report['image_passive_sample_skew_ms' if f.attrs.get('diagnostic', False) else ('image_command_skew_ms' if feedback_labels else 'image_action_skew_ms')] = metrics(delta)
             limit = cfg.get('max_image_action_skew_ms', 20)
             report['image_action_export_limit_ms'] = limit
             invalid = ~np.isfinite(delta) | (delta < 0) | (delta > limit)
-            if np.any(invalid):
+            if feedback_labels:
+                report['command_skew_over_limit_frames'] = int(invalid.sum())
+            elif np.any(invalid):
                 report['issues'].append('图像-动作时间差有 %d 帧不在 0–%g ms 范围，禁止训练导出' %
                                         (int(invalid.sum()), limit))
             if 'timing/control_monotonic' in f:
@@ -743,7 +746,7 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
             gaps = int((deltas > interval_limit).sum())
             report['control_timing_gaps'] = gaps
             if gaps or np.any(deltas <= 0):
-                report['issues'].append('控制样本间隔异常 %d 次' % gaps)
+                report['warnings' if feedback_labels and not np.any(deltas <= 0) else 'issues'].append('控制样本间隔异常 %d 次' % gaps)
         if 'timing/control_sample_age' in f:
             ages = np.asarray(f['timing/control_sample_age'][:], dtype=float) * 1000
             limit = float(f.attrs.get('control_sample_age_limit_s', CONTROL_SAMPLE_MAX_AGE)) * 1000
@@ -756,7 +759,9 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
                 text = ('图像配到的控制样本偏旧 %d 帧（共 %d 帧，占 %.2f%%，最大 %.1f ms，阈值 %.0f ms）'
                         % (stale, len(ages), ratio * 100, ages.max(), limit))
                 # 偶尔几帧只是标记；占比过高说明这条的时间对齐整体不可信，挑出来人工审。
-                report['issues' if ratio > .02 else 'warnings'].append(text)
+                if feedback_labels:
+                    text = '原始指令诊断（不作为训练动作）：' + text
+                report['issues' if ratio > .02 and not feedback_labels else 'warnings'].append(text)
         if 'timing/control_command_ack_lag' in f:
             # Retain the legacy column name. It excludes the ACK return trip.
             lag = np.asarray(f['timing/control_command_ack_lag'][:], dtype=float) * 1000

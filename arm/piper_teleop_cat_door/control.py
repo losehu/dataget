@@ -1,3 +1,7 @@
+import pickle
+import subprocess
+import sys
+import tempfile
 import collections
 import json
 import math
@@ -200,9 +204,19 @@ class HomingFeedbackGuard:
         return True
 
 
-HOME_PLAN_DEFAULTS = dict(enabled=False, joint_speed_deg_s=20.0, joint_accel_deg_s2=40.0, leader_speed_pct=5,
+# Handoff limits only. Completion still requires 0.5 deg for 0.5 seconds.
+FINAL_MOVEJ_MAX_DEG = 2.5
+FINAL_MOVEJ_MODE = (1, 1, 5, 0, 0, 0, 0, 0)
+
+
+HOME_PLAN_DEFAULTS = dict(enabled=False, leader_first=False, joint_speed_deg_s=20.0, joint_accel_deg_s2=40.0, leader_speed_pct=5,
                           margin_m=0.02, ground_margin_m=0.03, guard_height_m=0.15, max_tracking_error_deg=8.0,
-                          max_start_drift_deg=2.0, planning_timeout_s=40.0, confirm_timeout_s=180.0)
+                          max_start_drift_deg=2.0, planning_timeout_s=40.0, confirm_timeout_s=180.0,
+                          planner='home')
+
+
+def leader_first(cfg):
+    return bool(cfg.get('enabled') and cfg.get('planner') == 'standby' and cfg.get('leader_first') is True)
 
 
 class TrackingGuard:
@@ -301,6 +315,8 @@ class Controller:
         # Planned, operator-confirmed follower homing (home_plan.json; enabled=false -> original MOVE J 5 %).
         home_file = here / 'home_plan.json'
         self.home_cfg = dict(HOME_PLAN_DEFAULTS, **(json.loads(home_file.read_text()) if home_file.exists() else {}))
+        if leader_first(self.home_cfg):
+            self.home_cfg['leader_speed_pct'] = 5
         self.cfg['home_plan'] = self.home_cfg
         self.home_request = None
         self.home_plan = None
@@ -331,8 +347,10 @@ class Controller:
         self.command_lock = threading.RLock()
         if owner:
             owner.assert_live()
-        get_link().begin_control(self.heartbeat, self.ui_heartbeat, self.armed, self.stop,
-                                 self.stop_async)
+        get_link().begin_control(
+            self.heartbeat, self.ui_heartbeat, self.armed, self.stop, self.stop_async,
+            high_speed_effort=self.mit is not None or self.cfg.get('position_effort_feedback') is True,
+        )
         self.stop_trace = getattr(getattr(get_link(), 'trace', None), 'notifier', None)
         self.guard = ctx.Process(target=watchdog, args=(os.getpid(), self.heartbeat, self.ui_heartbeat,
                                  self.armed, self.stop, self.closed, (cfg['leader'], cfg['follower']),
@@ -347,83 +365,86 @@ class Controller:
             self.home_approved = bool(approved)
             self.home_decision.set()
 
-    def plan_follower_home(self, probe):
-        """Plan a collision-free follower path from its measured pose; wait for the operator.
+    def plan_follower_home(self, probe, tick=None):
+        """While the isolated planner runs, keep servicing the buses on the control thread."""
+        def service(waiting=False):
+            self.pause(.01)
+            probe.check()
+            require_capture(self.cameras)
+            if tick and not (waiting and self.home_decision.is_set() and not self.home_approved):
+                tick()
 
-        Called before any command is sent (arms untouched, watchdog not armed). Planning runs in a helper thread while this thread keeps
-        the heartbeat, leader liveness and camera checks alive.
-        """
+        state = '主臂 5% 回位或保持，从臂未使能' if tick else '双臂未启动'
+        stopped = '从臂未启动，停止双臂' if tick else '机械臂未动'
         hc = self.home_cfg
+        if hc['planner'] not in ('home', 'standby'):
+            raise RuntimeError('home_plan.json planner 只能是 "standby" 或 "home"')
         logs = Path(__file__).resolve().parent / 'logs'
         for attempt in range(3):
             q, _ = self.follower.vector()
             if not np.isfinite(q).all():
                 raise RuntimeError('can1 回零规划：从臂反馈数值异常')
             start, grip = q[:6].copy(), float(np.clip(q[6], 0, .1))
-            result = {}
-
-            def work():
-                try:
-                    from home_planner import HomePlanner, dialog_prims, render_png
-                    planner = HomePlanner(margin=hc['margin_m'], ground_margin=hc['ground_margin_m'],
-                                          vmax_deg_s=hc['joint_speed_deg_s'], amax_deg_s2=hc['joint_accel_deg_s2'],
-                                          guard_height=hc['guard_height_m'])
-                    plan = planner.plan(start, startup_joint_target(), gripper=grip)
-                    result['prims'] = dialog_prims(planner.model, plan)
-                    stamp = time.strftime('%Y%m%d_%H%M%S')
-                    (logs / 'home_plans').mkdir(parents=True, exist_ok=True)
-                    png = logs / 'home_plans' / ('plan_%s.png' % stamp)
-                    render_png(planner.model, plan, png, title='%s · %.1f s · %s°/s' % (
-                        plan.method, plan.duration, hc['joint_speed_deg_s']))
-                    result.update(plan=plan, png=str(png), stamp=stamp)
-                except Exception as error:   # reported on the control thread
-                    result['error'] = error
-
-            worker = threading.Thread(target=work, daemon=True)
-            worker.start()
-            self.phase = '正在规划从臂回零路径（避开地面和车体，不往下探）…'
+            self.phase = state + ' · 正在规划从臂路径 · Esc 停止'
             began = time.monotonic()
-            while worker.is_alive():
-                self.pause(.02)
-                probe.check()
-                require_capture(self.cameras)
-                if time.monotonic() - began > hc['planning_timeout_s']:
-                    raise RuntimeError('回零路径规划超过 %.0f 秒，已取消（机械臂未动）' % hc['planning_timeout_s'])
+            args = json.dumps([hc, start.tolist(), grip, startup_joint_target().tolist()])
+            # Only our own child can write this anonymous result. Never load a user path.
+            with tempfile.TemporaryFile() as output:
+                proc = subprocess.Popen([sys.executable, '-B', str(logs.parent / 'home_worker.py'),
+                                         str(output.fileno()), args], pass_fds=(output.fileno(),),
+                                        env=dict(os.environ, OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1'))
+                try:
+                    while proc.poll() is None:
+                        service()
+                        if time.monotonic() - began > hc['planning_timeout_s']:
+                            raise RuntimeError('回零路径规划超时，' + stopped)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=.1)
+                if proc.returncode:
+                    raise RuntimeError('规划进程异常退出，' + stopped)
+                output.seek(0)
+                result = pickle.load(output)
             if 'error' in result:
-                raise RuntimeError('回零路径规划失败（机械臂未动）：%s' % result['error'])
+                raise RuntimeError('回零路径规划失败（%s）：%s' % (stopped, result['error']))
             plan = result['plan']
-            request = dict(plan=plan, prims=result['prims'], summary=plan.summary(), start=start,
+            request = dict(leader_first=tick is not None, plan=plan, prims=result['prims'], summary=plan.summary(), start=start,
                            png=result['png'], speed=hc['joint_speed_deg_s'],
-                           leader_speed_pct=hc['leader_speed_pct'])
+                           leader_speed_pct=hc['leader_speed_pct'],
+                           finish_movej=hc['planner'] == 'standby')
             self.home_decision.clear()
             self.home_approved = False
+            ready = time.monotonic()
             self.home_request = request
-            self.phase = ('请在弹出窗口确认从臂回零轨迹（%s，约 %.1f 秒）· 机械臂未使能 · Esc 取消'
-                          % (plan.method, plan.duration))
+            self.phase = ('请在弹出窗口确认从臂回零轨迹（%s，约 %.1f 秒）· %s · Esc 停止'
+                          % (plan.method, plan.duration, state))
             deadline = time.monotonic() + hc['confirm_timeout_s']
             try:
                 while not self.home_decision.is_set():
-                    self.pause(.05)
-                    probe.check()
-                    require_capture(self.cameras)
+                    service(waiting=True)
                     if time.monotonic() > deadline:
-                        raise RuntimeError('回零轨迹 %.0f 秒内未确认，已取消（机械臂未动）' % hc['confirm_timeout_s'])
+                        raise RuntimeError('回零轨迹确认超时，' + stopped)
             finally:
                 self.home_request = None
+            if tick and not self.home_approved:
+                raise RuntimeError('操作员取消了回零轨迹，' + stopped)
             q, _ = self.follower.vector()
             drift = float(np.max(np.abs(np.degrees(q[:6] - start))))
             with open(logs / 'home_plans.jsonl', 'a') as f:
                 f.write(json.dumps(dict(time=result['stamp'], approved=self.home_approved, attempt=attempt,
+                                        leader_first=tick is not None, preview_ready_s=round(ready-began, 3),
+                                        confirmation_s=round(time.monotonic()-ready, 3),
                                         start_deg=np.round(np.degrees(start), 2).tolist(),
                                         waypoints_deg=np.round(np.degrees(plan.waypoints), 2).tolist(),
                                         drift_deg=round(drift, 2), png=result['png'], **plan.summary()),
                                    ensure_ascii=False) + '\n')
             if not self.home_approved:
-                raise RuntimeError('操作员取消了回零轨迹（机械臂未动）')
+                raise RuntimeError('操作员取消了回零轨迹，' + stopped)
             if drift <= hc['max_start_drift_deg']:
                 return plan
             self.phase = '确认期间从臂被移动了 %.1f°，按新位置重新规划…' % drift
-        raise RuntimeError('从臂在确认期间一直被移动，无法确定回零起点（机械臂未动）')
+        raise RuntimeError('从臂在确认期间一直被移动，' + stopped)
 
     def stop_async(self, reason):
         # The ACK thread must not wait for command_lock while the controller
@@ -596,39 +617,28 @@ class Controller:
         raise RuntimeError(self.leader.channel + ' 设置安装方向后 3 秒内反馈未稳定，未启动回位')
 
     def home_arms(self, bus, leader_bus, probe):
-        """Start both trajectories before waiting for either to finish.
-
-        home_plan.enabled: the follower streams the confirmed collision-free plan (follow-mode
-        targets at the control rate, tracking guard on); the leader uses MOVE J at leader_speed_pct.
-        Otherwise both arms use the original MOVE J at 5 %.
-        """
         target = startup_joint_target()
         plan = self.home_plan
-        if plan is not None:
-            q, _ = self.follower.vector()
-            drift = float(np.max(np.abs(np.degrees(q[:6] - plan.waypoints[0]))))
-            if drift > self.home_cfg['max_start_drift_deg']:   # sagged during reset: plan again, confirm again
-                plan = self.home_plan = self.plan_follower_home(probe)
-        leader_speed = int(self.home_cfg['leader_speed_pct']) if plan is not None else 5
+        early = leader_first(getattr(self, 'home_cfg', {}))
+        leader_speed = int(self.home_cfg['leader_speed_pct']) if plan is not None and not early else 5
         if not 1 <= leader_speed <= 30:
             raise RuntimeError('home_plan.json leader_speed_pct 必须在 1-30 之间')
-        arms = []
-        for channel, reader, transport in (
-                (self.cfg['leader'], self.leader, leader_bus),
-                (self.cfg['follower'], self.follower, bus)):
+
+        def make_arm(channel, reader, transport):
             q, times = reader.vector()
             planned = plan if reader is self.follower else None
-            arms.append(types.SimpleNamespace(channel=channel, reader=reader, bus=transport,
+            return types.SimpleNamespace(channel=channel, reader=reader, bus=transport,
                         initial=q, times=times, previous=None, settled_since=None,
                         last_progress=None, best_error=float('inf'), done=False, reached=False, error=None,
                         plan=planned, motion_at=None, command=None,
+                        endpoint_sent=None, final_sent=None, near_since=None, near_last=None,
                         mode=([1, 1, 100, 0xAD, 0, 0, 0, 0] if planned is not None
                               else [1, 1, leader_speed, 0, 0, 0, 0, 0]),
                         tracking=(TrackingGuard(dict(self.cfg, max_tracking_error_deg=self.home_cfg['max_tracking_error_deg']))
-                                  if planned is not None else None)))
+                                  if planned is not None else None))
 
         def arm_target(arm, now):
-            if arm.plan is None:
+            if arm.plan is None or arm.final_sent is not None:
                 return target
             if arm.motion_at is None:
                 return arm.plan.waypoints[0]
@@ -637,23 +647,166 @@ class Controller:
         def describe():
             if plan is None:
                 return '双臂同时回位：J1=-90°，其余0° · 速度 5%'
+            if finish_movej and arms[1].final_sent is not None:
+                return '回位：从臂 MOVE J 5%% 末段到位，主臂 MOVE J %d%%' % leader_speed
             return '回位：从臂按确认轨迹 %s°/s，主臂 MOVE J %d%%' % (self.home_cfg['joint_speed_deg_s'], leader_speed)
+
+        def start(pending):
+            started = time.monotonic()
+            for arm in pending:
+                arm.started = started
+                arm.feedback = HomingFeedbackGuard(self.cfg, arm.initial, arm.times,
+                                                   started, channel=arm.channel)
+            for arm in pending:
+                arm.command = arm_target(arm, started)
+                self.send(transmit, arm.bus, 0x151, arm.mode)
+                self.send(command_joint_pose, arm.bus, arm.command)
+                if arm.tracking is not None:
+                    arm.tracking.record(arm.command, time.monotonic())
+            for arm in pending:
+                self.send(transmit, arm.bus, 0x471, [7, 2, 0, 0, 0, 0, 0, 0])
+            return started
+
+        def advance(arm, now, resend):
+            started = arm.started
+            if not arm.done and now-started >= 90:
+                raise RuntimeError(arm.channel + ' 回位超过 90 秒，停止保护')
+            status, enabled = arm.reader.status()
+            correct_mode = status[0] == 1 and status[2] == 1 and all(enabled)
+            if not correct_mode:
+                arm.feedback.suspend()
+                arm.done, arm.settled_since = False, None
+                if arm.feedback.confirmed or now-started > 2:
+                    raise RuntimeError(arm.channel + ' 回位未确认使能/CAN 关节模式')
+            if arm.plan is not None and arm.motion_at is None and correct_mode and arm.feedback.confirmed:
+                arm.motion_at = now           # enabled and holding the start pose: start the trajectory
+            # Stream the entire approved path. Only the final MOVE J hold
+            # uses the original 100 ms refresh interval.
+            if resend or (arm.plan is not None and arm.final_sent is None):
+                if resend:
+                    self.send(transmit, arm.bus, 0x151, arm.mode)
+                arm.command = arm_target(arm, now)
+                self.send(command_joint_pose, arm.bus, arm.command)
+                if arm.tracking is not None:
+                    arm.tracking.record(arm.command, getattr(arm.bus, 'last_send_monotonic', None) or time.monotonic())
+                    if (finish_movej and arm.endpoint_sent is None and arm.motion_at is not None
+                            and now-arm.motion_at >= arm.plan.duration):
+                        # Use the local ACK completion time as a conservative fence.
+                        arm.endpoint_sent = time.monotonic()
+                if resend and not all(enabled):
+                    self.send(transmit, arm.bus, 0x471, [7, 2, 0, 0, 0, 0, 0, 0])
+            if not correct_mode:
+                return
+            q, ts = arm.reader.vector()
+            observed = time.monotonic()
+            if min(ts) <= started:
+                if now-started > 2:
+                    raise RuntimeError(arm.channel + ' 回位未收到本次启动后的新反馈')
+                return
+            if not arm.feedback.observe(q, ts, observed):
+                return
+            if arm.tracking is not None and arm.motion_at is not None:
+                try:
+                    arm.tracking.check(arm.command, q, ts, observed)
+                except RuntimeError as error:
+                    raise RuntimeError('回零轨迹跟踪异常（可能碰到东西）：%s' % error)
+            degrees = np.degrees(q[:6])
+            arm.error = float(np.max(np.abs(np.degrees(q[:6]-target))))
+            if arm.reached and arm.error > 1:
+                raise RuntimeError(arm.channel + ' 已回位后位置偏离，停止保护')
+            if arm.error < arm.best_error-.1:
+                arm.best_error, arm.last_progress = arm.error, now
+            if (arm.plan is not None and arm.motion_at is not None
+                    and now-arm.motion_at <= arm.plan.duration+1.0):
+                # Following the confirmed path counts as progress: leaving the basket or the ground first
+                # moves away from home. A blocked joint is caught by arm.tracking within its window.
+                arm.last_progress = now
+            source = float(min(ts[:3]))
+            if finish_movej and arm.plan is not None:
+                # Never finish early on a waypoint near the goal. Only hand
+                # off on fresh, continuous feedback after the endpoint ACK.
+                if arm.final_sent is None:
+                    if arm.endpoint_sent is None or source <= arm.endpoint_sent:
+                        return
+                    if observed-arm.endpoint_sent > 1.0:
+                        raise RuntimeError('%s 轨迹结束后未满足 MOVE J 切换条件，最大误差 %.2f°，停止保护'
+                                           % (arm.channel, arm.error))
+                    if (arm.error > FINAL_MOVEJ_MAX_DEG or observed-source > .05
+                            or max(ts[:3])-source > .05):
+                        arm.near_since = None
+                        return
+                    if arm.near_since is None or source-arm.near_last > .05:
+                        arm.near_since = source
+                    arm.near_last = source
+                    if source-arm.near_since < .12:
+                        return
+                    arm.mode = list(FINAL_MOVEJ_MODE)
+                    self.send(transmit, arm.bus, 0x151, arm.mode)
+                    self.send(command_joint_pose, arm.bus, target)
+                    arm.final_sent = time.monotonic()
+                    arm.command = target
+                    arm.tracking.record(target, getattr(arm.bus, 'last_send_monotonic', None) or arm.final_sent)
+                    arm.previous = arm.settled_since = None
+                    arm.best_error, arm.last_progress = arm.error, now
+                    print('从臂切换 MOVE J 5%%，各关节误差(°) %s' %
+                          np.round(degrees-np.degrees(target), 3).tolist(), flush=True)
+                    return
+                if source <= arm.final_sent:
+                    return
+                if arm.error > FINAL_MOVEJ_MAX_DEG:
+                    raise RuntimeError('%s 末段 MOVE J 偏差 %.2f° 超限，停止保护' % (arm.channel, arm.error))
+            stable = (arm.error <= .5 and arm.previous is not None
+                      and np.max(np.abs(degrees-arm.previous)) <= .1)
+            arm.settled_since = ((arm.settled_since if arm.settled_since is not None else source)
+                                 if stable else None)
+            arm.previous = degrees
+            arm.done = arm.settled_since is not None and source-arm.settled_since >= .5
+            arm.reached = arm.reached or arm.done
+            if not stable and now-arm.last_progress > 5:
+                worst = int(np.argmax(np.abs(degrees-np.degrees(target)))) + 1
+                raise RuntimeError('%s 回位 5 秒无进展，停止保护（J%d 误差 %.2f°）' %
+                                   (arm.channel, worst, arm.error))
+
+        leader = make_arm(self.cfg['leader'], self.leader, leader_bus)
+        finish_movej = False
+        if early:
+            def check_disabled():
+                if any(self.follower.status()[1]):
+                    raise RuntimeError('从臂在确认前意外使能，停止保护')
+
+            def tick():
+                nonlocal last_send
+                check_disabled()
+                now = time.monotonic()
+                resend = now-last_send >= .1
+                advance(leader, now, resend)
+                if resend:
+                    last_send = now
+
+            check_disabled()
+            if any(self.leader.status()[1]):
+                raise RuntimeError('主臂在回位前仍使能，停止保护')
+            last_send = start([leader])
+            plan = self.home_plan = self.plan_follower_home(probe, tick)
+            tick()
+        if plan is not None:
+            q, _ = self.follower.vector()
+            drift = float(np.max(np.abs(np.degrees(q[:6] - plan.waypoints[0]))))
+            if not math.isfinite(drift) or drift > self.home_cfg['max_start_drift_deg']:   # sagged during reset: plan again, confirm again
+                if early:
+                    raise RuntimeError("从臂已偏离确认起点，停止保护")
+                plan = self.home_plan = self.plan_follower_home(probe)
+        finish_movej = plan is not None and self.home_cfg.get('planner') == 'standby'
+        if finish_movej and (not math.isfinite(plan.duration) or plan.duration < 0 or
+                             not np.allclose(plan.waypoints[-1], target, atol=1e-8, rtol=0)):
+            raise RuntimeError('智能回零轨迹终点与待机位不一致，停止保护')
+        arms = [leader, make_arm(self.cfg['follower'], self.follower, bus)]
         self.phase = describe() + ' · Esc 停止'
-        started = time.monotonic()
-        for arm in arms:
-            arm.feedback = HomingFeedbackGuard(self.cfg, arm.initial, arm.times,
-                                               started, channel=arm.channel)
-        # Load the start pose on both buses, then enable both, with no settling
-        # wait between arms. No gripper command or zero write is sent.
-        for arm in arms:
-            arm.command = arm_target(arm, started)
-            self.send(transmit, arm.bus, 0x151, arm.mode)
-            self.send(command_joint_pose, arm.bus, arm.command)
-            if arm.tracking is not None:
-                arm.tracking.record(arm.command, time.monotonic())
-        for arm in arms:
-            self.send(transmit, arm.bus, 0x471, [7, 2, 0, 0, 0, 0, 0, 0])
-        last_send = started
+        if early:
+            check_disabled()
+            started = start(arms[1:])
+        else:
+            last_send = started = start(arms)
         while time.monotonic()-started < 90:
             self.pause(.008 if plan is not None else .01)
             require_capture(self.cameras)
@@ -661,55 +814,7 @@ class Controller:
             now = time.monotonic()
             resend = now-last_send >= .1
             for arm in arms:
-                status, enabled = arm.reader.status()
-                correct_mode = status[0] == 1 and status[2] == 1 and all(enabled)
-                if not correct_mode:
-                    arm.feedback.suspend()
-                    arm.done, arm.settled_since = False, None
-                    if arm.feedback.confirmed or now-started > 2:
-                        raise RuntimeError(arm.channel + ' 回位未确认使能/CAN 关节模式')
-                if arm.plan is not None and arm.motion_at is None and correct_mode and arm.feedback.confirmed:
-                    arm.motion_at = now           # enabled and holding the start pose: start the trajectory
-                if resend or arm.plan is not None:
-                    if resend:
-                        self.send(transmit, arm.bus, 0x151, arm.mode)
-                    arm.command = arm_target(arm, now)
-                    self.send(command_joint_pose, arm.bus, arm.command)
-                    if arm.tracking is not None:
-                        arm.tracking.record(arm.command, getattr(arm.bus, 'last_send_monotonic', None) or time.monotonic())
-                    if resend and not all(enabled):
-                        self.send(transmit, arm.bus, 0x471, [7, 2, 0, 0, 0, 0, 0, 0])
-                if not correct_mode:
-                    continue
-                q, ts = arm.reader.vector()
-                observed = time.monotonic()
-                if min(ts) <= started:
-                    if now-started > 2:
-                        raise RuntimeError(arm.channel + ' 回位未收到本次启动后的新反馈')
-                    continue
-                if not arm.feedback.observe(q, ts, observed):
-                    continue
-                if arm.tracking is not None and arm.motion_at is not None:
-                    try:
-                        arm.tracking.check(arm.command, q, ts, observed)
-                    except RuntimeError as error:
-                        raise RuntimeError('回零轨迹跟踪异常（可能碰到东西）：%s' % error)
-                degrees = np.degrees(q[:6])
-                arm.error = float(np.max(np.abs(np.degrees(q[:6]-target))))
-                if arm.reached and arm.error > 1:
-                    raise RuntimeError(arm.channel + ' 已回位后位置偏离，停止保护')
-                if arm.error < arm.best_error-.1:
-                    arm.best_error, arm.last_progress = arm.error, now
-                stable = (arm.error <= .5 and arm.previous is not None
-                          and np.max(np.abs(degrees-arm.previous)) <= .1)
-                source = float(min(ts[:3]))
-                arm.settled_since = ((arm.settled_since if arm.settled_since is not None else source)
-                                     if stable else None)
-                arm.previous = degrees
-                arm.done = arm.settled_since is not None and source-arm.settled_since >= .5
-                arm.reached = arm.reached or arm.done
-                if not stable and now-arm.last_progress > 5:
-                    raise RuntimeError(arm.channel + ' 回位 5 秒无进展，停止保护')
+                advance(arm, now, resend)
             if resend:
                 last_send = now
             errors = ' / '.join('%s %s' % (arm.channel,
@@ -876,8 +981,9 @@ class Controller:
                 self.pause(.02)
         if self.stop.is_set():
             raise RuntimeError('启动已中止')
-        # Plan + operator confirmation happen before any command: arms untouched, watchdog not armed.
-        self.home_plan = self.plan_follower_home(probe) if self.home_cfg.get('enabled') else None
+        self.home_plan = None
+        if self.home_cfg.get('enabled') and not leader_first(self.home_cfg):
+            self.home_plan = self.plan_follower_home(probe)
         status, enabled = self.follower.status(allow_estop=True)
         self.mount_check = dict(position=LEADER_MOUNT_RIGHT, leader_reset_sent=False,
                                 follower_reset_sent=False, follower_initial_status=status[1],
@@ -1112,7 +1218,8 @@ class Controller:
                 errors = emergency((self.cfg['leader'], self.cfg['follower']))
                 if errors:
                     self.error = (self.error or '') + ' 急停发送失败: ' + str(errors)
-            if getattr(self, 'stop_trace', None) is not None:
+            fault = self.error not in ('操作员停止', '采集窗口关闭')
+            if fault and getattr(self, 'stop_trace', None) is not None:
                 wifi_trace.notify(self.stop_trace, 'control_end', self.stop_context.get('mono', time.monotonic()),
                                   guard=self.watchdog_code.value, control=self.heartbeat.value,
                                   ui=self.ui_heartbeat.value, episode=self.stop_context.get('episode'),
@@ -1125,10 +1232,10 @@ class Controller:
             self.closed.set()
             self.guard.join(2)
             if timing is not None:
-                timing.close(self.error)
+                timing.close(self.error if fault else None)
             if self.gain_watcher is not None:
                 self.gain_watcher.close()
-            if self.telemetry is not None:
+            if fault and self.telemetry is not None:
                 self.telemetry.flush(self.error, {'mit_assist': self.cfg.get('mit_assist')})
 
     def close(self):

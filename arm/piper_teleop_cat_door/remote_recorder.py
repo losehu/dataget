@@ -1,4 +1,4 @@
-"""ARM sends small timestamped samples; all JPEG/HDF5 writes stay on LubanCat."""
+"""LubanCat records independently. Legacy diagnostics may use host samples."""
 import datetime
 import json
 import math
@@ -36,8 +36,11 @@ class RemoteEpisode:
         self.stop,self.done=threading.Event(),threading.Event()
         self.discard_requested=False;self.abort_reason=None;self.raw=queue.Queue(maxsize=600)
         self.pending=queue.Queue(maxsize=8);self.link=get_link()
+        self.board_only = bool(cfg.get('record_on_nvidia'))
+        if self.board_only and (self.link.last_status.get('acquisition') or {}).get('local_record_v1') is not True:
+            raise RuntimeError('采集板尚未确认独立录制能力，请检查两端版本和相机状态')
         history=[]
-        if controller is not None:
+        if controller is not None and not self.board_only:
             with controller.lock:history=list(controller.history)[-120:]
         self.preroll_t = history[-1]['t'] if history else float('-inf')
         self.history_age=(time.monotonic()-history[-1]['t']) if history else float('inf')
@@ -47,6 +50,12 @@ class RemoteEpisode:
              duration=duration,episode_id=episode_id,has_controller=controller is not None,
              requested_wall=self.requested_wall,
              requested_nvidia_monotonic=self.requested_started+self.link.clock.offset)
+        if self.board_only and diagnostic:
+            # Camera-only, no motion. The board's existing diagnostic format
+            # explicitly marks its zero placeholders as non-training data.
+            self.start_command['has_controller'] = False
+        elif self.board_only:
+            self.start_command['local_record_v1'] = True
         self.thread=threading.Thread(target=self.run,args=(history,),name='LubanCat-record-status',daemon=True)
         self.thread.start()
     def mapped(self,sample,offset):
@@ -68,7 +77,7 @@ class RemoteEpisode:
         return output
     def append_raw(self,sample):
         """A full recording queue must never block the control loop."""
-        if self.stop.is_set():return
+        if getattr(self,'board_only',False) or self.stop.is_set():return
         try:
             offset=sample['_cat_mono_offset'] if '_cat_mono_offset' in sample else self.link.clock.offset
             self.raw.put_nowait((sample,offset))
@@ -81,6 +90,8 @@ class RemoteEpisode:
         if self.stop.is_set():return
         self.discard_requested=True;self.stop.set();self.pending.put_nowait(dict(type='DISCARD'))
     def arm_side_summary(self):
+        if getattr(self, 'board_only', False):
+            return 'LubanCat 独立采集，主机未发送辅助样本'
         return ('ARM 侧: START 历史 %d 条/跨度 %.2f s/最新一条在 %.2f s 前(ARM 本地钟)；'
                 '录制期间已发 %d 条样本，丢弃 %d 条；clock offset=%.3f uncertainty=%.1f ms'
                 % (len(self.start_command.get('history') or ()),self.history_span,self.history_age,
@@ -187,7 +198,13 @@ class RemoteEpisode:
         try:
             if not status.get('report'):
                 raise QualityAbort('LubanCat 保存报告不可用')
-            report = self.read_report(client_path(status['report']))
+            if getattr(self,'board_only',False) and getattr(getattr(self,'cameras',None),'split_preview',False) is True:
+                try:
+                    report = self.cameras.catalog_rpc('report', request=self.request)['result']
+                except (RuntimeError,OSError) as exc:
+                    raise QualityAbort('板端报告未确认：'+str(exc)) from exc
+            else:
+                report = self.read_report(client_path(status['report']))
             if (report.get('request', self.request) != self.request
                     or report['frames'] != status['frames'] or report['path'] != status.get('path')
                     or (status.get('error') and not report['error'])):
@@ -205,6 +222,9 @@ class RemoteEpisode:
         if not self.error and self.quality.get('fatal_error'):
             self.error = str(self.quality['fatal_error'])
             self.quality_only = False
+        if (getattr(self,'board_only',False) and not self.diagnostic and not self.discard_requested and not self.error
+                and self.quality.get('recording_mode') != 'cat_independent_v1'):
+            self.quality['issues'].append('录制报告缺少板端独立采集标记')
         self.quality['quality_only'] = self.quality_only
         if not self.quality['issues']:
             if self.quality.get('quality_checked', True) is not True:
@@ -229,8 +249,10 @@ class RemoteEpisode:
         final_deadline=None
         terminal_sent = False
         try:
-            initial_offset=self.link.clock.offset
-            self.start_command['history']=[self.mapped(s,initial_offset) for s in history]
+            independent = getattr(self, 'board_only', False)
+            if not independent:
+                initial_offset=self.link.clock.offset
+                self.start_command['history']=[self.mapped(s,initial_offset) for s in history]
             self._send_record(self.start_command)
             self.last_cat_sent = history[-1].get('cat_sent', 0.) if history else 0.
             while True:
@@ -241,20 +263,20 @@ class RemoteEpisode:
                     raise RuntimeError('LubanCat 相机采集端异常：' +
                                        str(acquisition.get('camera_detail') or acquisition['error']))
                 if not terminal_sent:
-                    samples = []
-                    for _ in range(120):
-                        try:
-                            samples.append(self.mapped(*self.raw.get_nowait()))
-                        except queue.Empty:
-                            break
-                    if samples:
-                        self._send_samples(samples)
-                    # Drain all queued samples before FINISH. An enqueue racing
-                    # with UI detachment is covered by the history snapshot.
-                    if not self.pending.empty() and (self.raw.empty() or self.abort_reason or self.discard_requested):
+                    if not independent:
+                        samples = []
+                        for _ in range(120):
+                            try:
+                                samples.append(self.mapped(*self.raw.get_nowait()))
+                            except queue.Empty:
+                                break
+                        if samples:
+                            self._send_samples(samples)
+                    if not self.pending.empty() and (independent or self.raw.empty() or self.abort_reason or self.discard_requested):
                         command = self.pending.get_nowait()
                         command['request'] = self.request
-                        self._seal_tail(command)
+                        if not independent:
+                            self._seal_tail(command)
                         self._send_record(command)
                         terminal_sent = True
                 acquisition=self.link.last_status.get('acquisition') or {}

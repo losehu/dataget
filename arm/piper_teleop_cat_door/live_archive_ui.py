@@ -23,7 +23,7 @@ LOCK_RETRY = 1.0
 RESTART_INTERVAL = 20.0
 BG = '#101827'
 LABELS = {'starting': '启动中', 'waiting': '空闲（无可传条目）', 'waiting_storage': '等待 LubanCat 挂载',
-          'transferring': '传输中', 'paused_recording': '录制中已暂停', 'paused_quiet': '录制刚结束，等待中',
+          'transferring': '传输中', 'paused_follow': '跟随中已暂停', 'paused_recording': '录制中已暂停', 'paused_quiet': '录制刚结束，等待中',
           'verifying': '校验视频',
           'stopped': '已停止', 'error': '异常', 'not_installed': '未安装'}
 

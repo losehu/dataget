@@ -53,13 +53,24 @@ class FollowIntegration(unittest.TestCase):
                 raise BlockingIOError
             return self.tx.popleft(), ('192.0.2.1', 4321), route
 
+        self.can_rx = deque()
+        self.state = state
+        self.damping = Mock()
+        bus = Mock()
+        def receive_can(*args):
+            if not self.can_rx:
+                raise BlockingIOError
+            cid, data = self.can_rx.popleft()
+            return cat.CAN_FRAME.pack(cid, len(data), data), [], 0, None
+        bus.recvmsg.side_effect = receive_can
+
         def cat_select(*args):
             try:
                 next(script)
             except StopIteration:
                 signals.signal.call_args.args[1]()  # endpoint's own terminate()
                 return [], [], []
-            return ([sock] if self.tx else []), [], []
+            return ([sock] if self.tx else []) + ([bus] if self.can_rx else []), [], []
 
         def record(packet):
             self.records.append(feed.decode_packet(packet))
@@ -77,7 +88,7 @@ class FollowIntegration(unittest.TestCase):
                 config=lambda: cfg, configured_gripper_limit=lambda: 500,
                 endpoint_profiles=lambda cfg: [route], assert_wired=Mock(), interface_metadata=lambda cfg: {},
                 key_bytes=lambda cfg: key, GuardState=lambda ctx: state, mp=processes,
-                os=Mock(), socket=Mock(), signal=signals, can_socket=Mock(), damping_stop=Mock(),
+                os=Mock(), socket=Mock(), signal=signals, can_socket=lambda ch: bus, damping_stop=self.damping,
                 time=NS(monotonic=lambda: self.now+self.offset),
                 raw_time=lambda: self.now+self.offset, clock_pair=lambda: (self.now+self.offset,)*2,
                 endpoint_socket=lambda port: sock, select=NS(select=cat_select), receive_endpoint=cat_read,
@@ -91,17 +102,29 @@ class FollowIntegration(unittest.TestCase):
                 udp_send=lambda sock, data, *args: self.tx.append(data)))
             with patch.object(threading.Thread, 'start'):
                 self.link = arm.Link()
+            # Packet-only scenarios model a legacy host with no CAN simulator.
+            if not getattr(self, 'with_guard', False):
+                transmit = arm.udp_send
+                def legacy(sock, data, *args):
+                    packet = arm.decode(data, key)
+                    if packet.pop('driver_guard_v1', None):
+                        data = arm.encode(packet, key)
+                    transmit(sock, data, *args)
+                stack.enter_context(patch.object(arm, 'udp_send', legacy))
             script = scenario()
             stack.enter_context(patch('builtins.print'))
             cat.main()
 
-    def pump(self):
+    def pump(self, expected_error=None):
         self.link.route_checked = self.now
         if self.link.actor:
             self.link.actor[0].value = self.link.actor[1].value = self.now
         self.link.run()
         self.link.closed.clear()
-        self.assertIsNone(self.link.error)
+        if expected_error is None:
+            self.assertIsNone(self.link.error)
+        else:
+            self.assertIn(expected_error, self.link.error)
 
     def connect(self):
         self.pump()  # HELLO, then enough PING/PONG exchanges for the RAW clock fit.
@@ -122,6 +145,148 @@ class FollowIntegration(unittest.TestCase):
         self.assertEqual(self.writes, [[cat.FOLLOW_MODE_FRAME]])
         self.writes.clear()
         self.assertTrue(self.link.start_async_follow())
+
+    def guarded_follow(self):
+        yield from self.connect()
+        self.assertTrue(self.link.metadata['driver_guard_v1'])
+        self.can_rx.extend([(0x2A1, bytes([1,0,1,0,0,0,0,0])), (0x2A8, bytes(8))])
+        self.can_rx.extend((cid, bytes.fromhex('0000000000400000')) for cid in cat.DRIVERS)
+        self.now += .023
+        self.link.submit_target(target(1, True), 'mit')
+        yield
+        self.pump()
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.link.driver_snapshot[2], (64,)*6)
+        self.assertFalse(self.stop.is_set())
+
+    def test_fault_in_one_can_batch_latches_before_next_target(self):
+        self.with_guard = True
+        def scenario():
+            yield from self.guarded_follow()
+            self.now += .025
+            self.can_rx.extend([(0x262, bytes.fromhex('0000000000a40000')),
+                                (0x262, bytes.fromhex('0000000000400000'))])
+            self.link.submit_target(target(2, True), False)
+            yield
+            self.pump(expected_error='J2 驱动故障或失能 flags=0xa4')
+            self.assertTrue(self.state.latched.value)
+            self.assertIn(b'J2', self.state.stop_reason.value)
+            self.assertTrue(self.damping.called)
+            self.assertEqual(len(self.writes), 1)
+            self.assertTrue(self.stop.is_set())
+        self.exercise(scenario)
+
+    def test_lost_status_recovers_with_original_driver_times(self):
+        self.with_guard = True
+        def scenario():
+            yield from self.guarded_follow()
+            previous = self.link.driver_snapshot
+            self.now += .025
+            self.can_rx.append((0x261, bytes.fromhex('0000000000400000')))
+            yield
+            self.rx.clear()  # lose an entire heartbeat
+            self.now += .025
+            yield
+            statuses = [arm.decode(p, self.link.key) for p in self.rx]
+            self.assertTrue(any('drivers' in m for m in statuses))
+            self.pump()
+            self.assertEqual(previous, self.link.driver_snapshot)
+            self.assertFalse(self.stop.is_set())
+        self.exercise(scenario)
+
+    def test_summary_timeout_even_with_fresh_raw_frames(self):
+        import hardware
+        reader = object.__new__(hardware.CanReader)
+        reader.channel, reader.max_age = 'netcan0', .30
+        reader.get = Mock(return_value=[(bytes(8), 10.)]*2)
+        reader.status_frames = Mock(side_effect=AssertionError('raw fallback'))
+        link = NS(operation='current', driver_snapshot=('current', 9.8, (64,)*6))
+        with patch.object(hardware, 'get_link', return_value=link), patch.object(hardware, 'time') as clock:
+            clock.monotonic.return_value = 10.
+            self.assertEqual(reader.status(require_enabled=True)[1], [True]*6)
+            clock.monotonic.return_value = 10.11
+            with self.assertRaises(hardware.FramesUnavailable):
+                reader.status(require_enabled=True)
+
+    def test_missing_one_driver_blocks_first_follow(self):
+        self.with_guard = True
+        def scenario():
+            yield from self.connect()
+            self.can_rx.extend([(0x2A1, bytes([1,0,1,0,0,0,0,0])), (0x2A8, bytes(8))])
+            self.can_rx.extend((cid, bytes.fromhex('0000000000400000')) for cid in cat.DRIVERS[:-1])
+            self.link.submit_target(target(1, True), 'mit')
+            yield
+            self.assertIn(b'0x266', self.state.stop_reason.value)
+            self.assertTrue(self.state.latched.value)
+            self.assertFalse(self.writes)
+        self.exercise(scenario)
+
+    def test_snapshot_roundtrip_and_legacy(self):
+        client = object.__new__(arm.Link)
+        client.metadata = {'driver_guard_v1': True}
+        items = [[cid, '0102030405060708', 100.001] for cid in sorted(cat.SENSORS)]
+        items += [[0x261, '0000000000400000', 100.002], [0x4af, '0100000000000000', 100.002]]
+        items.append([0x2A5, '1234567890abcdef', 100.003])
+        legacy = list(cat.feedback_batches(items, False))
+        self.assertEqual(sum([m['frames'] for m in legacy], []), items)
+        compact, = cat.feedback_batches(items, True)
+        self.assertLess(len(arm.encode(compact, bytes(32))), sum(len(arm.encode(m,bytes(32))) for m in legacy))
+        client.expand_snapshot(compact)
+        self.assertEqual(len(compact['frames']), 11)
+        self.assertEqual([r for r in compact['frames'] if r[0] == 0x2A5], [items[-1]])
+        self.assertIn(items[-2], compact['frames'])
+        self.assertNotIn(items[-3], compact['frames'])
+        for data in ('AAAA', '!', '', 'A'*244):
+            with self.assertRaises(ValueError):
+                client.expand_snapshot(dict(snapshot=data, frames=[]))
+
+    def test_single_driver_times_out_while_other_feedback_keeps_arriving(self):
+        self.with_guard = True
+        def scenario():
+            yield from self.guarded_follow()
+            for n in range(2, 39):
+                self.now += 1/120
+                self.can_rx.extend([(0x2A1, bytes([1,0,1,0,0,0,0,0])), (0x2A8, bytes(8))])
+                self.can_rx.extend((cid, bytes.fromhex('0000000000400000')) for cid in cat.DRIVERS[1:])
+                self.link.submit_target(target(n, True), False)
+                yield
+                if self.state.latched.value:
+                    break
+                self.pump()
+                self.link.drain_targets()
+            self.assertTrue(self.damping.called)
+            self.assertIn(b'0x261', self.state.stop_reason.value)
+            self.assertGreaterEqual(n, 37)
+        self.exercise(scenario)
+
+    def test_summary_from_another_operation_cannot_refresh_status(self):
+        self.with_guard = True
+        def scenario():
+            yield from self.guarded_follow()
+            link = self.link
+            before = link.driver_snapshot
+            other = dict(link.last_status, operation='previous')
+            other['drivers'] = dict(flags=[64]*6, oldest=other['remote_time']+1)
+            link.accept_drivers(other, self.now)
+            self.assertIs(link.driver_snapshot, before)
+            other['operation'] = link.operation
+            with self.assertRaises(ValueError):
+                link.accept_drivers(other, self.now)
+            other['drivers']['flags'][5] = 0
+            with self.assertRaisesRegex(ValueError, '失能'):
+                link.accept_drivers(other, self.now)
+        self.exercise(scenario)
+
+    def test_local_timeout_without_new_udp_input(self):
+        self.with_guard = True
+        def scenario():
+            yield from self.guarded_follow()
+            self.now += .301
+            yield
+            self.assertTrue(self.state.latched.value)
+            self.assertTrue(self.damping.called)
+            self.assertIn(b'0x2a1', self.state.stop_reason.value)
+        self.exercise(scenario)
 
     def test_wifi_sync_ack_after_newer_feedback_is_valid_once(self):
         def scenario():
@@ -452,14 +617,11 @@ class FollowIntegration(unittest.TestCase):
             self.now += .002
             self.pump()
             confirmed = self.link.drain_targets()
-            # #2 was superseded on the Cat and never written to CAN (writes
-            # above). #3 carried it, so only the host intent history is
-            # stamped at its host send time, between the two real writes.
-            self.assertEqual([c.seq for c in confirmed], [1, 2, 3])
-            self.assertEqual([c.recovered for c in confirmed], [False, True, False])
-            self.assertAlmostEqual(confirmed[1].local, old_sent)
+            # The superseded command was not written, so has no receipt.
+            self.assertEqual([c.seq for c in confirmed], [1, 3])
+            self.assertFalse(any(c.recovered for c in confirmed))
             self.assertEqual(len(self.records), 2)
-            for ack, (stamp, kind, payload), frames in zip((confirmed[0], confirmed[2]), self.records, (first, latest)):
+            for ack, (stamp, kind, payload), frames in zip(confirmed, self.records, (first, latest)):
                 self.assertEqual(ack.sent, stamp)
                 self.assertAlmostEqual(ack.local, stamp-self.offset)
                 self.assertEqual(kind, frames[0][0])
@@ -540,7 +702,7 @@ class FollowIntegration(unittest.TestCase):
 
         self.exercise(scenario)
 
-    def test_lost_target_packets_remain_intent_only_never_replayed(self):
+    def test_lost_targets_are_not_carried_or_replayed(self):
         def scenario():
             yield from self.connect()
             sent, frames = {}, {}
@@ -563,27 +725,14 @@ class FollowIntegration(unittest.TestCase):
 
             submit(1)
             self.assertEqual([c.seq for c in (yield from deliver())], [1])
-            # One lost packet: #3 carries #2.
-            submit(2, lose=True)
-            request = submit(3)
-            self.assertEqual([entry[0] for entry in request['history']], [1, 2])
-            got = yield from deliver()
-            self.assertEqual([(c.seq, c.recovered) for c in got], [(2, True), (3, False)])
-            # Two in a row: #6 carries #4 and #5 (and #3, already written).
-            submit(4, lose=True)
-            submit(5, lose=True)
-            request = submit(6)
-            self.assertEqual([entry[0] for entry in request['history']], [3, 4, 5])
-            # Three carried MIT targets stay well inside one WiFi frame.
-            self.assertLess(len(self.tx[-1]), 1400)
-            got = yield from deliver()
-            self.assertEqual([(c.seq, c.recovered) for c in got], [(4, True), (5, True), (6, False)])
-            # Four in a row: only the last three are carried, #7 stays a gap.
-            for n in (7, 8, 9, 10):
-                submit(n, lose=True)
-            submit(11)
-            got = yield from deliver()
-            self.assertEqual([(c.seq, c.recovered) for c in got], [(8, True), (9, True), (10, True), (11, False)])
+            for lost, delivered in [([2],3), ([4,5],6), ([7,8,9,10],11)]:
+                for n in lost:
+                    submit(n, lose=True)
+                request = submit(delivered)
+                self.assertNotIn('history', request)
+                self.assertLess(len(self.tx[-1]), 1000)
+                got = yield from deliver()
+                self.assertEqual([(c.seq,c.recovered) for c in got],[(delivered,False)])
 
             # Only packets that arrived were ever written to CAN.
             initial = [cat.MIT_MODE_FRAME] + frames[1]

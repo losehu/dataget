@@ -262,6 +262,18 @@ def wifi_rate():
     return WIFI_RATE
 
 
+LOCK = Path.home()/'.cache'/'piper-follow.lock'
+
+def following():
+    try:
+        with LOCK.open('r') as stream:
+            fcntl.flock(stream,fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
 class Pacer:
     """Byte budget at `rate` B/s, held while recording and for quiet_s afterwards."""
 
@@ -302,9 +314,12 @@ class Pacer:
                 if rec != self.rec:
                     self.rec = rec
                     self.t0, self.sent = now, 0
-            paused = (self.rec and self.rate_rec <= 0) or (not self.rec and now < self.quiet_until)
+            follow = following()
+            if follow:
+                self.quiet_until = now + self.quiet
+            paused = follow or (self.rec and self.rate_rec <= 0) or (not self.rec and now < self.quiet_until)
             if paused:
-                reply(dict(t='pause', recording=self.rec, **self.space()))
+                reply(dict(t='pause', recording=self.rec, following=follow, **self.space()))
                 time.sleep(0.1)
                 self.t0, self.sent = time.monotonic(), 0
                 continue

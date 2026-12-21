@@ -343,6 +343,7 @@ class Session:
         self.readers = []
         self.finished = False
         link = worker.link
+        self.local_recording = (getattr(link, "last_status", {}).get("acquisition") or {}).get("local_record_v1") is True
         if (not cfg.get('record_on_nvidia') or cfg['follower'] != 'netcan0'
                 or cfg['connection_profile'] != link.cfg.get('connection_profile')
                 or not link.healthy() or boot != link.boot
@@ -358,6 +359,8 @@ class Session:
             require_capture_ready = Cameras.require_capture_ready
         cameras = CaptureHealth()
         cameras.cfg = cfg
+        import follow_gate
+        self.archive_gate = follow_gate.hold()
         try:
             for name in ('leader', 'follower'):
                 self.readers.append(CanReader(cfg[name]))
@@ -371,6 +374,9 @@ class Session:
         for reader in self.readers:
             reader.close()
         self.readers.clear()
+        gate = getattr(self,'archive_gate',None)
+        if gate is not None:
+            gate.close()
 
     def service(self):
         c = self.controller
@@ -392,7 +398,8 @@ class Session:
         c = self.controller
         finished = self.finished
         with c.lock:
-            history = list(c.history)
+            # Board-local capture needs no per-cycle IPC to the GUI.
+            history = [] if self.local_recording else list(c.history)
         # The publisher may sleep on IPC; the motor and UDP threads never
         # wait for it. A lost interval must be reported, not silently joined.
         if history and self.last_t != float('-inf') and history[0]['t'] > self.last_t:

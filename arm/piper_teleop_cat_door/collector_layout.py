@@ -165,7 +165,7 @@ def build_collector_layout(app, cfg):
     actions = tk.Frame(window, bg=BG)
     actions.pack(fill='x', padx=14, pady=(3, 3))
     app.action_row = actions
-    app.start_button = tk.Button(actions, text='回位并启动跟随', command=app.start_motion,
+    app.start_button = tk.Button(actions, text=app.start_label, command=app.start_motion,
         font=('Sans', 11, 'bold'), bg='#186e55', fg=button_text, padx=12, pady=6,
         state='disabled' if app.diagnostic_seconds else 'normal')
     app.start_button.pack(side='left', padx=(0, 6))

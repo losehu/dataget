@@ -249,6 +249,10 @@ def _save(folder, role, ring, events, final):
                         saved_ns=time.monotonic_ns(), directions=DIRECTIONS, kinds=KINDS,
                         fields='n session seq mono_ns wall_ns kernel_ns drops_or_outq size result direction kind'.split(),
                         rows=rows)
+            if role == 'cat':
+                from effort_trace import read_effort
+                data['joint_current_fields'] = ['mono_s', 'can_id', 'current_raw', 'payload_hex']
+                data['joint_current'] = read_effort(trace_dir(), start/1e9, end/1e9)
             gz.write(json.dumps(data, separators=(',', ':')).encode())
         os.replace(temp, name)
         paths = sorted(folder.glob(role+'-*.json.gz'), key=lambda p: p.stat().st_mtime_ns)

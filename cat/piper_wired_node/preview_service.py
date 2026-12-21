@@ -1,5 +1,8 @@
 """NVIDIA-local capture/record; bounded latest-frame preview is disposable."""
 import gc
+import queue
+import follow_gate
+from catalog_service import Catalog
 import hmac
 import io
 from itertools import product
@@ -294,9 +297,11 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
     stopped=threading.Event();threads=[]
     base_requested = threading.Event()
     pending_status = b''
+    catalog = Catalog(recorder, stopped)
+    gate = None
     last_command=time.monotonic()
     def receive_commands():
-        nonlocal last_command
+        nonlocal last_command, gate
         try:
             while not stopped.is_set():
                 try:prefix=conn.recv(4)
@@ -313,10 +318,18 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
                 message=json.loads(body)
                 last_command=time.monotonic()
                 if message['type']=='KEEPALIVE':
+                    if message.get('following') is True and gate is None:
+                        gate = follow_gate.hold()
+                    elif gate is not None and message.get('following') is False:
+                        gate.close()
+                        gate = None
                     if listener is not None and message.get('base_status_v1') is True:
                         base_requested.set()
                 else:
-                    recorder.command(message)
+                    if listener is not None and message['type']=='CATALOG':
+                        catalog.requests.put_nowait(message)
+                    else:
+                        recorder.command(message)
         except Exception as error:
             if not stopped.is_set():
                 print('Recording control disconnected: '+str(error),flush=True)
@@ -349,7 +362,7 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
                 except RuntimeError as caught:
                     frames={};error=str(caught)
                     detail=getattr(caught, 'camera_detail', None)
-                status=dict(type='ACQUISITION',t=time.monotonic(),profile=profile,
+                status=dict(type='ACQUISITION',local_record_v1=True,t=time.monotonic(),profile=profile,
                     width=cameras_cfg['width'],height=cameras_cfg['height'],fps=cameras_cfg['fps'],error=error,
                     cameras={name:{k:f.get(k) for k in ['t','arrival_t','number','usb_speed_mbps','factory_serial']} for name,f in frames.items()},
                     record=record_snapshot)
@@ -362,7 +375,7 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
     closed_reason = 'Preview session closed'
     preview_thread = None
     try:
-        for function in (receive_commands,publish_health,publish_record):
+        for function in (receive_commands,publish_health,publish_record,catalog.run):
             worker=threading.Thread(target=function,daemon=True);worker.start();threads.append(worker)
         if listener is None:
             preview_loop(conn, key, cameras, cameras_cfg, profile, preview_rate, stopped, shutdown)
@@ -380,6 +393,14 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
                     pass
                 # The split connection has one response writer. Never block
                 # capture health on a slow GUI or queue old joystick statuses.
+                if not pending_status:
+                    try:
+                        body = catalog.responses.get_nowait()
+                    except queue.Empty:
+                        pass
+                    else:
+                        pending_status = (struct.pack('!I',len(body))+body+
+                            hmac.digest(key,b'catalog-v1'+nonce+body,'sha256'))
                 if base_requested.is_set() and not pending_status:
                     base_requested.clear()
                     info = recorder.base_status()
@@ -411,6 +432,8 @@ def stream(conn,shutdown,key,nonce,profile,preview_rate,cameras_cfg,*,listener=N
         if preview_thread is not None and preview_thread.ident is not None:
             preview_thread.join()
         for worker in threads:worker.join(.3)
+        if gate is not None:
+            gate.close()
         # A failed report write must not strand the V4L2 devices in use.
         try:
             recorder.close()

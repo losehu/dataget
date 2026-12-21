@@ -1,4 +1,6 @@
 """Raw time for control age, local monotonic time for data and watchdogs."""
+import base64
+import struct
 import collections
 import errno
 import json
@@ -11,6 +13,7 @@ import threading
 import time
 import uuid
 import wifi_trace
+from compact_wire import AcquisitionStatusDecoder, EFFORT_V1, STATUS_V1, TARGET_V1, encode_target
 
 from control_timing import current_cycle, request_realtime
 from link_timing import WIRED_TIMING, timing as link_timing
@@ -92,7 +95,6 @@ class FollowClockRecovery:
 TargetReceipt = collections.namedtuple(
     'TargetReceipt', 'seq sent local rtt_ms uncertainty_ms offset refreshed recovered',
     defaults=(False,))
-CARRIED_TARGETS = 3  # target_history_v1: previous targets carried by each TARGET
 _Outstanding = collections.namedtuple(
     '_Outstanding', 'request submitted offset uncertainty_ms refreshed resume')
 
@@ -109,9 +111,6 @@ class TargetStream:
         self.deadline = None
         self.pending = {}
         self.ready = collections.deque()
-        # [seq, raw_sent, frames] of the newest submitted targets. Sent again
-        # only as recording history, never as a command to apply.
-        self.carried = collections.deque(maxlen=CARRIED_TARGETS)
 
     def check(self, link, now):
         if not link.actor or link.actor[3].is_set() or self.operation != link.operation:
@@ -220,7 +219,9 @@ class Link:
         self.clock_recovery = None
         self.peer_seen = mp.get_context('spawn').Value('d', 0.0, lock=False)
         self.metadata = None
+        self.driver_snapshot = None
         self.last_status = {}
+        self.acquisition_status = AcquisitionStatusDecoder()
         self.actor = None
         self.receivers = set()
         self.pending = {}
@@ -251,6 +252,8 @@ class Link:
             message = {'type': kind, 'client': self.client, 'boot': self.boot,
                        'seq': self.sequence, 'operation': self.operation,
                        **fields}
+            if kind == 'HELLO':
+                message.update(driver_guard_v1=True, **{STATUS_V1: True, EFFORT_V1: True, TARGET_V1: True})
             if kind == 'HELLO' and (self.cfg or {}).get('connection_profile') == 'wifi':
                 message['wifi_order_v1'] = True
             sent, raw = clock_pair()
@@ -271,7 +274,10 @@ class Link:
                                raw_offset=offset, uncertainty=uncertainty)
                 if kind == 'TARGET':
                     estimate.update(target_offset=message['offset'], target_uncertainty=uncertainty)
-            packet = encode(message, self.key)
+            if kind == 'TARGET' and (self.metadata or {}).get(TARGET_V1) is True:
+                packet = encode_target(message, self.key)
+            else:
+                packet = encode(message, self.key)
             if timing is not None:
                 timing.mark('udp_encoded')
             for attempt in range(2):
@@ -325,10 +331,6 @@ class Link:
                     return None
                 fields['resume_token'] = recovery.token
                 refresh_mode = False
-                # Earlier send times belong to the abandoned clock estimate.
-                stream.carried.clear()
-            elif stream.carried and (self.metadata or {}).get('target_history_v1') is True:
-                fields['history'] = list(stream.carried)
             if refresh_mode:
                 fields['refresh_follow_mode'] = refresh_mode
             if len(stream.pending) >= 64:
@@ -347,8 +349,6 @@ class Link:
             stream.pending[stream.seq] = _Outstanding(
                 request, sent, estimate['target_offset'], estimate['target_uncertainty']*1000,
                 bool(refresh_mode), fields.get('resume_token'))
-            if estimate.get('raw_sent') is not None:
-                stream.carried.append([stream.seq, estimate['raw_sent'], fields['frames']])
             if stream.deadline is None:
                 stream.deadline = sent + self.timing['miss_budget']
             return stream.seq
@@ -530,12 +530,13 @@ class Link:
             if timing is not None:
                 timing.mark('rpc_pending_cleared')
 
-    def begin_control(self, heartbeat, ui_heartbeat, armed, stop, fail=None):
+    def begin_control(self, heartbeat, ui_heartbeat, armed, stop, fail=None, *, high_speed_effort=True):
         with self.lock:
             if self.actor and not self.actor[3].is_set():
                 raise RuntimeError('上一轮跟随仍在运行')
         self.require_ready()
         with self.lock:
+            self.driver_snapshot = None
             self.operation = uuid.uuid4().hex
             self.stream = None
             self.clock_recovery = None
@@ -544,7 +545,8 @@ class Link:
             self._last_stop_reason = None
             self.actor = (heartbeat, ui_heartbeat, armed, stop, fail)
         try:
-            self.rpc('CLAIM')
+            fields = dict(effort_feedback='full' if high_speed_effort else 'local') if (self.metadata or {}).get(EFFORT_V1) is True else {}
+            self.rpc('CLAIM', **fields)
         except Exception:
             self.actor = None
             raise
@@ -576,12 +578,52 @@ class Link:
             self.wifi_pings.popleft()
         return True
 
+    def accept_drivers(self, message, arrived):
+        # Called only for an authenticated, ordered STATUS from the current boot.
+        if (not self.actor or not self.operation or message.get('operation') != self.operation
+                or not (self.metadata or {}).get('driver_guard_v1') or message.get('latched')):
+            return
+        if 'drivers' not in message:
+            return
+        d = message['drivers']
+        if not isinstance(d, dict) or not isinstance(d.get('flags'), list) or len(d['flags']) != 6:
+            raise ValueError('从臂驱动摘要格式异常')
+        if any(type(f) is not int or f != 0x40 for f in d['flags']):
+            raise ValueError('从臂驱动故障或失能')
+        if self.clock.uncertainty > self.timing['clock_uncertainty']:
+            return
+        if not finite_number(d.get('oldest')) or not finite_number(message.get('remote_time')):
+            raise ValueError('从臂驱动摘要缺少采样时间')
+        stamp = self.clock.local(d['oldest'])
+        if d['oldest'] > message['remote_time'] or stamp > arrived+self.timing['clock_uncertainty']:
+            raise ValueError('从臂驱动摘要时间超前')
+        self.driver_snapshot = (message['operation'], stamp, tuple(d['flags']))
+
+    def expand_snapshot(self, message):
+        if not (self.metadata or {}).get('driver_guard_v1'):
+            raise ValueError('未协商从臂状态快照')
+        data = message['snapshot']
+        if not isinstance(data, str) or not 0 < len(data) <= 240:
+            raise ValueError('从臂状态快照长度错误')
+        raw = base64.b64decode(data, validate=True)
+        if len(raw) % 18:
+            raise ValueError('从臂状态快照不完整')
+        seen = set()
+        for cid, stamp, payload in struct.iter_unpack('!Hd8s', raw):
+            if (cid in seen or not (0x251 <= cid <= 0x256 or 0x2A5 <= cid <= 0x2A8)
+                    or not finite_number(stamp)):
+                raise ValueError('从臂状态快照字段错误')
+            seen.add(cid)
+            message['frames'].append([cid, payload.hex(), stamp])
+
     def _accept_reply(self, message, arrived):
         # Authenticate and verify the sender and boot before calling this.
         # Only global forward progress may refresh the independent watchdog.
         seq, kind = message.get('seq'), message['type']
         if type(seq) is not int or seq < 1:
             return False
+        if kind == 'FRAMES' and 'snapshot' in message:
+            self.expand_snapshot(message)
         if self.cfg.get('connection_profile') != 'wifi':
             return seq > self.remote_sequence
         if not (self.metadata and self.metadata.get('wifi_order_v1') is True):
@@ -748,6 +790,7 @@ class Link:
                             self.stop_actor('LubanCat 已重启，停止保护')
                         if self.boot != message['boot']:
                             self.remote_sequence = -1
+                            self.acquisition_status = AcquisitionStatusDecoder()
                             self.wifi_pings.clear()
                             with self.lock:
                                 self.clock = LinkClock(self.timing['clock_uncertainty'])
@@ -778,6 +821,9 @@ class Link:
                         self.observe_clock_reply(message, arrived)
                         self.rtts.append((arrived-message['t0'])*1000)
                     elif kind == 'STATUS':
+                        if 'acquisition_compact' in message:
+                            self.acquisition_status.expand(message)
+                        self.accept_drivers(message, arrived)
                         self.last_status = message
                         if (self.actor and message.get('operation') == self.operation
                                 and message.get('latched')):
