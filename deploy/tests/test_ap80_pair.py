@@ -102,8 +102,9 @@ class Pair80(unittest.TestCase):
             self.assertTrue(ap80.verify(role,port,read))
             width=WIDTH.replace('149 (5745', '157 (5785')
             self.assertTrue(ap80.verify(role,port,read))
-            width='channel 165 (5825 MHz), width: 20 MHz, center1: 5825 MHz'
-            self.assertFalse(ap80.verify(role,port,read))
+            for channel, frequency in ((149, 5745), (157, 5785), (165, 5825)):
+                width = f'channel {channel} ({frequency} MHz), width: 20 MHz, center1: {frequency} MHz'
+                self.assertFalse(ap80.verify(role, port, read))
             width=WIDTH.replace('80 MHz','20 MHz')
             if role=='cat':
                 self.assertFalse(ap80.verify(role,port,read))

@@ -11,8 +11,9 @@ def build(base):
     functions = Path(__file__).with_name('boot_channel.py').read_text()
     source = source.replace('def prepare():',functions+'\n\ndef prepare():')
     source = source.replace('def verify():','''    request = Path('/run/piper-app-scan')
-    if request.exists():
-        request.unlink()
+    scan_requested = request.exists()
+    request.unlink(missing_ok=True)
+    if not configure_fixed(dest) and scan_requested:
         configure(dest,iface)
 
 

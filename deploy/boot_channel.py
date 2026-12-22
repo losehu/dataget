@@ -1,12 +1,15 @@
-"""Pre-launch selection for the paired PiPER hostapd radio."""
+"""Pre-launch channel configuration for the paired PiPER hostapd radio."""
+import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 PAIRS = ((36,40),(44,48),(149,153),(157,161))
 CHANNELS = sum(PAIRS, ())
 PENDING = Path('/run/piper-ap-channel-pending')
 IW = '/usr/sbin/iw'
+NARROW_CHANNELS = ('149', '157', '165')
 
 
 def allowed(info):
@@ -78,6 +81,33 @@ def scan_radio(iface):
         call(ip,'link','set',iface,'down')
 
 
+def update_config(dest, replacements):
+    config = dest.read_text()
+    for key, value in replacements.items():
+        config, count = re.subn(rf'(?m)^{key}=.*$', f'{key}={value}', config)
+        if count != 1:
+            raise ValueError('unexpected AP template field: ' + key)
+    fd, tmp = tempfile.mkstemp(dir=dest.parent)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(config)
+        Path(tmp).replace(dest)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def configure_fixed(dest):
+    width = os.environ.get('PIPER_AP_WIDTH')
+    if width is None:
+        return False
+    channel = os.environ.get('PIPER_AP_CHANNEL', '149')
+    if width != '20' or channel not in NARROW_CHANNELS:
+        raise ValueError('invalid fixed WiFi channel or width')
+    update_config(dest, {'channel': channel, 'ht_capab': '[SHORT-GI-20]',
+                         'vht_oper_chwidth': 0, 'vht_oper_centr_freq_seg0_idx': channel})
+    return True
+
+
 def configure(dest, iface):
     # A failed hostapd start leaves this marker outside RuntimeDirectory.
     if PENDING.exists():
@@ -92,26 +122,27 @@ def configure(dest, iface):
         print('PiPER scan unavailable or empty, retaining original 80 MHz profile')
         return
     channel = pair[0]
-    replacements = {'channel':channel,'vht_oper_chwidth':0,'vht_oper_centr_freq_seg0_idx':channel+2}
-    config = dest.read_text()
-    for k,v in replacements.items():
-        config,n = re.subn('(?m)^'+k+'=.*$',k+'='+str(v),config)
-        if n != 1:
-            raise ValueError('unexpected AP template')
+    update_config(dest, {'channel': channel, 'vht_oper_chwidth': 0,
+                         'vht_oper_centr_freq_seg0_idx': channel + 2})
     PENDING.touch(mode=0o600)
-    tmp = dest.with_suffix('.next')
-    tmp.write_text(config)
-    tmp.replace(dest)
     print('PiPER app selection',pair,'40 MHz')
 
 
 def matches(config, info):
     primary = int(re.search(r'(?m)^channel=(\d+)$', config)[1])
     wide = 'vht_oper_chwidth=1\n' in config
-    if (primary,primary+4) not in PAIRS or (wide and primary != 36):
-        return False
-    center = 5210 if wide else 5000+5*(primary+2)
-    width = 80 if wide else 40
+    narrow = re.search(r'(?m)^ht_capab=\[SHORT-GI-20\]$', config)
+    if narrow:
+        if (wide or str(primary) not in NARROW_CHANNELS
+                or not re.search(rf'(?m)^vht_oper_centr_freq_seg0_idx={primary}$', config)):
+            return False
+        channels, width, center = (primary,), 20, 5000 + 5 * primary
+    else:
+        if (primary, primary + 4) not in PAIRS or (wide and primary != 36):
+            return False
+        channels = (primary, primary + 4)
+        width = 80 if wide else 40
+        center = 5210 if wide else 5000 + 5 * (primary + 2)
     return 'type AP' in info and any(re.search(
         rf'(?m)^\s*channel {c} \({5000+5*c}(?:\.0+)? MHz\), width: {width} MHz, center1: {center}(?:\.0+)? MHz\b',info)
-        for c in (primary,primary+4))
+        for c in channels)

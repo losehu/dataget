@@ -76,13 +76,15 @@ class HostAP80(unittest.TestCase):
         self.fail(args)
 
     def test_separate_primary_channel_and_narrow_channel(self):
-        for ch, width, center in [(157, 80, 5775), (165, 20, 5825)]:
-            with patch.dict(os.environ, PIPER_AP_CHANNEL=str(ch)):
+        for ch, override, width, center in [(157, {}, 80, 5775), (165, {}, 20, 5825),
+                                             (149, {'PIPER_AP_WIDTH': '20'}, 20, 5745)]:
+            with patch.dict(os.environ, dict(override, PIPER_AP_CHANNEL=str(ch))):
                 ap.render(NAME, '4142', KEY)
                 config = ap.CONFIG.read_text().splitlines()
                 self.assertIn(f'channel={ch}', config)
                 self.assertIn(f'vht_oper_chwidth={int(width==80)}', config)
                 self.assertIn(f'vht_oper_centr_freq_seg0_idx={(center-5000)//5}', config)
+                self.assertEqual(any('[HT40+]' in line for line in config), width == 80)
                 self.iw = INFO.split('channel')[0]+f'channel {ch} ({5000+ch*5} MHz), width: {width} MHz, center1: {center} MHz'
                 self.states = ['10 (unmanaged)']
                 ap.verify(*ARGS)
