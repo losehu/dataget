@@ -311,6 +311,15 @@ class CameraPairer:
         return None
 
 
+def group_anchor(frames):
+    """Midpoint of the earliest and latest exposure in one camera group.
+
+    Each view's capture time strictly increases, so this does as well.
+    """
+    stamps = [frame['t'] for frame in frames]
+    return (min(stamps) + max(stamps)) / 2
+
+
 class FrameBatch:
     """Write 100 ms of aligned rows together, retaining every capture timestamp."""
     def __init__(self):
@@ -553,7 +562,8 @@ class Episode:
                         action_alignment='latest real CAN submission at or before earliest capture, checked against each view',
                         action_semantics='Quantized joint and gripper targets from successful local SocketCAN batches',
                         state_semantics='Measured follower angles and gripper width from local CAN RX packets',
-                        observation_feedback_alignment='latest_local_packet_per_group_at_or_before_image',
+                        observation_feedback_alignment='latest_local_packet_per_group_at_or_before_anchor',
+                        anchor_semantics='midpoint of the earliest and latest capture in the camera group',
                         time_alignment='Cat monotonic V4L2, CAN RX and completed enqueue. Host input joined by exact Cat enqueue timestamp.',
                         control_semantics='ARM intent and diagnostic samples. target_backfilled rows never reached CAN. Training action and observations/qpos come from local_can.',
                         local_can_payload='feedback: 8 bytes per CAN ID. commands: 0x155 first 32 bytes or 0x15a all 56 bytes including gripper.')
@@ -604,8 +614,13 @@ class Episode:
                     duplicates += int(other['number'] == last_other)
                     # Image pairing does not wait for ARM metadata.
                     cutoff = min(frame['t'] for frame in pair)
+                    anchor_t = anchor['t']
                     if self.timeline is not None:
-                        sample = self.timeline.sample_before(anchor['t'], cutoff)
+                        # Free-running cameras keep a random phase, up to half
+                        # a period apart. Centre the measured state on the group
+                        # so a late view is not charged the whole phase offset.
+                        anchor_t = group_anchor(pair)
+                        sample = self.timeline.sample_before(anchor_t, cutoff)
                         self.timeline.flush_packets(f)
                         ready = sample is not None
                         if not ready and self.frames:
@@ -620,7 +635,7 @@ class Episode:
                         time.sleep(.001)
                         continue
                     if first_anchor_delay is None:
-                        first_anchor_delay = max(0., float(anchor['t'] - self.started))
+                        first_anchor_delay = max(0., float(anchor_t - self.started))
                     if self.diagnostic and self.controller is None:
                         sample = {'t': anchor['t'], 't_send': anchor['t'], 'state': np.zeros(7),
                                   'action': np.zeros(7), 'leader': np.zeros(7),
@@ -633,7 +648,7 @@ class Episode:
                             raise
                     # t_send is CAN enqueue time. Preserve the original t for a
                     # separate cycle-to-enqueue statistic on every transport.
-                    sample_age = anchor['t'] - sample['t_send']
+                    sample_age = anchor_t - sample['t_send']
                     try:
                         if self.timeline is not None:
                             stale_samples += sample_age > CONTROL_SAMPLE_MAX_AGE
@@ -647,7 +662,7 @@ class Episode:
                     max_sample_age = max(max_sample_age, sample_age)
                     batch.append('timing/control_sample_age', sample_age, 'float64')
                     batch.append('timestamp', self.frames / self.cfg['fps'], 'float64')
-                    batch.append('timing/anchor_monotonic', anchor['t'], 'float64')
+                    batch.append('timing/anchor_monotonic', anchor_t, 'float64')
                     batch.append('timing/action_sent_monotonic', sample['t_send'], 'float64')
                     batch.append('timing/state_source_monotonic', sample['state_times'], 'float64')
                     batch.append('observations/qpos', sample['state'], 'float32')

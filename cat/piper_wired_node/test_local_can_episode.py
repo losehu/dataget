@@ -137,7 +137,9 @@ class LocalCanEpisode(unittest.TestCase):
             anchor = ep.started + .012 + (3 + 4*i) / 120. + .003
             for name, frames in cameras.buffers.items():
                 delta = -.006 if name == 'cam1' and fault in ('earlier_view', 'late_view') else 0
-                frames.append(dict(t=anchor + delta, arrival_t=anchor+.01, number=i, clock_valid=True,
+                if name == 'cam2' and fault == 'phase_offset':
+                    delta = .0165  # Free-running camera, half a frame behind.
+                frames.append(dict(t=anchor + delta, arrival_t=anchor+max(0, delta)+.01, number=i, clock_valid=True,
                                    device_ms=anchor*1000, domain='synthetic', jpeg=b'offline'))
         if not independent:
             ctrl.add(rows[0])
@@ -369,6 +371,25 @@ class LocalCanEpisode(unittest.TestCase):
                 self.assertTrue(ep.path.endswith('.aborted.hdf5'))
                 with h5py.File(ep.path, 'r') as f:
                     self.assertFalse(f.attrs.get('complete', False))
+
+    def test_half_frame_camera_phase_stays_within_the_feedback_limit(self):
+        ep = self.record(fault='phase_offset', independent=True)
+        self.assertIsNone(ep.error)
+        self.assertEqual(ep.quality['issues'], [])
+        self.assertLess(ep.quality['image_feedback_skew_ms']['max'], 20.)
+        with h5py.File(ep.path, 'r') as f:
+            views = np.array([f['timing/cam%d/capture_monotonic' % i][:] for i in range(3)])
+            anchors = f['timing/anchor_monotonic'][:]
+            np.testing.assert_allclose(anchors, views[0] + .00825, rtol=0, atol=1e-6)
+            # Commands still have to precede every view.
+            np.testing.assert_array_equal(f['timing/action_cutoff_monotonic'][:], views.min(axis=0))
+            self.assertTrue(np.all(f['timing/action_sent_monotonic'][:] <= views.min(axis=0)))
+            source = f['timing/state_source_monotonic'][:]
+            self.assertTrue(np.all(source <= anchors[:, None]))
+            # The original anchor would have exceeded the limit on the late view.
+            stamps = np.array(self.stamps).reshape(-1, 4)
+            before = np.array([stamps[stamps[:, 0] <= t][-1] for t in views[0]])
+            self.assertTrue(np.all(views[2][:, None] - before[:, :1] > .020))
 
     def test_real_gaps_never_borrow_the_closer_future_sample(self):
         for fault, issue in [('old_action', '图像-动作时间差'), ('old_feedback', '图像-关节反馈时间差'),

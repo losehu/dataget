@@ -319,10 +319,12 @@ MIT 参数来自 `mit_assist.json` 和 `mit_assist_filtered.json`，边录边传
 | HDF5 路径 | 内容 |
 | --- | --- |
 | `action`、`timing/action_sent_monotonic` | 同一组三路图像最早的拍摄时间之前或同一时刻，最近一次完整下发的位置或 MIT 目标。时间指 Cat 完成整批入队的时刻，电机实际运动另看反馈。 |
-| `observations/qpos`、`timing/state_source_monotonic` | 依次选取关节 1–2、3–4、5–6、夹爪在基准视角拍摄时刻或之前最新收到的真实反馈，每组保留自己的时间戳。 |
+| `observations/qpos`、`timing/state_source_monotonic` | 依次选取关节 1–2、3–4、5–6、夹爪在本组三路最早与最晚拍摄时间的中点（`timing/anchor_monotonic`）或之前最新收到的真实反馈，每组保留自己的时间戳。旧录像以第一路相机的拍摄时间为准，未写入根属性 `anchor_semantics`。 |
 | `local_can/feedback`、`local_can/commands` | Cat 原始数据流。两个分组均有 `monotonic`、`first_id`、`payload`。每个反馈包 8 字节。位置目标取前 32 字节，MIT 目标取 56 字节，均含夹爪。 |
 | `control/cat_sent`、`control/*` | 主机侧控制流。标记为 `control/target_backfilled=true` 的行是丢包后恢复的历史目标，只有主机意图，不能当成 CAN 下发或训练动作。 |
 | `leader/qpos`、`base/command` | 保存时按原始下发时间精确匹配主机辅助数据。手柄按原有设置启用，禁止借用相邻周期。 |
+
+`repair_feedback_anchor.py <归档根目录> --output-dir <新目录>` 为因此被判超过 20 ms 的已归档旧录像生成修正副本，从原始 CAN 反馈重新选取关节状态。原件只读，已有副本不覆盖，可重复运行。
 
 同组图像共用一个动作。`timing/action_cutoff_monotonic` 记录三路最早的拍摄时间，迟到的 CAN 记录也按这个上限重配。质检报告 `view_action_skew_ms` 逐路统计拍摄时间减去整批 CAN 入队完成时间，给出最小值、最大值、P95 和首个异常帧下标（从 0 开始）。任何一路为负或超过 20 ms 都禁止训练导出，更严格的现场设置继续有效。这里用的是相机驱动时间戳，无法据此确认三路物理曝光同步。
 
