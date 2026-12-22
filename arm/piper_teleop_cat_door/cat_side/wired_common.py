@@ -275,8 +275,11 @@ def mild_future_error(now, sent, offset, uncertainty, max_uncertainty=MAX_CLOCK_
 
 
 class ClockMap:
-    def __init__(self, stable_samples=1, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
+    def __init__(self, stable_samples=1, max_uncertainty=MAX_CLOCK_UNCERTAINTY,
+                 sample_ttl=CLOCK_SAMPLE_TTL, relative_drift=CLOCK_RELATIVE_DRIFT):
         self.max_uncertainty = max_uncertainty
+        self.sample_ttl = sample_ttl
+        self.relative_drift = relative_drift
         self.samples = []
         self.stable_samples = stable_samples
         # Publish one immutable sample for the concurrent send and receive paths.
@@ -294,7 +297,7 @@ class ClockMap:
             return
         if self.samples and t3 <= self.samples[-1][0]:
             return
-        self.samples = [x for x in self.samples if 0 <= t3-x[0] < CLOCK_SAMPLE_TTL]
+        self.samples = [x for x in self.samples if 0 <= t3-x[0] < self.sample_ttl]
         self.samples.append((t3, rtt, offset))
         candidates = self.samples
         if self.stable_samples > 1:
@@ -312,13 +315,12 @@ class ClockMap:
             self.bound(sample, t3), -sample[0]))
         return True
 
-    @staticmethod
-    def bound(sample, now):
+    def bound(self, sample, now):
         arrival, rtt, _ = sample
         age = max(0, now - arrival)
-        if age >= CLOCK_SAMPLE_TTL:
+        if age >= self.sample_ttl:
             return float('inf')
-        return rtt/2 + age*CLOCK_RELATIVE_DRIFT + CLOCK_MEASUREMENT_MARGIN
+        return rtt/2 + age*self.relative_drift + CLOCK_MEASUREMENT_MARGIN
 
     def estimate(self, now=None):
         sample = self._sample

@@ -29,7 +29,36 @@ class LinkTests(unittest.TestCase):
                 clock.observe_pong(dict(raw_t0=start, raw_t1=start+2.005,
                                         raw_t2=start+2.005, t2=start+2.205), start+.01)
             self.assertEqual(clock.estimate(10.051)[1] <= limits['clock_uncertainty'], good)
-            self.assertEqual(clock.estimate(11.1)[1], float('inf'))
+            # Only WiFi keeps a good sample beyond one second.
+            self.assertEqual(clock.estimate(11.1)[1] <= limits['clock_uncertainty'], good)
+            self.assertEqual(clock.estimate(20.1)[1], float('inf'))
+
+    def test_congested_wifi_keeps_the_last_good_clock_sample(self):
+        # Three quick exchanges, then only 40 ms round trips. The clocks drift
+        # by 100 ppm, several times the measured rate.
+        def offset(at):
+            return 2. + 1e-4*at
+
+        def exchange(clock, start, rtt, uplink):
+            t1 = start + rtt*uplink
+            remote = t1 + offset(t1)
+            clock.observe_pong(dict(raw_t0=start, raw_t1=remote, raw_t2=remote, t2=remote), start+rtt)
+
+        for limits, survives in ((WIRED_TIMING, False), (WIFI_TIMING, True)):
+            clock = client.LinkClock(limits)
+            for i in range(3):
+                exchange(clock, .05*i, .002, .5)
+            usable = []
+            for i in range(3, 180):
+                exchange(clock, .05*i, .040, .8)
+                now = .05*i + .045
+                estimate, bound = clock.estimate(now)
+                usable.append(bound <= limits['clock_uncertainty'])
+                if usable[-1]:
+                    self.assertLessEqual(abs(estimate - offset(now)), bound)
+            self.assertEqual(all(usable), survives)
+            self.assertTrue(usable[0])
+            self.assertEqual(clock.estimate(10.2)[1], float('inf'))
 
     def setUp(self):
         self.link = link = object.__new__(client.Link)

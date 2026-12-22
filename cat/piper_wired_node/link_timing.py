@@ -2,6 +2,8 @@
 
 WIRED_TIMING = dict(
     clock_uncertainty=.0025,
+    clock_sample_ttl=1.,
+    clock_relative_drift=.0015,
     command_age=.025,
     peer_lease=.12,
     control_lease=.2,
@@ -25,6 +27,11 @@ WIRED_TIMING = dict(
 # independent limits. None of those depend on this network timing table.
 WIFI_TIMING = dict(WIRED_TIMING,
     clock_uncertainty=.008,
+    # Keep a rare low-latency sample through a congested spell. Two RAW crystal
+    # clocks drift by tens of ppm (about 20 ppm measured), so 200 ppm still
+    # overstates the error while 1500 ppm would discard the sample too early.
+    clock_sample_ttl=10.,
+    clock_relative_drift=.0002,
     command_age=.060,
     peer_lease=.30,
     control_lease=.35,

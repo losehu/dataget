@@ -56,8 +56,9 @@ class LinkClock(ClockMap):
     Refresh the Cat conversion on each valid PONG and sample the ARM side
     locally at use time, including during an NTP frequency adjustment.
     """
-    def __init__(self, max_uncertainty=MAX_CLOCK_UNCERTAINTY):
-        super().__init__(CLOCK_STABLE_SAMPLES, max_uncertainty)
+    def __init__(self, timing=WIRED_TIMING):
+        super().__init__(CLOCK_STABLE_SAMPLES, timing['clock_uncertainty'],
+                         timing['clock_sample_ttl'], timing['clock_relative_drift'])
         self._cat_delta = 0.0
 
     def observe_pong(self, message, arrived_raw):
@@ -87,7 +88,7 @@ class FollowClockRecovery:
         self.token = token
         self.started_raw = raw_time()
         self.deadline = sent_at + timing['recovery_window']
-        self.clock = LinkClock(timing['clock_uncertainty'])
+        self.clock = LinkClock(timing)
 
 
 # recovered: the Cat recorded this target from a later packet's history. It
@@ -215,7 +216,7 @@ class Link:
         # echoed timestamps identify a request without changing the wire.
         self.wifi_pings = collections.deque(maxlen=32)
         self.can_progress = {}
-        self.clock = LinkClock(self.timing['clock_uncertainty'])
+        self.clock = LinkClock(self.timing)
         self.clock_recovery = None
         self.peer_seen = mp.get_context('spawn').Value('d', 0.0, lock=False)
         self.metadata = None
@@ -367,7 +368,7 @@ class Link:
             if self.clock_recovery is not None and (not self.actor or self.actor[3].is_set()):
                 # A resume token is bound to the old claim. Require a completely
                 # fresh clock fit before granting the next operation.
-                self.clock = LinkClock(self.timing['clock_uncertainty'])
+                self.clock = LinkClock(self.timing)
                 self.clock_recovery = None
         deadline = time.monotonic()+timeout
         while time.monotonic() < deadline:
@@ -793,7 +794,7 @@ class Link:
                             self.acquisition_status = AcquisitionStatusDecoder()
                             self.wifi_pings.clear()
                             with self.lock:
-                                self.clock = LinkClock(self.timing['clock_uncertainty'])
+                                self.clock = LinkClock(self.timing)
                                 self.clock_recovery = None
                         self.boot = message['boot']
                         self.metadata = message['metadata']
@@ -806,7 +807,7 @@ class Link:
                     if self.peer_seen.value and arrived-self.peer_seen.value > self.timing['peer_timeout']:
                         self.stop_actor('%.1f ms 未收到 LubanCat 报文' % ((arrived-self.peer_seen.value)*1000))
                         with self.lock:
-                            self.clock = LinkClock(self.timing['clock_uncertainty'])
+                            self.clock = LinkClock(self.timing)
                             self.clock_recovery = None
                     advances = message['seq'] > self.remote_sequence
                     if advances:
