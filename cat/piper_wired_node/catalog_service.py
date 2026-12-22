@@ -39,7 +39,7 @@ class Catalog:
         if op == 'summary':
             return None
         if op == 'reserve':
-            return lib.reserve()
+            return lib.reserve(created=msg.get('created'))
         idx = msg['id']
         if type(idx) is not int or idx < 1:
             raise ValueError('录制编号无效')

@@ -181,6 +181,11 @@ def files(role, plan, *, link=None):
     key = hmac.digest(link, context, 'sha256')
     result = [(PROGRAM, Path(__file__).read_text(), 0o644), (KEY_PATH, key, 0o600)]
     client = role == 'cat'
+    sudo_commands = (f'/usr/bin/systemctl start {CLIENT_UNIT}' if client else
+                     f'/usr/bin/systemctl stop piper-cat-archive@{user}.service, '
+                     f'/usr/bin/systemctl start piper-cat-archive@{user}.service')
+    result.append(('/etc/sudoers.d/piper-startup-clock',
+                   f'{user} ALL=(root) NOPASSWD: {sudo_commands}\n', 0o440))
     cap = 'CAP_SYS_TIME' if client else ''
     service = f"""[Unit]
 Description=PiPER UTC {role} ({dev})

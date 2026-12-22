@@ -6,6 +6,7 @@ import gc
 import json
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -1154,6 +1155,12 @@ def main():
             get_link().require_ready(4)
         else:
             ensure_startup_connection(cfg)
+        from startup_clock import before_preview
+        from wired_common import config
+        try:
+            before_preview(config())
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            print('采集前对时：' + str(error), flush=True)
     check_interfaces(cfg)
     if args.check:
         readers = [CanReader(cfg[c]) for c in ('leader', 'follower')]

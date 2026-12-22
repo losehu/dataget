@@ -693,15 +693,26 @@ class Library:
         self._publish(files)
         return entry
 
-    def reserve(self):
+    def reserve(self, *, created=None):
         if self.persist_error:
             # Don't pile new recordings onto an index that cannot be saved.
             raise RuntimeError('采集索引写入失败，后台重试中，暂不开始新录制：' + self.persist_error)
         idx = self.data['next_id']
         while idx in self._occupied:
             idx += 1
+        if created is None:
+            created = datetime.datetime.now().astimezone()
+        else:
+            try:
+                if not isinstance(created, str) or len(created) > 40:
+                    raise ValueError
+                created = datetime.datetime.fromisoformat(created)
+                if created.utcoffset() is None:
+                    raise ValueError
+            except ValueError:
+                raise ValueError('录制预留时间需要包含时区') from None
         self._commit({'id': idx, 'file': '', 'status': 'writing', 'frames': 0,
-                      'created': datetime.datetime.now().astimezone().isoformat()})
+                      'created': created.isoformat()})
         return idx
 
     def _entry(self, idx):

@@ -1,4 +1,5 @@
 """Small UI cache. All file and index operations belong to the paired Cat."""
+from datetime import datetime
 from pathlib import Path
 import threading
 
@@ -59,7 +60,7 @@ class BoardCatalog:
         return self.pending_rows.copy()
 
     def reserve(self):
-        return self.rpc('reserve')
+        return self.rpc('reserve', created=datetime.now().astimezone().isoformat())
 
     def cancel(self, idx, reason):
         return self.rpc('cancel', id=idx, reason=str(reason))

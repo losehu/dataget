@@ -1,5 +1,6 @@
 """Real TCP and JPEG previews on loopback, without CAN, cameras, motion or disk recording."""
 from contextlib import nullcontext
+from datetime import datetime
 import hmac
 import importlib.util
 import io
@@ -158,7 +159,10 @@ class PreviewIntegration(unittest.TestCase):
         viewer=self.connect()
         ui=BoardCatalog('/mnt/piper_cat',lambda:viewer)
         self.addCleanup(ui.close)
-        idx=ui.reserve()
+        reserve_time = datetime.fromisoformat('2026-12-22T23:59:59+08:00')
+        with patch('board_catalog.datetime') as clock:
+            clock.now.return_value = reserve_time
+            idx=ui.reserve()
         file=self.catalog_root/'raw'/('episode_%06d.pending.hdf5'%idx)
         file.parent.mkdir(exist_ok=True)
         with h5py.File(file,'w') as f:
@@ -167,7 +171,9 @@ class PreviewIntegration(unittest.TestCase):
         self.recorder.report=dict(request='abc',path=str(file),quality=dict(issues=[]),frames=3)
         self.assertEqual(viewer.catalog_rpc('report',request='abc')['result']['frames'],3)
         row=ui.pending(NS(episode_id=idx,start_rejected=False,request='abc',quality=dict(issues=[])))
-        self.assertEqual(ui.decide(row,True)['status'],'accepted')
+        saved = ui.decide(row,True)
+        self.assertEqual(saved['status'],'accepted')
+        self.assertEqual(datetime.fromisoformat(saved['created']), reserve_time)
         self.assertEqual(ui.decide(row,True)['status'],'accepted')
         self.assertEqual(ui.counts()['accepted'],1)
         with self.assertRaises(RuntimeError):
