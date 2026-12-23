@@ -33,6 +33,7 @@ from device_recovery import DeviceRecovery, idle as recovery_idle
 from operator_messages import device_names, explain, operator_choice
 from camera_usb import require_usb3
 from storage import require_storage
+import action_state
 import live_archive_ui
 import base_feed_ui
 from transport_profiles import PROFILES, current_profile, label as transport_label
@@ -91,6 +92,7 @@ class App:
         self.start_after_save = False
         self.record_phase = None
         self.pending_error = None
+        self.pending_count = 0
         self.review_queue = []
         self.cfg['follow_preset'] = selected_preset(cfg)
         self.gc_was_enabled = gc.isenabled()
@@ -816,15 +818,9 @@ class App:
         live_archive_ui.tick(self)
         base_feed_ui.tick(self)
         if self.switching_transport or getattr(self, 'switching_views', False) or self.recovery.running:
+            action_state.refresh(self)
             return
         self.collect_while_idle()
-        can_switch = not (self.diagnostic_seconds or self.busy or self.config_pending or self.transport_failed
-                          or (self.control and self.control.thread.is_alive())
-                          or (self.episode and self.last_ep is not self.episode))
-        self.preset_selector.configure(state='readonly' if can_switch else 'disabled')
-        if hasattr(self, 'views_button'):
-            guard = getattr(self.control, 'guard', None)
-            self.views_button.configure(state='normal' if can_switch and not (guard and guard.is_alive()) else 'disabled')
         link = None
         if hasattr(self, 'network_status'):
             try:
@@ -852,8 +848,7 @@ class App:
                 self.home_dialog = HomePlanDialog(self, self.control, request)
             if not self.diagnostic_seconds:
                 active = self.control.thread.is_alive()
-                self.start_button.configure(state='disabled' if active else 'normal',
-                                            text='跟随中' if self.control.ready else ('准备/回位中…' if active else self.start_label))
+                self.start_button.configure(text='跟随中' if self.control.ready else ('准备/回位中…' if active else self.start_label))
                 self.follow_status.set(('跟随中 · 主臂静止，追到最后位置后保持；在线检查正常'
                                         if self.control.leader_holding else '跟随中 · ARM → %s → LubanCat · 120 Hz' % transport_label(self.cfg))
                                        if self.control.ready else (device_names(self.control.phase, self.cfg) if active else
@@ -904,6 +899,7 @@ class App:
         if self.library:
             try:
                 counts = self.library.counts()
+                self.pending_count = counts['pending']
                 if getattr(self,'initial_catalog',False):
                     self.initial_catalog = False
                     if counts['pending'] and not self.episode and not self.busy:
@@ -1000,8 +996,7 @@ class App:
             self.stop_banner.show(self.last_ctrl_error, self.leader_resting())
         if recovery_idle(self):
             self.recovery.poll(self, link, time.monotonic())
-            blocked = self.recovery.running or self.recovery.waiting or not self.cameras_ready
-            self.start_button.configure(state='disabled' if blocked else 'normal')
+        action_state.refresh(self)
 
     def _report_episode(self, ep):
         self.task_entry.configure(state='normal')

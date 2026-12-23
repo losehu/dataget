@@ -22,6 +22,7 @@ follow start), overridden by the command line.
 """
 import argparse
 import follow_gate
+import follow_pace
 import contextlib
 import ctypes
 import datetime
@@ -37,6 +38,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HOME = Path.home()
@@ -56,7 +58,7 @@ FINAL = ('accepted', 'retained_issues', 'discarded')
 FOLDERS = ('raw', 'discarded')
 REL = re.compile(r'(raw|discarded)/episode_\d+\.[A-Za-z0-9._-]+$')
 DEFAULTS = dict(rate_mb_s=20.0, rate_recording_mb_s=0.0, quiet_s=5.0, poll_s=3.0,
-                archive_root=str(HOME / '采集数据归档'))
+                rate_follow_mb_s=0.0, archive_root=str(HOME / '采集数据归档'))
 stop = False
 
 
@@ -144,13 +146,25 @@ def transfer_rates(opts, peer):
     return min(rate, wifi_rate_mb_s(), limit), min(recording, WIFI_RATE_MB_S, limit)
 
 
+def follow_rate(opts, peer):
+    """Ceiling while following without recording, in MB/s. 0 = paused."""
+    rate = vars(opts).get('rate_follow_mb_s', 0)
+    if type(rate) not in (int, float) or not 0 <= rate < float('inf'):
+        raise ValueError('rate_follow_mb_s 必须是不小于 0 的有限数值')
+    rate = min(rate, transfer_rates(opts, peer)[0])
+    return min(rate, WIFI_RATE_MB_S) if peer == WIFI_PEER else rate
+
+
 class MountChanged(ConnectionError):
     """An idle link switch may leave the previous SSH stream alive."""
 
 
 class Remote:
+    guard = None
+
     def __init__(self, peer):
         self.peer = peer
+        self.write_lock = threading.Lock()
         self.next_mount_check = time.monotonic() + 1
         local = LOCAL_FOR_PEER[peer]
         cmd = ['ssh', '-T', '-i', str(KEY), '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
@@ -223,8 +237,24 @@ class Remote:
         return block
 
     def call(self, **req):
-        self.p.stdin.write(json.dumps(req, ensure_ascii=False).encode() + b'\n')
-        self.p.stdin.flush()
+        self.write(json.dumps(req, ensure_ascii=False).encode() + b'\n')
+
+    def write(self, line):
+        with self.write_lock:           # the follow guard writes from its own thread
+            self.p.stdin.write(line)
+            self.p.stdin.flush()
+
+    def watch_follow(self, limit_mb_s):
+        """Allow paced transfer while following. Without it, following pauses everything."""
+        if limit_mb_s <= 0:
+            return None
+        try:
+            probe = follow_pace.Probe(self.peer, LOCAL_FOR_PEER[self.peer])
+        except OSError as error:
+            return '无法测量链路延迟，跟随中保持暂停：%s' % error
+        self.guard = follow_pace.Guard(probe, limit_mb_s * 1e6, self.write)
+        self.guard.start()
+        return None
 
     def rpc(self, **req):
         self.call(**req)
@@ -234,6 +264,8 @@ class Remote:
         return rep
 
     def close(self):
+        if self.guard is not None:
+            self.guard.close()
         try:
             self.p.stdin.close()
         except OSError:
@@ -274,6 +306,8 @@ class Archiver:
                            backlog_episodes=None, backlog_bytes=None, error=None, recording=False,
                            unconfirmed=[], warning=None, cat_hevc_verified=0, diagnostic_ids=[])
         self.last_status = 0
+        self.follow_queue = []
+        self.guard = None
         self.log = (STATE / 'log.jsonl').open('a')
 
     def resume_unconfirmed(self, peer):
@@ -320,6 +354,8 @@ class Archiver:
         self.log.flush()
 
     def publish(self, force=False, **change):
+        while self.guard is not None and self.guard.events:
+            self.note(**self.guard.events.popleft())
         if change.get('cat_free') is not None:
             change['free_updated'] = time.time()
         if 'backlog_episodes' in change:
@@ -493,6 +529,26 @@ class Archiver:
         self.status['diagnostic_ids'] = diagnostics
         return work, backlog
 
+    @contextlib.contextmanager
+    def pacing(self):
+        if self.guard is None:
+            yield
+            return
+        self.guard.sending = True
+        try:
+            yield
+        finally:
+            self.guard.sending = False
+
+    def wait_recording(self, remote):
+        """Following now overlaps moving, so keep eMMC deletes out of a running recording."""
+        while (self.guard is not None and follow_gate.active()
+               and remote.rpc(op='recording').get('recording')):
+            if stop:
+                raise KeyboardInterrupt
+            self.publish(state='paused_recording', recording=True)
+            time.sleep(.5)
+
     def fetch(self, remote, rel, s, expected=None):
         if self.dest is None:
             self.ensure_dest()
@@ -504,7 +560,7 @@ class Archiver:
         # Even a retry needs a fresh Cat digest from this SSH session. Stream
         # those bytes through the hash without overwriting an existing copy.
         rate, rate_rec = transfer_rates(self.o, remote.peer)
-        with (tmp.open('xb') if expected is None else contextlib.nullcontext()) as f:
+        with self.pacing(), (tmp.open('xb') if expected is None else contextlib.nullcontext()) as f:
             remote.call(op='send', rel=rel, sig=s, rate=rate * 1e6,
                         rate_recording=rate_rec * 1e6, quiet_s=self.o.quiet_s)
             while True:
@@ -526,8 +582,8 @@ class Archiver:
                                  current=dict(rel=rel, done=got, size=s[2],
                                               mb_s=round((got - base) / 1e6 / max(time.monotonic() - t0, 1e-3), 1)))
                 elif kind == 'pause':
-                    self.publish(state='paused_follow' if head.get('following') else
-                                 'paused_recording' if head.get('recording') else 'paused_quiet',
+                    self.publish(state='paused_recording' if head.get('recording') else
+                                 'paused_follow' if head.get('following') else 'paused_quiet',
                                  recording=bool(head.get('recording')))
                     t0, base = time.monotonic(), got
                 elif kind == 'end':
@@ -678,6 +734,7 @@ class Archiver:
                         raise ValueError('校验期间文件变动')
                 except (OSError, ValueError) as exc:
                     raise RemoteError(dict(error='原副本已变更，两端保留：%s' % exc)) from exc
+            self.wait_recording(remote)
             self.require_batch()
             self.record(entry, sums)
         except BaseException:
@@ -825,15 +882,18 @@ class Archiver:
         result = 0
         while not stop:
             try:
-                if follow_gate.active():
+                following = follow_gate.active()
+                if following and not (self.guard is not None and self.guard.rate > 0):
                     self.publish(state='paused_follow',current=None)
                     time.sleep(.25)
                     continue
-                self.maintain_compressor()
+                if not following:
+                    self.follow_queue = []
+                    self.maintain_compressor()
                 peer = mounted_peer()
                 if remote is not None and peer != self.status.get('peer'):
                     remote.close()
-                    remote = None
+                    remote = self.guard = None
                 if remote is None:
                     if peer not in LOCAL_FOR_PEER:
                         self.publish(force=True, state='waiting_storage', error='LubanCat 数据目录未挂载')
@@ -841,10 +901,27 @@ class Archiver:
                         continue
                     remote = Remote(peer)
                     self.note(event='connected', peer=peer, lowered=remote.hello.get('lowered'))
+                    self.guard = None
+                    if remote.hello.get('follow_pace') == 1:    # an older LubanCat stays paused
+                        warning = remote.watch_follow(follow_rate(self.o, peer))
+                        self.guard = remote.guard
+                        if warning:
+                            self.note(event='follow_pace_unavailable', error=warning)
                     self.publish(force=True, error=None, peer=peer)
                     backoff = 1
-                snap = remote.rpc(op='snapshot')
-                pending, backlog = self.eligible(snap)
+                if following and remote.rpc(op='recording').get('recording'):
+                    self.publish(state='paused_recording', recording=True, current=None)
+                    time.sleep(.5)
+                    continue
+                if following and self.follow_queue:
+                    # Reuse the last listing: a long backlog's index is a burst of its own.
+                    # The LubanCat rechecks each file and entry before sending and deleting.
+                    pending = self.follow_queue
+                    backlog = sum(s[2] for job in pending for s in job[2].values())
+                    snap = dict(free=self.status['cat_free'], total=self.status['cat_total'], recording=False)
+                else:
+                    snap = remote.rpc(op='snapshot')
+                    pending, backlog = self.eligible(snap)
                 # Backoff affects scheduling only. A failed video still occupies
                 # space on Cat and must never be reported as a drained queue.
                 now = time.monotonic()
@@ -865,6 +942,7 @@ class Archiver:
                     time.sleep(self.o.poll_s)
                     continue
                 key, entry, files, move = work
+                self.follow_queue = [job for job in pending if job is not work] if following else []
                 try:
                     self.move_episode(remote, key, entry, files, move)
                 except RemoteError as e:
@@ -879,14 +957,14 @@ class Archiver:
                 # copy, or preserved a verified one if a delete was in flight.
                 if remote:
                     remote.close()
-                remote = None
+                remote = self.guard = None
                 self.publish(force=True, state='waiting_storage', error=None, current=None)
             except Exception as e:
                 self.note(event='error', error='%s: %s' % (type(e).__name__, e))
                 self.publish(force=True, state='error', error=str(e), current=None)
                 if remote:
                     remote.close()
-                remote = None
+                remote = self.guard = None
                 time.sleep(min(backoff, 30))
                 backoff *= 2
         if remote:
@@ -914,6 +992,7 @@ def main():
                     '(a collector config.json with a "live_archive" section also works)')
     ap.add_argument('--rate-mb-s', type=float)
     ap.add_argument('--rate-recording-mb-s', type=float, help='0 = pause while recording (default)')
+    ap.add_argument('--rate-follow-mb-s', type=float, help='0 = pause while following (default)')
     ap.add_argument('--quiet-s', type=float)
     ap.add_argument('--poll-s', type=float)
     ap.add_argument('--archive-root')

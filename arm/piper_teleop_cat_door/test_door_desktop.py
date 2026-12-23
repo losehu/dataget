@@ -11,7 +11,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import h5py
 
@@ -30,8 +30,13 @@ class DoorTests(unittest.TestCase):
         app = object.__new__(teleop.App)
         app.cfg = dict(cameras=[dict(name=n) for n in names], leader='can0', follower='netcan0')
         app.camera_panes = {n: Mock(shown_frame={'number': 9}) for n in names}
-        app.window = app.preset_selector = app.counter = app.summary = app.arm_view = Mock()
-        app.collect_while_idle, app.start_button, app.status = Mock(), Mock(), Mock()
+        app.window = app.counter = app.summary = app.arm_view = Mock()
+        app.collect_while_idle, app.status = Mock(), Mock()
+        app.record_button = app.save_button = app.discard_button = app.review_button = MagicMock()
+        app.mode_selector = app.transport_selector = app.preset_selector = MagicMock()
+        app.start_button = MagicMock()
+        app.pending_error, app.pending_count, app.saving_episode = None, 0, None
+        app.start_after_save = app.cancel_start = False
         app.control = app.episode = app.leader = app.follower = app.library = None
         app.closing = app.busy = app.config_pending = app.switching_transport = False
         app.diagnostic_seconds = app.switching_views = app.transport_failed = False
@@ -47,7 +52,7 @@ class DoorTests(unittest.TestCase):
                 app.tick()
                 self.assertFalse(app.cameras_ready)
                 self.assertTrue(app.preview_held)
-                app.start_button.configure.assert_called_with(state='disabled')
+                app.start_button.configure.assert_any_call(state='disabled')
                 self.assertIsNone(app.recovery.observe.call_args.args[1])
             app.tick()
             self.assertTrue(app.cameras_ready)
@@ -380,12 +385,18 @@ class DoorTests(unittest.TestCase):
             lamp = app.display_readouts.lamp
             self.assertIsNotNone(lamp)
             until(lambda: lamp.phase == '跟随中')
+            buttons = lambda: tuple(str(b['state']) for b in (app.start_button, app.record_button, app.save_button,
+                                                              app.discard_button, app.stop_button))
+            until(lambda: buttons() == ('disabled', 'normal', 'disabled', 'disabled', 'normal'))
+            place = app.record_button.winfo_x()
             self.assertLess(lamp.winfo_rooty(), app.start_button.winfo_rooty())
             self.assertEqual(lamp.winfo_rootx(), app.start_button.winfo_rootx())
             press('Return')
             self.assertEqual(lamp.phase, '准备录制')
             until(lambda: app.episode is not None)
             self.assertEqual(lamp.phase, '录制中')
+            until(lambda: buttons() == ('disabled', 'disabled', 'normal', 'normal', 'normal'))
+            self.assertEqual(app.record_button.winfo_x(), place)
             centre = lamp.icon.width() // 2
             rgb = lamp.tk.call(str(lamp.icon), 'get', centre, centre)
             self.assertEqual(lamp.itemcget(lamp.title, 'fill'), '#%02x%02x%02x' % tuple(rgb))

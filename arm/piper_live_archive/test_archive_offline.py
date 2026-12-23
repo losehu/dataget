@@ -236,7 +236,9 @@ class ArchiveTests(unittest.TestCase):
     def test_archive_server_recreates_missing_root(self):
         missing = self.root / 'gone'
         self.patch(server, 'ROOT', missing)
-        self.patch(server.sys, 'stdin', Mock(buffer=io.BytesIO()))
+        empty = open('/dev/null', 'rb')
+        self.addCleanup(empty.close)
+        self.patch(server.sys, 'stdin', empty)
         replies = []
         self.patch(server, 'reply', replies.append)
         self.patch(server, 'lower_session', dict)
@@ -325,6 +327,15 @@ class ArchiveTests(unittest.TestCase):
         peer.read_exact.return_value = payload
         self.assertEqual(archiver.fetch(peer, self.entry['file'], server.sig(self.file)), digest)
         self.assertEqual(archiver.status['cat_free'], 123)
+        for head, state in ((dict(recording=True, following=True), 'paused_recording'),
+                            (dict(recording=False, following=True), 'paused_follow'),
+                            (dict(recording=False, following=False), 'paused_quiet')):
+            (archiver.dest / self.entry['file']).unlink()
+            peer.read.side_effect = [dict(t='pause', **head), dict(t='d', n=len(payload)),
+                                     dict(t='end', size=len(payload), sha=digest)]
+            with patch.object(archiver, 'publish') as publish:
+                archiver.fetch(peer, self.entry['file'], server.sig(self.file))
+            self.assertEqual(publish.call_args_list[0].kwargs['state'], state)
         self.assertLess(time.time() - archiver.status['free_updated'], 2)
 
     def test_closed_stderr(self):

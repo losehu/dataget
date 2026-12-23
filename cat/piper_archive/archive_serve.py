@@ -26,6 +26,7 @@ import mmap
 import os
 from pathlib import Path
 import re
+import select
 import stat
 import subprocess
 import sys
@@ -44,8 +45,11 @@ WIFI_CHUNK = 32 * 1024
 WIFI_RATE = 3_000_000
 AP80_RATE = 5_000_000
 VERSION = 1
+PACE_TTL = .3                           # the ARM renews its follow budget every 0.1 s
+FOLLOW_QUIET = 1.                       # after a recording, inside a paced follow session
 
 out = sys.stdout.buffer
+requests = None                         # set by main; read by the pacer during a send
 hashes = {}                             # (rel, sig) -> sha256 hex computed while sending
 
 
@@ -275,6 +279,40 @@ def following():
         return True
     return False
 
+class Requests:
+    """JSON lines from the ARM. `pace` messages are kept apart and never answered."""
+
+    def __init__(self, fd):
+        self.fd, self.buf, self.lines, self.eof = fd, b'', [], False
+        self.rate, self.stamp = 0., -PACE_TTL
+
+    def poll(self, timeout=0):
+        if self.eof or not select.select([self.fd], [], [], timeout)[0]:
+            return
+        block = os.read(self.fd, 1 << 16)
+        self.eof = not block
+        *lines, self.buf = (self.buf + block).split(b'\n')
+        for line in lines:
+            if line.startswith(b'{"op": "pace"'):
+                rate = json.loads(line).get('rate')
+                valid = type(rate) in (int, float) and math.isfinite(rate) and rate >= 1e5
+                self.rate, self.stamp = float(rate) if valid else 0., time.monotonic()
+            elif line.strip():
+                self.lines.append(line)
+
+    def __iter__(self):
+        while True:
+            while self.lines:
+                yield self.lines.pop(0)
+            if self.eof:
+                return
+            self.poll(None)
+
+    def pace(self):
+        self.poll()
+        return self.rate if time.monotonic() - self.stamp < PACE_TTL else 0.
+
+
 class Pacer:
     """Byte budget at `rate` B/s, held while recording and for quiet_s afterwards."""
 
@@ -290,7 +328,8 @@ class Pacer:
             self.rate = min(self.rate, wifi_rate())
             self.rate_rec = min(self.rate_rec, WIFI_RATE)
         self.quiet = float(req.get('quiet_s', 5))
-        self.quiet_until = 0.0
+        self.quiet_until = self.follow_quiet_until = 0.0
+        self.used = self.rate
         self.t0, self.sent = time.monotonic(), 0
         self.next_check = self.next_space = 0.0
         self.rec = False
@@ -312,19 +351,32 @@ class Pacer:
                 rec = recording()
                 if rec:
                     self.quiet_until = now + self.quiet
+                    self.follow_quiet_until = now + min(self.quiet, FOLLOW_QUIET)
                 if rec != self.rec:
                     self.rec = rec
                     self.t0, self.sent = now, 0
             follow = following()
+            budget = 0.
             if follow:
+                # Only with a fresh budget from an ARM that watches the control link.
                 self.quiet_until = now + self.quiet
-            paused = follow or (self.rec and self.rate_rec <= 0) or (not self.rec and now < self.quiet_until)
+                budget = min(self.rate, requests.pace() if requests is not None else 0.)
+                if self.wifi:
+                    budget = min(budget, WIFI_RATE)
+                paused = self.rec or not budget or now < self.follow_quiet_until
+            else:
+                paused = (self.rec and self.rate_rec <= 0) or (not self.rec and now < self.quiet_until)
             if paused:
                 reply(dict(t='pause', recording=self.rec, following=follow, **self.space()))
                 time.sleep(0.1)
                 self.t0, self.sent = time.monotonic(), 0
                 continue
-            rate = self.rate_rec if self.rec else self.rate
+            rate = budget if follow else self.rate_rec if self.rec else self.rate
+            if rate != self.used:
+                # Carry over what the old rate had earned: the budget moves every 0.1 s while
+                # it climbs, and restarting the wait each time would starve large blocks.
+                earned = self.used * (now - self.t0) - self.sent
+                self.used, self.t0, self.sent = rate, now - earned / rate, 0
             # Cap the credit a stalled consumer can build up. Without this, a multi-second
             # stall (ARM fsync, TCP) banks hundreds of MB and the next reads run at full
             # eMMC bandwidth - exactly the I/O burst that drops camera frames.
@@ -337,6 +389,10 @@ class Pacer:
                 continue
             self.sent += n
             return
+
+
+def op_recording(req):
+    return dict(t='recording', recording=recording())
 
 
 def op_send(req):
@@ -452,6 +508,7 @@ def op_delete(req):
 
 
 def main():
+    global requests
     # A deleted data folder comes back empty instead of failing every session.
     ROOT.mkdir(mode=0o700, exist_ok=True)
     lock = open(ROOT / '.live-archive.lock', 'a')
@@ -460,11 +517,10 @@ def main():
     except BlockingIOError:
         reply(dict(t='error', error='another live archive session is running'))
         return
-    reply(dict(t='hello', version=VERSION, lowered=lower_session(), free=free_bytes()))
-    ops = dict(snapshot=op_snapshot, send=op_send, delete=op_delete)
-    for line in sys.stdin.buffer:
-        if not line.strip():
-            continue
+    reply(dict(t='hello', version=VERSION, follow_pace=1, lowered=lower_session(), free=free_bytes()))
+    ops = dict(snapshot=op_snapshot, send=op_send, delete=op_delete, recording=op_recording)
+    requests = Requests(sys.stdin.fileno())
+    for line in requests:
         try:
             req = json.loads(line)
             reply(ops[req['op']](req))

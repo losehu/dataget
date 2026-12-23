@@ -4,6 +4,7 @@ import re
 import tkinter as tk
 from tkinter import ttk
 
+import action_state
 from collector_support import PRESETS, selected_preset
 from arm_view import ArmView
 from camera_modes import modes_for, selected_mode
@@ -167,24 +168,31 @@ def build_collector_layout(app, cfg):
     actions.pack(fill='x', padx=14, pady=(3, 3))
     app.action_row = actions
     app.stop_banner = StopBanner(app)
-    app.start_button = tk.Button(actions, text=app.start_label, command=app.start_motion,
-        font=('Sans', 11, 'bold'), bg='#186e55', fg=button_text, padx=12, pady=6,
-        state='disabled' if app.diagnostic_seconds else 'normal')
-    app.start_button.pack(side='left', padx=(0, 6))
-    for label, function, colour in [
-            ('Enter 开始', app.start_episode, '#116546'),
-            ('Space 保存', app.end_episode, '#185d87'),
-            ('Backspace 作废', app.discard_episode, '#5c4654'),
-            ('Esc 停止', app.stop_motion, '#b7293d')]:
-        tk.Button(actions, text=label, command=function, bg=colour, fg=button_text,
-                  font=('Sans', 11, 'bold'), padx=12, pady=6).pack(side='left', padx=(0, 6))
-    tk.Button(actions, text='待审', command=app.review_pending, padx=8, pady=6).pack(side='right', padx=(6, 0))
+    # takefocus=0: Space on a focused button would press it as well as save.
+    for name, label, function, colour in [
+            ('start_button', app.start_label, app.start_motion, '#186e55'),
+            ('record_button', 'Enter 开始', app.start_episode, '#116546'),
+            ('save_button', 'Space 保存', app.end_episode, '#185d87'),
+            ('discard_button', 'Backspace 作废', app.discard_episode, '#5c4654'),
+            ('stop_button', 'Esc 停止', app.stop_motion, '#b7293d')]:
+        button = tk.Button(actions, text=label, command=function, bg=colour, fg=button_text,
+                           disabledforeground=action_state.OFF[1], takefocus=0,
+                           font=('Sans', 11, 'bold'), padx=12, pady=6)
+        button.colour = colour
+        if name == 'start_button':
+            # Its text changes with the phase. The other buttons must not move under the pointer.
+            button.configure(width=max(sum(2 if ord(c) > 127 else 1 for c in t) * 5 // 6 + 1
+                                       for t in (label, '准备/回位中…')))
+        button.pack(side='left', padx=(0, 6))
+        setattr(app, name, button)
+    app.review_button = tk.Button(actions, text='待审', command=app.review_pending, takefocus=0, padx=8, pady=6)
+    app.review_button.pack(side='right', padx=(6, 0))
     if not app.diagnostic_seconds:
         port_views = all(c.get('identity_method') == 'uvc_port' for c in cfg['cameras'])
         app.views_button = tk.Button(actions, text='相机视角' if port_views else '配置视角',
-                                     command=app.configure_views, padx=8, pady=6)
+                                     command=app.configure_views, takefocus=0, padx=8, pady=6)
         app.views_button.pack(side='right', padx=(6, 0))
-    details_button = tk.Button(actions, text='详情', font=('Sans', 11), padx=10, pady=6)
+    details_button = tk.Button(actions, text='详情', font=('Sans', 11), takefocus=0, padx=10, pady=6)
     details_button.pack(side='right')
     tk.Label(actions, text='清场、支撑双臂、闭合主夹爪；回位 J1=-90°，其余0°', bg=BG, fg='#aab8ca',
              font=('Sans', 10), anchor='e').pack(side='right', fill='x', expand=True)
@@ -193,3 +201,4 @@ def build_collector_layout(app, cfg):
     state.pack(fill='x', padx=14, pady=(1, 7))
     app.display_readouts = CompactReadouts(app, counter, network, state)
     details_button.configure(command=app.display_readouts.show_details)
+    action_state.refresh(app)
