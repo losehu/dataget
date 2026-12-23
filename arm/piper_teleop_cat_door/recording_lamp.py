@@ -11,7 +11,7 @@ GREEN = '#42e493'
 # Each headline and its light always share one colour.
 STATES = {
     '未跟随': (RED, '仅预览，未录制'),
-    '已停止跟随': (RED, '请查看下方停止原因'),
+    '已停止跟随': (RED, '处理办法见下方提示条'),
     '录制失败': (RED, '请查看下方提示'),
     '回位中': (ORANGE, '等待跟随就绪'),
     '准备录制': (ORANGE, '等待录制开始'),

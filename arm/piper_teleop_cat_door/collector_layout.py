@@ -9,6 +9,7 @@ from arm_view import ArmView
 from camera_modes import modes_for, selected_mode
 from camera_preview import build_media_layout
 from recording_lamp import RecordingLamp, STATES
+from stop_banner import StopBanner
 from transport_profiles import PROFILES, current_profile
 
 BG = '#101827'
@@ -37,13 +38,13 @@ def compact_network(text):
 
 def compact_state(follow, record, status):
     if follow.startswith('跟随中'):
-        follow = '跟随中' + ('（主臂静默）' if '主臂静默' in follow else '')
+        follow = '跟随中' + ('（主臂静止）' if '主臂静止' in follow else '')
     elif follow.startswith('未启动'):
         follow = '未跟随'
     elif follow.startswith('已停止：'):
         if status == '跟随停止：' + follow.split('：', 1)[1]:
             status = ''
-        follow = '停止 · ' + follow.split('：', 1)[1][:54]
+        follow = '已停止'   # the banner carries the reason in full
     else:
         follow = follow.split(' · ')[0]
     record = record.replace('未开始记录', '未录制')
@@ -165,6 +166,7 @@ def build_collector_layout(app, cfg):
     actions = tk.Frame(window, bg=BG)
     actions.pack(fill='x', padx=14, pady=(3, 3))
     app.action_row = actions
+    app.stop_banner = StopBanner(app)
     app.start_button = tk.Button(actions, text=app.start_label, command=app.start_motion,
         font=('Sans', 11, 'bold'), bg='#186e55', fg=button_text, padx=12, pady=6,
         state='disabled' if app.diagnostic_seconds else 'normal')

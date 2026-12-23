@@ -56,6 +56,7 @@ class FakeController:
         self.leader_holding = False
         self.leader_anchor_source = 'simulation'
         self.phase = 'simulated'
+        owner.leader_rest = 7 if cfg.get('sim_leader_resting') else 0
         self.ready = True
         self.history = deque(maxlen=500)
         self.lock = threading.Lock()
@@ -88,6 +89,8 @@ class FakeController:
             self.closed.set()
 
     def stop_async(self, reason):
+        if not self.error:
+            self.phase = 'spared' if self.owner.spare_leader else 'both'
         self.error = self.error or reason
         self.stop.set()
 
@@ -240,6 +243,27 @@ class MotionProcessTests(unittest.TestCase):
         self.wait(lambda: not ctrl.thread.is_alive())
         self.assertLess(ctrl.history[-1]['t']-requested, .1)
         self.assertFalse(ctrl.ready)
+
+    def test_only_escape_spares_a_resting_leader(self):
+        for reason, phase in ((None, 'spared'), ('记录失败', 'both'),
+                              ('LubanCat 保存失败：腕部相机（cam0，USB 7-1.1）采集进程已退出', 'spared')):
+            with self.subTest(reason=reason):
+                self.assertFalse(self.link.leader_resting)
+                ctrl = self.link.start_controller(dict(COLLECTOR, sim_leader_resting=True))
+                self.wait(lambda: ctrl.ready and self.link.leader_resting, beat=ctrl)
+                ctrl.request_stop(*([reason] if reason else []))
+                self.wait(lambda: not ctrl.thread.is_alive())
+                self.assertEqual(ctrl.phase, phase)
+                # The simulated bus cannot be queried while idle, so the worker
+                # must stop treating this leader as known to be healthy.
+                self.wait(lambda: not self.link.leader_resting)
+
+    def test_manual_setup_forgets_resting_leader(self):
+        ctrl = self.link.start_controller(dict(COLLECTOR, sim_leader_resting=True))
+        self.wait(lambda: ctrl.ready and self.link.leader_resting, beat=ctrl)
+        self.link.forget_leader_rest()
+        self.assertFalse(self.link.leader_resting)
+        ctrl.close()
 
     def test_background_receiver_cannot_refresh_ui_heartbeat(self):
         ctrl = self.start()

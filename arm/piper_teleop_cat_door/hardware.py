@@ -204,8 +204,13 @@ def emergency(channels):
     return errors
 
 
-def watchdog(parent_pid, heartbeat, ui_heartbeat, armed, stop, closed, channels, network_last=None, reason_code=None, notifier=None):
-    """Independent process; catches stalled GUI/control threads and main-process death."""
+def watchdog(parent_pid, heartbeat, ui_heartbeat, armed, stop, closed, channels, network_last=None, reason_code=None, notifier=None,
+             leader_resting=None):
+    """Independent process; catches stalled GUI/control threads and main-process death.
+
+    channels is (leader, follower). leader_resting is only still set after an
+    operator or camera stop that found the leader in native drag mode: it is left there.
+    """
     while not closed.wait(.02):
         if not armed.is_set():
             continue
@@ -214,14 +219,19 @@ def watchdog(parent_pid, heartbeat, ui_heartbeat, armed, stop, closed, channels,
                   2 if now - heartbeat.value > .2 else
                   3 if now - ui_heartbeat.value > .6 else
                   4 if network_last is not None and now-network_last.value > .12 else 0)
-        if stop.is_set() or reason:
-            if reason_code is not None and not stop.is_set():
-                reason_code.value = reason
+        stopped = stop.is_set()
+        if stopped or reason:
+            if not stopped:
+                if reason_code is not None:
+                    reason_code.value = reason
+                if leader_resting is not None:
+                    leader_resting.clear()
             stop.set()
             # Hardware emergency stop is latched. Repeat briefly, then exit so an
             # orphaned watchdog cannot indefinitely fight a later operator reset.
             for attempt in range(10):
-                emergency(channels)
+                resting = leader_resting is not None and leader_resting.is_set()
+                emergency(channels[1:] if resting else channels)
                 if not attempt and reason:
                     wifi_trace.notify(notifier, 'watchdog', now, guard=reason,
                                       control=heartbeat.value, ui=ui_heartbeat.value,
@@ -369,11 +379,11 @@ class CanReader:
             return q, ts, '普通反馈（尚无主臂指令）'
         try:
             q, ts = self.vector(leader=True, max_age=float('inf'))
-            return q, ts, '主臂静默，最近读数 %.1fs 前' % (now - min(ts))
+            return q, ts, '主臂静止，最近读数 %.1fs 前' % (now - min(ts))
         except FramesUnavailable:
             try:
                 q, ts = self.vector(max_age=float('inf'))
-                return q, ts, '主臂静默，最近实际反馈 %.1fs 前' % (now-min(ts))
+                return q, ts, '主臂静止，最近实际反馈 %.1fs 前' % (now-min(ts))
             except FramesUnavailable:
                 raise FramesUnavailable(self.channel + ' 等待主臂数据；支撑好后轻轻拖动 can0 可刷新')
 

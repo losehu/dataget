@@ -189,6 +189,19 @@ class NextRecordingTests(unittest.TestCase):
         app.jobs.finish()
         self.check_idle()
 
+    def test_escape_stops_only_follower_while_leader_rests(self):
+        app = self.app
+        app.cfg.update(leader='test-leader', follower='test-follower')
+        app.setup_cancelled, app.setup_tx_lock = Event(), Lock()
+        app.control.thread, app.control.request_stop, app.episode = Mock(), Mock(), None
+        for link, expected in ((NS(leader_resting=True), ('test-follower',)),
+                               (NS(leader_resting=False), ('test-leader', 'test-follower')),
+                               (None, ('test-leader', 'test-follower'))):
+            app.control.link = link
+            with patch.object(teleop, 'emergency', return_value=[]) as stop:
+                app.stop_motion()
+            stop.assert_called_once_with(expected)
+
     def test_return_in_task_entry_does_not_queue(self):
         self.save(None)
         self.app.on_enter(NS(widget=self.app.task_entry))

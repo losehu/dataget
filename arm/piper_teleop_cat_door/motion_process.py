@@ -17,11 +17,15 @@ import threading
 import time
 
 import wired_client as wc
+from operator_messages import camera_fault
 from link_timing import timing
 
 ROOT = Path(__file__).resolve().parent
+OPERATOR_STOP = '操作员停止'
 SIZE = mmap.PAGESIZE
-UI, CANCEL, EPISODE, PEER, DRAINED = range(5)
+# SPARE: generation stopped by the operator (Esc) or a dropped camera, not another fault or close.
+# REST: interface index of a leader known to be in healthy native drag mode, else 0.
+UI, CANCEL, EPISODE, PEER, DRAINED, SPARE, REST = range(7)
 
 
 class ClockView:
@@ -92,12 +96,14 @@ class ProcessController:
         if request is self.home_request and request is not None and not self.stop.is_set():
             self.link.command(('home', self.generation, self.home_id, bool(approved)))
 
-    def request_stop(self, reason='操作员停止'):
+    def request_stop(self, reason=OPERATOR_STOP):
         if not self.finished.is_set():
             self.error = self.error or reason
             self.stop.set()
             self.ready = False
             if self.link.generation == self.generation and not self.link.closed.is_set():
+                if reason == OPERATOR_STOP or camera_fault(reason):
+                    self.link.words[SPARE] = self.generation
                 # Independent of the snapshot socket, even if its buffers are full.
                 self.link.words[CANCEL] = self.generation
                 # Give an in-flight command a short opportunity to finish.
@@ -196,6 +202,17 @@ class ProcessLink:
         peer = self.words[PEER]
         return (peer > 0 and self.process.poll() is None
                 and 0 <= time.monotonic()-peer <= self.timing['peer_timeout'])
+
+    @property
+    def leader_resting(self):
+        """The worker left the leader in native drag mode and still sees it alive."""
+        return (not self.closed.is_set() and not self.disconnected.is_set()
+                and self.process.poll() is None and self.words[REST] > 0)
+
+    def forget_leader_rest(self):
+        """A manual setup command may change the leader: the next start must reset it."""
+        if not self.closed.is_set():
+            self.words[REST] = 0.
 
     def require_ready(self, timeout=3):
         until = time.monotonic()+timeout
@@ -323,11 +340,23 @@ class Owner:
     def episode_id(self):
         return int(self.words[EPISODE]) or None
 
+    @property
+    def spare_leader(self):
+        return self.words[SPARE] >= self.generation
+
+    @property
+    def leader_rest(self):
+        return int(self.words[REST])
+
+    @leader_rest.setter
+    def leader_rest(self, ifindex):
+        self.words[REST] = ifindex
+
     def assert_live(self):
         if os.getppid() != self.pid:
             raise RuntimeError('采集窗口进程已退出')
         if self.words[CANCEL] >= self.generation:
-            raise RuntimeError('操作员停止')
+            raise RuntimeError(OPERATOR_STOP)
         stamp = self.heartbeat()
         if not 0 <= time.monotonic()-stamp <= .6:
             raise RuntimeError('看门狗：采集界面心跳超过 600 ms')
@@ -383,7 +412,7 @@ class Session:
         # Copy the original Tk timestamp, never the time of this poll.
         c.ui_heartbeat.value = self.owner.heartbeat()
         if self.owner.words[CANCEL] >= self.generation and self.owner.words[DRAINED] < self.generation:
-            c.request_stop('操作员停止')
+            c.request_stop(OPERATOR_STOP)
             self.owner.words[DRAINED] = self.generation
         elif not c.stop.is_set():
             try:
@@ -433,6 +462,7 @@ class Worker:
         self.link = wc.get_link()
         self.session = None
         self.generation = 0
+        self.rest_probe = None
         self.replies = queue.Queue(maxsize=8)
         self.shutdown = threading.Event()
         self.frames = queue.Queue(maxsize=1024)
@@ -450,6 +480,7 @@ class Worker:
             if type(generation) is not int or generation != self.generation+1 or active:
                 raise RuntimeError('禁止接管未结束的跟随会话')
             self.generation = generation
+            self.end_rest_probe()
             try:
                 self.session = Session(generation, boot, cfg, stamp, self)
             except Exception as error:
@@ -471,6 +502,26 @@ class Worker:
             self.replies.put_nowait(dict(probe=args[1], result=result, error=error))
         else:
             raise RuntimeError('未知控制请求')
+
+    def end_rest_probe(self):
+        if self.rest_probe is not None:
+            self.rest_probe[0].stop.set()   # never wait for its thread on this loop
+            self.rest_probe = None
+
+    def watch_resting_leader(self):
+        """Between sessions, a power cycle must not pass for a leader left in drag mode."""
+        if self.words[REST] <= 0 or self.session is None or not self.session.finished:
+            self.end_rest_probe()
+            return
+        now = time.monotonic()
+        if self.rest_probe is None:
+            from hardware import FirmwareHeartbeat
+            self.rest_probe = FirmwareHeartbeat(self.session.controller.cfg['leader']), now
+        probe, since = self.rest_probe
+        if probe.error or now-max(since, probe.last_response) > 1.:
+            self.words[REST] = 0.
+            self.end_rest_probe()
+            print('主臂在线查询中断，下次回位前会先复位主臂', flush=True)
 
     def publish(self):
         link = self.link
@@ -522,12 +573,14 @@ class Worker:
                 self.words[PEER] = stamp if self.link.healthy() else 0.
                 if self.session is not None and not self.session.finished:
                     self.session.service()
+                self.watch_resting_leader()
                 if self.conn.poll(.004):
                     self.command(self.conn.recv())
         except (EOFError, OSError):
             pass
         finally:
             self.shutdown.set()
+            self.end_rest_probe()
             if self.session is not None and not self.session.finished:
                 self.session.controller.close()
                 self.session.close_readers()

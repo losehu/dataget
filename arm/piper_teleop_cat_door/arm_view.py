@@ -47,9 +47,9 @@ class ArmView(tk.Canvas):
             end = self.project(point)
             self.create_line(*self.project((0, 0, 0)), *end, fill=color, arrow='last')
             self.create_text(end[0]+8, end[1], text=text, fill=color)
-        for n, (key, color) in enumerate((('can0', '#ffb24a'), ('can1', '#5dd9ff'))):
+        for n, (key, label, color) in enumerate((('can0', '主臂', '#ffb24a'), ('can1', '从臂', '#5dd9ff'))):
             if key not in vectors:
-                self.create_text(8, 12+n*18, text=key + ' 无新数据', fill=color, anchor='w')
+                self.create_text(8, 12+n*18, text=label + ' 无新数据', fill=color, anchor='w')
                 continue
             poses = np.array(self.fk.CalFK(vectors[key][:6].tolist()))
             points = np.vstack([np.zeros(3), poses[:, :3]])
@@ -59,7 +59,7 @@ class ArmView(tk.Canvas):
                 x, y = self.project(p)
                 radius=4*scale
                 self.create_oval(x-radius,y-radius,x+radius,y+radius,outline=color,fill='#102039',width=2*scale)
-            self.create_text(8, 12+n*18, text='%s  XYZ: %6.1f %6.1f %6.1f mm' % (key, *poses[-1, :3]),
+            self.create_text(8, 12+n*18, text='%s  XYZ: %6.1f %6.1f %6.1f mm' % (label, *poses[-1, :3]),
                              fill=color, anchor='w', font=('Monospace', 9))
         self.create_text(max(1,self.winfo_width())/2,max(1,self.winfo_height())-12,
                          text='同基座坐标叠加 · 鼠标拖动旋转视角',fill='#9cacbf',font=('Sans',9))

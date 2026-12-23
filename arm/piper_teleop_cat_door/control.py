@@ -20,6 +20,7 @@ from wired_client import open_bus, get_link, RemoteBus
 from wired_cameras import CaptureNotReady
 from link_timing import feedback_max_age
 
+from operator_messages import camera_fault
 from hardware import (arm_locks, bounded_target, check_interfaces, command_target, emergency,
                       transmit, watchdog, FirmwareHeartbeat, FramesUnavailable, restore_leader_drag)
 from hardware import command_joint_pose, startup_joint_target, map_leader_gripper, joint_speed_limits
@@ -207,6 +208,11 @@ class HomingFeedbackGuard:
 # The final low-speed correction is limited to the checked standby envelope.
 # Completion still requires 0.5 deg for 0.5 seconds.
 FINAL_MOVEJ_MAX_DEG = 2.75
+# Changing controllers lets the loaded wrist move slightly before MOVE J pulls
+# it back (2.67 -> 2.80 deg seen on arm). Allow that only briefly. At 3.5 deg on
+# every joint at once the model still keeps about 10 mm of clearance.
+FINAL_MOVEJ_SETTLE_DEG = 3.5
+FINAL_MOVEJ_SETTLE_S = 1.0
 FINAL_MOVEJ_MODE = (1, 1, 5, 0, 0, 0, 0, 0)
 
 
@@ -325,6 +331,10 @@ class Controller:
         self.home_approved = False
         ctx = mp.get_context('spawn')
         self.stop, self.armed, self.closed = ctx.Event(), ctx.Event(), ctx.Event()
+        # Set only while the leader is in native drag mode, not driven by us.
+        self.leader_resting = ctx.Event()
+        if owner and owner.leader_rest and owner.leader_rest == getattr(leader, 'ifindex', None):
+            self.leader_resting.set()
         self.heartbeat = ctx.Value('d', time.monotonic(), lock=False)
         self.ui_heartbeat = ctx.Value('d', owner.heartbeat() if owner else time.monotonic(), lock=False)
         self.ready = False
@@ -355,7 +365,8 @@ class Controller:
         self.stop_trace = getattr(getattr(get_link(), 'trace', None), 'notifier', None)
         self.guard = ctx.Process(target=watchdog, args=(os.getpid(), self.heartbeat, self.ui_heartbeat,
                                  self.armed, self.stop, self.closed, (cfg['leader'], cfg['follower']),
-                                 get_link().peer_seen, self.watchdog_code, self.stop_trace))
+                                 get_link().peer_seen, self.watchdog_code, self.stop_trace,
+                                 self.leader_resting))
         self.guard.start()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -447,6 +458,24 @@ class Controller:
             self.phase = '确认期间从臂被移动了 %.1f°，按新位置重新规划…' % drift
         raise RuntimeError('从臂在确认期间一直被移动，' + stopped)
 
+    def mark_leader_resting(self, resting):
+        """Clear this before driving or stopping the leader; set it once drag is confirmed."""
+        flag = getattr(self, 'leader_resting', None)
+        if flag is not None:
+            (flag.set if resting else flag.clear)()
+        owner = getattr(self, 'owner', None)
+        if owner is not None:
+            owner.leader_rest = (getattr(self.leader, 'ifindex', None) or 0) if resting else 0
+
+    def leader_is_resting(self):
+        flag = getattr(self, 'leader_resting', None)
+        return flag is not None and flag.is_set()
+
+    def stop_channels(self):
+        if self.leader_is_resting():
+            return (self.cfg['follower'],)
+        return (self.cfg['leader'], self.cfg['follower'])
+
     def stop_async(self, reason):
         # The ACK thread must not wait for command_lock while the controller
         # is waiting for an ACK. Keep the first observed failure, even on close.
@@ -462,6 +491,16 @@ class Controller:
                 if getattr(self, 'mount_check', None):
                     self.stop_context['mount_check'] = self.mount_check.copy()
                 self.error = guard.get(self.watchdog_code.value, reason or '控制器异常退出（未返回原因）')
+                # The operator's own stop and a dropped camera leave a drag-mode
+                # leader alone. Other faults and closing still stop both arms.
+                # Decide before stop is set: the watchdog acts on it at once.
+                # Before arming nothing is sent, so nothing about it changes.
+                owner = getattr(self, 'owner', None)
+                armed = getattr(self, 'armed', None)
+                if ((armed is None or armed.is_set())
+                        and (owner is None or not (camera_fault(self.error) or
+                             (self.error == '操作员停止' and owner.spare_leader)))):
+                    self.mark_leader_resting(False)
         self.stop.set()
 
     def request_stop(self, reason='操作员停止'):
@@ -617,7 +656,89 @@ class Controller:
                 return
         raise RuntimeError(self.leader.channel + ' 设置安装方向后 3 秒内反馈未稳定，未启动回位')
 
-    def home_arms(self, bus, leader_bus, probe):
+    def hold_leader(self, leader_bus, probe):
+        """Move a drag-mode leader to position control without cutting its power.
+
+        The first target is its own measured pose, sent as soon as two fresh
+        reports agree. Slow driver reports are only checked afterwards, so the
+        arm is held even if the firmware releases it during the role change.
+        Returns False, without having enabled anything, when the reports do not
+        show a healthy arm: the caller then resets it as after any other stop.
+        """
+        self.phase = '主臂保持上电，正在接管当前姿态，请扶住主臂 · Esc 停止'
+        stats = self.mount_check
+        self.mark_leader_resting(False)   # from here on every stop includes the leader
+        self.send(transmit, leader_bus, 0x470, [0xFC, 0, 0, 0, 0, 0, 0, 0])
+        switched = time.monotonic()
+        previous = pose = None
+        while pose is None:
+            if time.monotonic()-switched > 1:
+                stats['leader_hold'] = 'no_feedback'
+                return False
+            self.pause(.002)
+            probe.check()
+            try:
+                status, status_at = self.leader.get([0x2A1])[0]
+                q, ts = self.leader.vector()
+            except FramesUnavailable:
+                continue
+            if status_at <= switched or min(ts) <= switched:
+                continue
+            if status[1] != 0 or int.from_bytes(status[6:8], 'big'):
+                stats['leader_hold'] = 'status_%d_%d' % (status[1], int.from_bytes(status[6:8], 'big'))
+                return False
+            if not np.isfinite(q).all():
+                raise RuntimeError('can0 接管时反馈数值异常')
+            if previous is not None and np.any(ts[:3] <= previous[1][:3]):
+                continue
+            if previous is not None and np.max(np.abs(np.degrees(q[:6]-previous[0][:6]))) <= 1:
+                pose = q[:6].copy()
+            previous = q, ts
+        # A hand can push the drag-mode leader slightly past these two stops.
+        pose[1], pose[2] = max(pose[1], 0.), min(pose[2], 0.)
+        with self.leader.lock:
+            drivers = {i-0x260: bool(self.leader.frames[i][0][5] & 0x40) for i in range(0x261, 0x267)
+                       if i in self.leader.frames and self.leader.frames[i][1] > switched}
+
+        def command(enable):
+            self.send(transmit, leader_bus, 0x151, [1, 1, 5, 0, 0, 0, 0, 0])
+            self.send(command_joint_pose, leader_bus, pose)
+            if enable:
+                self.send(transmit, leader_bus, 0x471, [7, 2, 0, 0, 0, 0, 0, 0])
+
+        command(True)
+        commanded = last_send = time.monotonic()
+        stats.update(leader_hold='held', leader_hold_ms=round((commanded-switched)*1000, 1),
+                     leader_drivers_before_hold=drivers, leader_hold_drift_deg=0.)
+        ids = [0x2A1, 0x2A5, 0x2A6, 0x2A7] + list(range(0x261, 0x267))
+        while time.monotonic()-commanded <= 2:
+            self.pause(.01)
+            probe.check()
+            require_capture(self.cameras)
+            enabled = [False]
+            try:
+                status, enabled = self.leader.status()
+                q, _ = self.leader.vector()
+                frames = self.leader.get(ids, max_age=.4)
+            except FramesUnavailable:
+                pass
+            else:
+                drift = float(np.max(np.abs(np.degrees(q[:6]-pose))))
+                stats['leader_hold_drift_deg'] = max(stats['leader_hold_drift_deg'], round(drift, 2))
+                if not drift <= 5:
+                    raise RuntimeError('can0 接管后偏离原姿态 %.1f°，停止保护' % drift)
+                if (min(t for _, t in frames) > commanded and all(enabled)
+                        and status[0] == 1 and status[2] == 1):
+                    print('主臂未断电接管：%s' % json.dumps({k: v for k, v in stats.items()
+                                                      if k.startswith('leader_')}, ensure_ascii=False), flush=True)
+                    return True
+            now = time.monotonic()
+            if now-last_send >= .1:
+                command(not all(enabled))
+                last_send = now
+        raise RuntimeError('can0 2 秒内未确认保持当前姿态，停止保护')
+
+    def home_arms(self, bus, leader_bus, probe, leader_held=False):
         target = startup_joint_target()
         plan = self.home_plan
         early = leader_first(getattr(self, 'home_cfg', {}))
@@ -632,7 +753,7 @@ class Controller:
                         initial=q, times=times, previous=None, settled_since=None,
                         last_progress=None, best_error=float('inf'), done=False, reached=False, error=None,
                         plan=planned, motion_at=None, command=None,
-                        endpoint_sent=None, final_sent=None, near_since=None, near_last=None,
+                        endpoint_sent=None, final_sent=None, final_peak=0., near_since=None, near_last=None,
                         mode=([1, 1, 100, 0xAD, 0, 0, 0, 0] if planned is not None
                               else [1, 1, leader_speed, 0, 0, 0, 0, 0]),
                         tracking=(TrackingGuard(dict(self.cfg, max_tracking_error_deg=self.home_cfg['max_tracking_error_deg']))
@@ -758,14 +879,20 @@ class Controller:
                     return
                 if source <= arm.final_sent:
                     return
-                if arm.error > FINAL_MOVEJ_MAX_DEG:
-                    raise RuntimeError('%s 末段 MOVE J 偏差 %.2f° 超限，停止保护' % (arm.channel, arm.error))
+                settling = source-arm.final_sent <= FINAL_MOVEJ_SETTLE_S
+                if arm.error > (FINAL_MOVEJ_SETTLE_DEG if settling else FINAL_MOVEJ_MAX_DEG):
+                    raise RuntimeError('%s 末段 MOVE J 偏差 %.2f° 超限（J%d），停止保护' %
+                                       (arm.channel, arm.error, worst_joint + 1))
+                if arm.error > arm.final_peak:
+                    arm.final_peak = arm.error
             stable = (arm.error <= .5 and arm.previous is not None
                       and np.max(np.abs(degrees-arm.previous)) <= .1)
             arm.settled_since = ((arm.settled_since if arm.settled_since is not None else source)
                                  if stable else None)
             arm.previous = degrees
             arm.done = arm.settled_since is not None and source-arm.settled_since >= .5
+            if arm.done and not arm.reached and arm.final_sent is not None:
+                print('从臂末段到位，切换后最大偏差 %.2f°' % arm.final_peak, flush=True)
             arm.reached = arm.reached or arm.done
             if not stable and now-arm.last_progress > 5:
                 raise RuntimeError('%s 回位 5 秒无进展，停止保护（J%d 误差 %.2f°）' %
@@ -788,7 +915,7 @@ class Controller:
                     last_send = now
 
             check_disabled()
-            if any(self.leader.status()[1]):
+            if any(self.leader.status()[1]) and not leader_held:
                 raise RuntimeError('主臂在回位前仍使能，停止保护')
             last_send = start([leader])
             plan = self.home_plan = self.plan_follower_home(probe, tick)
@@ -961,6 +1088,12 @@ class Controller:
                 self.phase = '等待相机采集就绪 · Esc 取消'
                 self.pause(.02)
 
+    def reset_leader(self, leader_bus):
+        self.phase = '主臂复位会短暂失力，请托住主臂 · Esc 取消'
+        self.mark_leader_resting(False)
+        self.send(transmit, leader_bus, 0x150, [2, 0, 0, 0, 0, 0, 0, 0])
+        self.mount_check['leader_reset_sent'] = True
+
     def prepare(self, bus, probe):
         # The single Start button authorizes preparation, with both arms supported.
         self.wait_startup_capture()
@@ -999,9 +1132,12 @@ class Controller:
         self.phase = '自动准备双臂回位模式，请保持支撑…'
         with open_bus(channel=self.cfg['leader'], interface='socketcan') as leader_bus:
             self.leader.invalidate_leader()
-            # Reset is needed after a previous stop; leader mode hides its status.
-            self.send(transmit, leader_bus, 0x150, [2, 0, 0, 0, 0, 0, 0, 0])
-            self.mount_check['leader_reset_sent'] = True
+            # After an operator stop the leader is still in healthy drag mode:
+            # take it over powered. Any other history needs a reset, which cuts
+            # its power; leader mode hides the status that could tell.
+            keep = self.leader_is_resting() and leader_first(self.home_cfg)
+            if not keep:
+                self.reset_leader(leader_bus)
             if status[1] == 1:
                 self.send(transmit, bus, 0x150, [2, 0, 0, 0, 0, 0, 0, 0])
                 self.mount_check['follower_reset_sent'] = True
@@ -1009,14 +1145,26 @@ class Controller:
             # that round trip cannot establish the resulting drive state.
             self.wait_setup_feedback(time.monotonic(), probe, self.follower)
             self.send(transmit, bus, 0x470, [0xFC, 0, 0, 0, 0, 0, 0, 0])
-            # The native leader-home request has no custom joint target.
-            # Temporarily use ordinary MOVE J on both independent buses.
-            self.send(transmit, leader_bus, 0x470, [0xFC, 0, 0, 0, 0, 0, 0, 0])
-            role_at = time.monotonic()
-            self.wait_setup_feedback(role_at, probe, self.follower, self.leader, require_disabled=True)
-            self.prepare_leader_mount(leader_bus, probe)
-            self.home_arms(bus, leader_bus, probe)
+            if keep:
+                # Leave the leader in drag mode until the follower is settled.
+                self.wait_setup_feedback(time.monotonic(), probe, self.follower, require_disabled=True)
+                keep = self.hold_leader(leader_bus, probe)
+                if not keep:
+                    print('主臂状态不满足直接接管（%s），改为先复位' % self.mount_check['leader_hold'], flush=True)
+                    self.reset_leader(leader_bus)
+            if keep:
+                self.home_arms(bus, leader_bus, probe, leader_held=True)
+            else:
+                # The native leader-home request has no custom joint target.
+                # Temporarily use ordinary MOVE J on both independent buses.
+                self.send(transmit, leader_bus, 0x470, [0xFC, 0, 0, 0, 0, 0, 0, 0])
+                role_at = time.monotonic()
+                self.wait_setup_feedback(role_at, probe, self.follower, self.leader, require_disabled=True)
+                self.prepare_leader_mount(leader_bus, probe)
+                self.home_arms(bus, leader_bus, probe)
             raw, ts = self.restore_leader_after_pose(leader_bus, probe)
+            if not self.stop.is_set():
+                self.mark_leader_resting(True)
         if not -.1 <= raw[6] <= .1:
             raise RuntimeError('主夹爪原始宽度异常')
         self.initial_gripper_raw = int(round(raw[6]*1e6))
@@ -1219,7 +1367,7 @@ class Controller:
             self.ready = False
             self.stop_async('停止事件已触发，来源未报告')
             if self.armed.is_set():
-                errors = emergency((self.cfg['leader'], self.cfg['follower']))
+                errors = emergency(self.stop_channels())
                 if errors:
                     self.error = (self.error or '') + ' 急停发送失败: ' + str(errors)
             fault = self.error not in ('操作员停止', '采集窗口关闭')

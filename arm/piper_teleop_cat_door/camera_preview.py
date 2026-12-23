@@ -136,7 +136,7 @@ def build_media_layout(parent, cfg, arm_view_class):
                  sticky='nsew', padx=6)
     arm_box.columnconfigure(0, weight=1)
     arm_box.rowconfigure(1, weight=1)
-    tk.Label(arm_box, text='机械臂姿态 · ARM 橙 / LubanCat 蓝',
+    tk.Label(arm_box, text='机械臂姿态 · 主臂橙 / 从臂蓝',
              bg='#172338', fg='white', font=('Sans', 11)).grid(row=0, column=0, pady=3)
     arm_view = arm_view_class(arm_box, cfg.get('dh_is_offset', 1))
     arm_view.configure(width=320, height=160)

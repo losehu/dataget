@@ -15,7 +15,8 @@ class FinalMoveJ(TestCase):
         self.first_sample = self.switch = None
         self.modes = []
         self.residual = 1.991
-        self.stuck = self.cancel = self.freeze = self.excursion = False
+        self.stuck = self.cancel = self.freeze = False
+        self.excursion = lambda elapsed: None
         self.reader = NS(channel='netcan0', mode=None, vector=self.follower,
                          status=lambda: (bytes([1, 0, 1]), [True]*6))
         self.leader = NS(channel='can0', vector=lambda: (np.r_[self.target,0],self.stamps()),
@@ -39,8 +40,9 @@ class FinalMoveJ(TestCase):
         q = self.pose()
         if self.switch is not None and not self.stuck:
             q = self.target + (q-self.target)*max(0., 1.-(self.now-self.switch)/.25)
-        if self.excursion and self.switch is not None and self.now-self.switch >= .02:
-            q[1] = self.target[1] + np.radians(2.9)
+        away = self.excursion(self.now-self.switch) if self.switch is not None else None
+        if away is not None:
+            q[1] = self.target[1] + np.radians(away)
         stamps = self.stamps()
         if self.freeze and self.now > 101.30:
             stamps[:] = 101.298
@@ -89,12 +91,23 @@ class FinalMoveJ(TestCase):
             self.exercise()
         self.assertIsNone(self.switch)
 
-    def test_excursion_after_handoff_still_stops(self):
-        self.residual = 2.61
-        self.excursion = True
+    def test_brief_rise_at_handoff_seen_on_arm_settles(self):
+        self.residual = 2.666
+        self.excursion = lambda t: 2.8*max(0., 1-(t-.02)/.3) if t >= .02 else None
         self.c.home_plan.waypoints[0] = self.pose()
-        with self.assertRaisesRegex(RuntimeError, '末段 MOVE J 偏差.*超限'):
-            self.exercise()
+        self.exercise()
+        self.assertGreaterEqual(self.now-self.switch, .5)
+
+    def test_large_or_lasting_excursion_after_handoff_still_stops(self):
+        self.residual = 2.61
+        self.c.home_plan.waypoints[0] = self.pose()
+        for away, start, limit in ((3.6, .02, .1), (2.9, .02, 1.1), (2.9, 1.2, 1.3)):
+            with self.subTest(away=away, start=start):
+                self.now, self.switch, self.first_sample = 100., None, None
+                self.excursion = lambda t: away if t >= start else 1. if start > 1 else None
+                with self.assertRaisesRegex(RuntimeError, '末段 MOVE J 偏差.*超限（J2）'):
+                    self.exercise()
+                self.assertLess(self.now-self.switch, limit)
 
     def test_stall_after_handoff(self):
         self.stuck = True

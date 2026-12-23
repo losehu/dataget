@@ -26,10 +26,11 @@ from arm_view import ArmView
 from home_dialog import HomePlanDialog
 from wired_client import open_bus, get_link
 from collector_layout import build_collector_layout
-from recording_lamp import episode_phase
+from recording_lamp import episode_phase, lamp_state
+from sounds import Sounds
 from collector_support import PRESETS, selected_preset, write_config, describe, SerialJobs
 from device_recovery import DeviceRecovery, idle as recovery_idle
-from operator_messages import device_names, explain
+from operator_messages import device_names, explain, operator_choice
 from camera_usb import require_usb3
 from storage import require_storage
 import live_archive_ui
@@ -114,6 +115,9 @@ class App:
         self.counter = tk.StringVar()
         self.network_status = tk.StringVar(value='正在检查所选连接…')
         self.task = tk.StringVar(value=cfg.get('default_task', 'Pick up all the objects on the table and place them in the box.'))
+        self.start_hint = None
+        self.sound_phase = None
+        self.sounds = Sounds()
         build_collector_layout(self, cfg)
         self.window.bind('<Return>', self.on_enter)
         self.window.bind('<KP_Enter>', self.on_enter)
@@ -133,6 +137,14 @@ class App:
         """UI state between recordings, including reservation, review and commit."""
         self.record_phase = phase
         self.record_status.set(text)
+        if phase == '录制失败':
+            self.sound('fault')
+            self.sound_phase = phase
+
+    def sound(self, name):
+        sounds = getattr(self, 'sounds', None)
+        if sounds is not None:
+            sounds.play(name)
 
     def change_preset(self, unused=None):
         old = selected_preset(self.cfg)
@@ -279,6 +291,7 @@ class App:
                 self.transport_failed=any(getattr(self,n,None) is None for n in ('cameras','follower','library'))
                 self.status.set('连接切换失败：'+explain(error, self.cfg))
             self.control=None;self.saved_control=None;self.last_ctrl_error=None
+            self.stop_banner.hide()
             self.episode=None;self.last_ep=None;self.cameras_ready=False
             self.follow_status.set('未启动跟随')
             self._record_notice(None, '未开始记录')
@@ -404,6 +417,9 @@ class App:
         with self.setup_tx_lock:
             if self.setup_cancelled.is_set() or self.closing:
                 raise RuntimeError('准备操作已取消，请保持支撑。')
+            forget = getattr(getattr(self.control, 'link', None), 'forget_leader_rest', None)
+            if forget is not None:
+                forget()
             fn()
 
     def recover(self):
@@ -580,6 +596,7 @@ class App:
                 return
             if error:
                 self.status.set('机械臂检查未通过，未启动：'+explain(error, self.cfg))
+                self.show_stop(error)
             elif self.motion_connection_ready():
                 self.start_controller()
         if not self.closing:
@@ -600,6 +617,7 @@ class App:
         self.log('operator_requested_start_follow', preset=selected_preset(self.cfg))
         try:
             link = get_link()
+            resting = self.leader_resting()
             if hasattr(link, 'start_controller'):
                 self.control = link.start_controller(self.cfg)
             else:
@@ -607,11 +625,32 @@ class App:
         except Exception as error:
             self.log('follow_start_failed', reason=describe(error), preset=selected_preset(self.cfg))
             self.status.set('未启动：' + explain(error, self.cfg))
+            self.show_stop(error)
             return
-        self.status.set('检查后主臂先以 5% 回位，勿拖动。请支撑从臂，确认轨迹后从臂才运动。Esc 停止双臂。'
+        self.status.set(('主臂不断电，从当前姿态以 5% 回位：接管时请扶住，动起来后勿拖动。' if resting else
+                         '主臂会先复位失力，请托住；随后以 5% 回位，勿拖动。') +
+                        '请支撑从臂，确认轨迹后从臂才运动。回位中 Esc 停止双臂。'
                         if self.early_home else '自动准备与双臂回位：先规划从臂回零轨迹并弹窗确认（确认前不使能、不动）。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。'
                         if self.control.home_cfg.get('enabled') else
                         '自动准备与双臂同时回位中：J1=-90°，其余0°。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。')
+
+        self.start_hint = self.status.get()
+        self.stop_banner.hide()
+
+    def show_stop(self, error):
+        self.stop_banner.show(error, self.leader_resting())
+        if not operator_choice(error):
+            self.sound('fault')
+
+    def sound_recording(self):
+        """Sound on what really happened, not on the key press."""
+        phase = lamp_state(self)
+        if phase != self.sound_phase:
+            if phase == '录制中':
+                self.sound('start')
+            elif phase == '录制失败':
+                self.sound('fault')
+            self.sound_phase = phase
 
     def _clear_next_recording(self):
         self.saving_episode = None
@@ -724,9 +763,16 @@ class App:
             self.episode.finish('操作员停止保护')
         if self.control and self.control.thread.is_alive():
             self.control.request_stop()
+        # Read after request_stop: only a leader in native drag mode, not being
+        # driven, is left alone. While homing, Esc still stops both arms.
+        resting = self.leader_resting()
         with self.setup_tx_lock:
-            errors = emergency((self.cfg['leader'], self.cfg['follower']))
-        self.status.set('已请求两臂阻尼急停；重连后不会自动恢复。' + ('发送异常: ' + str(errors) if errors else ''))
+            errors = emergency((self.cfg['follower'],) if resting else (self.cfg['leader'], self.cfg['follower']))
+        self.status.set(('已请求从臂阻尼急停，主臂保持零重力拖动；重连后不会自动恢复。' if resting else
+                         '已请求两臂阻尼急停；重连后不会自动恢复。') + ('发送异常: ' + str(errors) if errors else ''))
+
+    def leader_resting(self):
+        return getattr(getattr(self.control, 'link', None), 'leader_resting', False) is True
 
     def collect_while_idle(self):
         # Reference counting still frees frames and bounded buffers immediately.
@@ -808,10 +854,15 @@ class App:
                 active = self.control.thread.is_alive()
                 self.start_button.configure(state='disabled' if active else 'normal',
                                             text='跟随中' if self.control.ready else ('准备/回位中…' if active else self.start_label))
-                self.follow_status.set(('跟随中 · 主臂静默，追到最后位置后保持；在线检查正常'
+                self.follow_status.set(('跟随中 · 主臂静止，追到最后位置后保持；在线检查正常'
                                         if self.control.leader_holding else '跟随中 · ARM → %s → LubanCat · 120 Hz' % transport_label(self.cfg))
                                        if self.control.ready else (device_names(self.control.phase, self.cfg) if active else
                                        '已停止：' + explain(self.control.error or '未取得停机原因，请检查日志', self.cfg)))
+                if self.control.ready and self.start_hint is not None:
+                    # Homing advice must not outlive homing. Keep any newer message.
+                    if self.status.get() == self.start_hint:
+                        self.status.set('')
+                    self.start_hint = None
                 if self.control.ready and self.saved_control is not self.control:
                     self.cfg['leader_gripper_closed_raw'] = self.control.initial_gripper_raw
                     self.saved_control = self.control
@@ -918,7 +969,9 @@ class App:
             reason = explain(self.control.error, self.cfg)
             self.status.set('跟随停止：' + reason)
             self.follow_status.set('已停止：' + reason)
+            self.start_hint = None
             if not self.diagnostic_seconds:
+                self.show_stop(self.control.error)
                 self.log('follow_stopped', reason=self.control.error, phase=self.control.phase,
                          preset=selected_preset(self.cfg), **getattr(self.control, 'stop_context', {}))
         ep = self.episode
@@ -940,6 +993,11 @@ class App:
                     self._report_episode(ep)
                     if self.diagnostic_seconds:
                         self.window.after(300, self.close)
+        if not self.diagnostic_seconds and self.library is not None:
+            self.sound_recording()
+        if self.control and self.last_ctrl_error and not self.diagnostic_seconds:
+            # A later power loss or manual command can change how to hold the leader.
+            self.stop_banner.show(self.last_ctrl_error, self.leader_resting())
         if recovery_idle(self):
             self.recovery.poll(self, link, time.monotonic())
             blocked = self.recovery.running or self.recovery.waiting or not self.cameras_ready
@@ -1025,6 +1083,7 @@ class App:
             self._clear_next_recording()
             if keep:
                 self.session_saved += 1
+                self.sound('saved')
             self._record_notice(None, ('✓ 已保留' if keep else '已丢弃') + '第 %06d 条 · 回车开始下一条' % saved['id'])
             quality = saved.get('quality', {})
             report = '已丢弃；' if not keep else ('已标记质量问题；' if quality.get('issues') else '质量通过；')
@@ -1183,7 +1242,7 @@ def main():
                         # mode, enabling motors, or requesting any motion.
                         with arm_locks(cfg):
                             firmware = query_firmware(r.channel)
-                        print(r.channel, '主臂静默；固件在线:', firmware)
+                        print(r.channel, '主臂静止；固件在线:', firmware)
                         continue
                 print(r.channel, mode, 'rad,m=', q.tolist())
             frames = cameras.latest()

@@ -1,5 +1,6 @@
 """Validate fixed right-side mounting and homing without opening CAN."""
 import threading
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 import numpy as np
@@ -305,3 +306,215 @@ class BeforeMountTests(TestCase):
                 self.assertLess(self.now-start,.17)
                 self.assertEqual(len(self.sent()),3)
                 c.home_arms.assert_not_called()
+
+
+class PoweredLeaderTests(TestCase):
+    """The leader was left in drag mode by Esc: take it over without cutting its power."""
+    def setUp(self):
+        import struct
+        self.now, self.log, self.sim = 10., [], dict(role='drag', on=True, status=0, silent=False, enable_works=True)
+        clock = patch('time.monotonic', side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.pose = np.radians([-60., 45., -30., 10., 20., 5.])
+        c = self.c = object.__new__(control.Controller)
+        c.stop, c.armed, c.heartbeat = threading.Event(), threading.Event(), Mock()
+        c._reason_lock, c.error, c.episode, c.watchdog_code = threading.Lock(), None, None, Mock(value=0)
+        c.command_lock = threading.RLock()
+        c.home_cfg = dict(control.HOME_PLAN_DEFAULTS, enabled=True, planner='standby', leader_first=True)
+        c.cfg = dict(leader='can0', follower='netcan0')
+        c.leader, c.follower, c.cameras = self.reader('can0'), self.reader('netcan0'), Mock()
+        c.leader.ifindex = 7
+        c.owner = SimpleNamespace(leader_rest=7, spare_leader=True, episode_id=None, assert_live=lambda: None)
+        c.leader_resting = threading.Event()
+        c.leader_resting.set()
+        c.home_arms = Mock(side_effect=InterruptedError('reached home'))
+        c.pause = self.advance
+        self.struct = struct
+        self.on_send = lambda *a: None
+        self.advance(0)
+
+    def reader(self, channel):
+        reader = object.__new__(CanReader)
+        reader.channel, reader.error, reader.lock, reader.frames = channel, None, threading.Lock(), {}
+        return reader
+
+    def pack(self, q):
+        q = np.rint(np.degrees(q)*1000).astype(int)
+        return [self.struct.pack('>ii', *map(int, q[i:i+2])) for i in (0, 2, 4)]
+
+    def advance(self, seconds):
+        if self.c.stop.is_set():
+            raise RuntimeError('启动已中止')
+        self.now += seconds
+        self.c.follower.frames.update({i: (bytes(8), self.now) for i in [0x2a1, *range(0x2a5, 0x2a9), *range(0x261, 0x267)]})
+        s = self.sim
+        if s['role'] == 'output' and not s['silent']:
+            frames = self.c.leader.frames
+            frames[0x2a1] = (bytes([1, s['status'], 1])+bytes(5), self.now)
+            frames.update({0x2a5+i: (d, self.now) for i, d in enumerate(self.pack(self.pose))})
+            frames[0x2a8] = (bytes(8), self.now)
+            frames.update({i: (bytes(5)+bytes([0x40*s['on'], 0, 0]), self.now) for i in range(0x261, 0x267)})
+
+    def transmit(self, bus, cid, data):
+        self.log.append((bus == 'remote', cid, bytes(data)))
+        if bus != 'remote':
+            if cid == 0x470:
+                self.sim['role'] = 'output' if data[0] == 0xFC else 'drag'
+            elif cid == 0x150 and data[0] == 2:
+                self.sim.update(on=False, status=0, silent=False)
+            elif cid == 0x471 and self.sim['enable_works']:
+                self.sim['on'] = True
+        self.on_send(bus, cid, data)
+
+    def prepare(self):
+        with patch.object(control, 'open_bus') as bus, patch.object(control, 'transmit', self.transmit), \
+             patch.object(control, 'require_capture'), \
+             patch.object(control, 'command_joint_pose', lambda bus, q: self.log.append((bus == 'remote', 'pose', np.array(q)))):
+            bus.return_value.__enter__.return_value = 'local'
+            self.c.prepare('remote', Mock())
+
+    def local(self):
+        return [m[1] for m in self.log if not m[0]]
+
+    def test_holds_measured_pose_first_and_never_resets(self):
+        with self.assertRaisesRegex(InterruptedError, 'reached home'):
+            self.prepare()
+        self.assertEqual(self.local()[:4], [0x470, 0x151, 'pose', 0x471])
+        self.assertNotIn(0x150, self.local())
+        first = next(m for m in self.log if m[1] == 'pose')
+        np.testing.assert_allclose(first[2], self.pose, atol=1e-4)
+        self.assertEqual(next(m[2] for m in self.log if m[1] == 0x151), bytes([1,1,5,0,0,0,0,0]))
+        self.assertIs(self.c.home_arms.call_args.kwargs['leader_held'], True)
+        self.assertFalse(self.c.mount_check['leader_reset_sent'])
+        self.assertLess(self.c.mount_check['leader_hold_ms'], 50)
+        # It is driven now, so any stop includes it.
+        self.assertEqual(self.c.stop_channels(), ('can0', 'netcan0'))
+        self.assertEqual(self.c.owner.leader_rest, 0)
+
+    def test_catches_leader_if_firmware_drops_power_at_role_change(self):
+        self.on_send = lambda bus, cid, data: self.sim.update(on=False) if bus != 'remote' and cid == 0x470 else None
+        with self.assertRaisesRegex(InterruptedError, 'reached home'):
+            self.prepare()
+        self.assertNotIn(0x150, self.local())
+        self.assertTrue(self.sim['on'])
+        self.assertEqual(set(self.c.mount_check['leader_drivers_before_hold'].values()), {False})
+
+    def test_unhealthy_or_silent_leader_uses_full_reset(self):
+        for change, note in ((dict(status=1), 'status_1_0'), (dict(silent=True), 'no_feedback')):
+            with self.subTest(change=change):
+                self.log.clear()
+                self.sim.update(role='drag', on=True, status=0, silent=False)
+                self.sim.update(change)
+                self.c.leader.frames.clear()
+                self.c.leader_resting.set()
+                self.c.home_arms.reset_mock()
+                with self.assertRaisesRegex(InterruptedError, 'reached home'):
+                    self.prepare()
+                self.assertEqual(self.local(), [0x470, 0x150, 0x470, 0x151])
+                self.assertEqual(self.c.mount_check['leader_hold'], note)
+                self.assertNotIn('leader_held', self.c.home_arms.call_args.kwargs)
+
+    def test_unknown_history_or_other_home_mode_uses_full_reset(self):
+        for case in ('unknown', 'mode'):
+            with self.subTest(case=case):
+                self.log.clear()
+                self.sim.update(role='drag', on=True)
+                self.c.leader.frames.clear()
+                (self.c.leader_resting.clear if case == 'unknown' else self.c.leader_resting.set)()
+                if case == 'mode':
+                    self.c.home_cfg.update(leader_first=False)
+                    self.c.plan_follower_home = Mock()
+                with self.assertRaisesRegex(InterruptedError, 'reached home'):
+                    self.prepare()
+                self.assertEqual(self.local(), [0x150, 0x470, 0x151])
+
+    def test_not_enabled_or_moving_away_stops(self):
+        self.sim['enable_works'] = False
+        self.on_send = lambda bus, cid, data: self.sim.update(on=False) if bus != 'remote' and cid == 0x470 else None
+        with self.assertRaisesRegex(RuntimeError, '未确认保持'):
+            self.prepare()
+        self.c.home_arms.assert_not_called()
+        self.log.clear()
+        self.sim.update(role='drag', on=True)
+        self.c.leader.frames.clear()
+        self.c.leader_resting.set()
+        def fall(bus, cid, data):
+            if bus != 'remote' and cid == 0x471:
+                self.sim['on'] = False
+                self.pose[1] -= np.radians(6)
+        self.on_send = fall
+        with self.assertRaisesRegex(RuntimeError, '偏离原姿态'):
+            self.prepare()
+        self.c.home_arms.assert_not_called()
+
+    def test_escape_before_takeover_leaves_leader_alone(self):
+        def esc(bus, cid, data):
+            if bus == 'remote' and cid == 0x470:
+                self.c.stop_async('操作员停止')
+        self.on_send = esc
+        with self.assertRaisesRegex(RuntimeError, '中止'):
+            self.prepare()
+        self.assertEqual(self.local(), [])
+        self.assertEqual(self.c.stop_channels(), ('netcan0',))
+
+    def test_escape_or_camera_loss_during_takeover_stops_both(self):
+        for reason in ('操作员停止', 'LubanCat 相机采集端异常：腕部相机（cam0）采集进程已退出'):
+            with self.subTest(reason=reason):
+                self.c.stop.clear()
+                self.c.error = None
+                self.sim.update(role='drag', on=True)
+                self.c.leader.frames.clear()
+                self.c.leader_resting.set()
+                self.on_send = lambda bus, cid, data: (self.c.stop_async(reason)
+                                                       if bus != 'remote' and cid == 0x470 else None)
+                with self.assertRaisesRegex(RuntimeError, '中止'):
+                    self.prepare()
+                self.assertEqual(self.c.stop_channels(), ('can0', 'netcan0'))
+
+    def test_only_operator_stop_spares_leader(self):
+        c = self.c
+        for armed, reason, spare, guard, expected in (
+                (True, '操作员停止', True, 0, ('netcan0',)),
+                (True, '操作员停止', False, 0, ('can0', 'netcan0')),   # e.g. recorder failure
+                (True, '采集窗口关闭', True, 0, ('can0', 'netcan0')),
+                (True, 'LubanCat 相机采集端异常：腕部相机（cam0，USB 7-1.1）采集进程已退出', False, 0, ('netcan0',)),
+                (True, 'LubanCat 已锁停：记录失败: 腕部相机（cam0，USB 7-1.1）采集进程已退出', False, 0, ('netcan0',)),
+                (True, '链路线程异常：从臂拒绝指令: CAN 总线错误帧', False, 0, ('can0', 'netcan0')),
+                (True, 'LubanCat 本地采集状态未就绪', False, 0, ('can0', 'netcan0')),
+                (True, 'LubanCat 相机采集端异常：腕部相机（cam0）采集进程已退出', False, 3, ('can0', 'netcan0')),
+                (True, 'can0 CAN 错误帧', True, 0, ('can0', 'netcan0')),
+                (True, '操作员停止', True, 2, ('can0', 'netcan0')),
+                (False, '相机未就绪', False, 0, ('netcan0',))):          # nothing was sent
+            with self.subTest(reason=reason, armed=armed, guard=guard):
+                c.error, c.watchdog_code.value, c.owner.spare_leader = None, guard, spare
+                c.stop.clear()
+                c.leader_resting.set()
+                (c.armed.set if armed else c.armed.clear)()
+                c.stop_async(reason)
+                c.stop_async('停止事件已触发，来源未报告')
+                self.assertEqual(c.stop_channels(), expected)
+
+    def test_watchdog_spares_only_resting_leader_after_a_stop(self):
+        import hardware
+        import os
+        for stopped, resting, late, expected in ((True, True, False, ('netcan0',)), (True, False, False, ('can0', 'netcan0')),
+                                                 (False, True, True, ('can0', 'netcan0'))):
+            with self.subTest(stopped=stopped, resting=resting):
+                armed, stop, flag = (threading.Event() for _ in range(3))
+                closed = Mock()
+                closed.wait.return_value = False
+                armed.set()
+                if stopped: stop.set()
+                if resting: flag.set()
+                beat = Mock(value=self.now-(1 if late else 0))
+                sent = []
+                with patch.object(hardware, 'emergency', side_effect=sent.append), patch.object(hardware.wifi_trace, 'notify'):
+                    hardware.watchdog(os.getppid(), beat, Mock(value=self.now), armed, stop, closed,
+                                      ('can0', 'netcan0'), None, Mock(value=0), None, flag)
+                self.assertEqual({tuple(x) for x in sent}, {expected})
+
+
+if __name__ == '__main__':
+    import unittest
+    unittest.main()
