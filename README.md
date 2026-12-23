@@ -22,7 +22,7 @@ Cat 可用 RK3588 LubanCat 厂商版 Ubuntu 22.04，或 Debian 11 搭配 DCXIN�
 - 新机默认使用 **USB RNDIS**，用 USB 3 数据线连接 Cat 的 OTG 口，协商速率须达到 5000 Mbps。新板无 IP 时，可通过「临时管理网口」自动分配管理地址。
 
 - 可在上述任一有线连接的基础上，点击「添加 WiFi / USB」配置无线。以网线为初始连接时，可额外配对 USB RNDIS。已有设备选「仅升级采集并添加链路」。详见[三种采集链路](deploy/README.md#paired-links)。
-- 要脱离路由器采集，可选「主机开热点 · 5 GHz / 80 MHz」。两端确认频宽后，未跟随时归档上限为 5 MB/s。跟随期间和录制时默认暂停传输，可用 `rate_follow_mb_s` 开启跟随中的低速传输。普通 WiFi 仍限 3 MB/s。
+- 要脱离路由器采集，可选「主机开热点 · 5 GHz 独立网卡」。频宽默认 20 MHz，未跟随时归档上限为 3 MB/s。跟随期间和录制时默认暂停传输，可用 `rate_follow_mb_s` 开启跟随中的低速传输。普通 WiFi 仍限 3 MB/s。
 
 助手按 USB-CAN 序列号和网卡身份配对，在实时预览中选择相机视角。安装过程不启动跟随。手动启动跟随时仍有原来的基础回位。远程终端部署三路 DCXIN 可运行 `./install.sh --headless --help`。网线采集用 `--ethernet enp2s0` 指定实际网口，与 USB 模式的管理选项 `--direct`、`--host` 互斥。见[无图形桌面安装](deploy/README.md#ssh-install)。
 
@@ -370,9 +370,11 @@ WiFi 协商 `wifi_order_v1` 后，板端回包附带签名覆盖的 RAW 发送�
 
 主机只接收能匹配当前 WiFi 会话中已发探测的校时回复。单次完整往返超过 100 ms、已被更新回复取代、重复或不匹配的回复，均不能刷新看门狗或改变校时估计。校时不确定度上限仍为 8 ms。WiFi 校时样本最多保留 10 秒，两端 RAW 时钟的相对漂移按 200 ppm 计入不确定度（实测约 20 ppm），短时拥塞期间沿用最近的低延迟样本。板端重启或链路超时仍会清空样本重新校时。往返延迟持续高于约 16 ms 时，不确定度仍会超限并停止跟随。网线与 USB 仍为 1 秒、1500 ppm。USB RNDIS 和千兆网线沿用原有规则。
 
-独立热点默认 149 信道 80 MHz。现场可在 `piper-host-ap.service` 的 systemd 覆盖文件中设置 `Environment=PIPER_AP_CHANNEL=157`（同一 80 MHz 频段的另一主信道）或 `165`（20 MHz）。变更须先停跟随、退出采集并确认归档空闲。重启热点会断开数据盘，须检查两端实际信道、重连及挂载。对照使用 `tools/wifi_link_probe.py --split-priority --preview` 并按工具说明提供角色、时长及独立测试令牌。分别比较最长收包间隔、同类乱序和往返延迟。
+独立热点默认 149 信道 20 MHz。现场可在 `piper-host-ap.service` 的 systemd 覆盖文件中设置 `Environment=PIPER_AP_CHANNEL=157` 或 `165`，改变默认信道。确实需要 80 MHz 时设置 `PIPER_AP_WIDTH=80`。变更须先停跟随、退出采集并确认归档空闲。重启热点会断开数据盘，须检查两端实际信道、重连及挂载。对照使用 `tools/wifi_link_probe.py --split-priority --preview` 并按工具说明提供角色、时长及独立测试令牌。分别比较最长收包间隔、同类乱序和往返延迟。
 
-duyidong 使用 [149 信道、20 MHz 的站点配置](profiles/duyidong/piper-host-ap-20mhz.conf)。将配置安装到 `/etc/systemd/system/piper-host-ap.service.d/95-duyidong-20mhz.conf` 后重新加载并重启服务。使用旧版热点服务的机器需先用 `python3 deploy/build_boot_channel.py` 从原备份生成并安装新版 `/usr/local/libexec/piper-ap80`。启动采集时会使用固定信道和频宽。
+各台机器都使用 20 MHz，duyidong 另有[写明信道和频宽的站点配置](profiles/duyidong/piper-host-ap-20mhz.conf)。将配置安装到 `/etc/systemd/system/piper-host-ap.service.d/95-duyidong-20mhz.conf` 后重新加载并重启服务。使用旧版热点服务的机器需先用 `python3 deploy/build_boot_channel.py` 从原备份生成并安装新版 `/usr/local/libexec/piper-ap80`。装有 `piper-app-channel` 的机器每次打开采集窗口都会扫描 36–48 和 149–161 共 8 个信道，选干扰最小的一个，频宽保持 20 MHz。扫描失败、新信道启动失败或板子连不上时，使用 `PIPER_AP_CHANNEL`。设置 `PIPER_AP_AUTO=0` 则始终使用固定信道。
+
+选信道前会在约 4 秒内交替做 10 次主动和被动扫描，合并结果，并参考主机其他无线网卡已看到的热点。这块网卡每次在一个信道只停约 50 ms，而路由器约每 102 ms 广播一次，只扫一两次会漏掉附近的路由器。
 
 
 若 WiFi 握手同时声明 `target_ack_tail_v1`，主机在下一条目标中带上本次认领已核对的下发序号 `ack_through`。板端每次下发仍立即回执，只省略对方已经确认的历史时间戳。回包丢失时，下个回包会带上尚未确认的记录。板端保留最近 32 条回执，其中恢复的历史目标带有单独标记。旧主机、异常序号或找不到对应记录时返回完整窗口。

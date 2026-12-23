@@ -2,7 +2,7 @@
 from pathlib import Path
 import re
 
-from . import devices, host_ap80
+from . import build_boot_channel, devices
 
 SERVICE = 'piper-host-ap.service'
 UNIT = Path('/etc/systemd/system') / SERVICE
@@ -15,7 +15,7 @@ OLD = 'Description=Activate paired PiPER WiFi access point when its adapter is c
 WIDTH = re.compile(r'^\s*channel (?:149 \(5745|157 \(5785)(?:\.0+)? MHz\), width: 80 MHz, center1: 5775(?:\.0+)? MHz\b', re.M)
 NARROW = re.compile('|'.join(
     rf'^\s*channel {ch} \({freq}(?:\.0+)? MHz\), width: 20 MHz, center1: {freq}(?:\.0+)? MHz\b'
-    for ch, freq in ((149, 5745), (157, 5785), (165, 5825))), re.M)
+    for ch, freq in ((c, 5000 + 5*c) for c in (36, 40, 44, 48, 149, 153, 157, 161, 165))), re.M)
 
 
 def enabled(options):
@@ -97,7 +97,7 @@ def files(port, uid):
     # to use the same card for a saved internet connection.
     conf = f'{STAMP}\n[device-piper-host-ap]\nmatch-device=mac:{mac}\nmanaged=0\n'
     yield NM_CONF, conf, 0o644
-    yield PROGRAM, Path(host_ap80.__file__).read_text(), 0o755
+    yield PROGRAM, build_boot_channel.standalone(), 0o755
     yield UNIT, unit(name,mac,uid), 0o644
     if OVERRIDE.exists():
         yield OVERRIDE, STAMP + '\n', 0o644

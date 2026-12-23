@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from deploy import ap80, devices, extra_links, host_ap80, layout, node, transaction, wifi
+from deploy import ap80, build_boot_channel, devices, extra_links, host_ap80, layout, node, transaction, wifi
 from deploy.tests.test_layout import lan_pair
 from deploy.tests.test_wifi import ARM, CAT, SECRET, UPLINK
 
@@ -68,7 +68,7 @@ class Pair80(unittest.TestCase):
         self.assertEqual(host_ap80.profile(ARM['name'],ARM['mac'],self.uid)[1],self.options['psk'])
         self.assertIn(' prepare '+ARM['name']+' '+ARM['mac']+' '+self.uid, ap80.UNIT.read_text())
         self.assertIn('WantedBy=sys-subsystem-net-devices-',ap80.UNIT.read_text())
-        self.assertEqual(ap80.PROGRAM.read_bytes(),Path(host_ap80.__file__).read_bytes())
+        self.assertEqual(ap80.PROGRAM.read_text(),build_boot_channel.standalone())
         self.assertNotIn(self.options['psk'],str(self.calls)+str(journal.meta)+ap80.UNIT.read_text())
         ap80.preflight(ARM,self.uid,self.command)
         with patch.object(wifi,'_read',side_effect=lambda *args:

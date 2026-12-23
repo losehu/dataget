@@ -14,7 +14,7 @@ UID = wifi._uid('arm', MAC)
 ARGS = (NAME, MAC, UID)
 OTHER = '02:11:22:33:44:66'
 KEY = 'af' * 32
-INFO = 'Interface ' + NAME + '\n\ttype AP\n\tchannel 149 (5745 MHz), width: 80 MHz, center1: 5775 MHz'
+INFO = 'Interface ' + NAME + '\n\ttype AP\n\tchannel 149 (5745 MHz), width: 20 MHz, center1: 5745 MHz'
 
 
 class HostAP80(unittest.TestCase):
@@ -76,7 +76,7 @@ class HostAP80(unittest.TestCase):
         self.fail(args)
 
     def test_separate_primary_channel_and_narrow_channel(self):
-        for ch, override, width, center in [(157, {}, 80, 5775), (165, {}, 20, 5825),
+        for ch, override, width, center in [(157, {'PIPER_AP_WIDTH': '80'}, 80, 5775), (165, {}, 20, 5825), (157, {}, 20, 5785),
                                              (149, {'PIPER_AP_WIDTH': '20'}, 20, 5745)]:
             with patch.dict(os.environ, dict(override, PIPER_AP_CHANNEL=str(ch))):
                 ap.render(NAME, '4142', KEY)
@@ -100,8 +100,8 @@ class HostAP80(unittest.TestCase):
                                       (ap.IP, 'link', 'set', NAME, 'down')])
         self.assertEqual(ap.CONFIG.stat().st_mode & 0o777, 0o600)
         lines = ap.CONFIG.read_text().splitlines()
-        for field in ('channel=149', 'ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]',
-                      'vht_oper_chwidth=1', 'vht_oper_centr_freq_seg0_idx=155',
+        for field in ('channel=149', 'ht_capab=[SHORT-GI-20]',
+                      'vht_oper_chwidth=0', 'vht_oper_centr_freq_seg0_idx=149',
                       'wpa=2', 'rsn_pairwise=CCMP', 'wpa_psk=' + KEY):
             self.assertIn(field, lines)
         ap.verify(*ARGS)
@@ -190,7 +190,7 @@ class HostAP80(unittest.TestCase):
         self.assertFalse(self.writes)
 
     def test_verify_rejects_wrong_width_mode_or_peer(self):
-        for a, b in [('80 MHz', '20 MHz'), ('149', '153'), ('5775', '5210'), ('AP', 'managed')]:
+        for a, b in [('20 MHz', '40 MHz'), ('149', '153'), ('center1: 5745', 'center1: 5755'), ('AP', 'managed')]:
             self.iw = INFO.replace(a, b)
             with self.assertRaises(RuntimeError):
                 ap.verify(*ARGS)

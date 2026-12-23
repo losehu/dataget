@@ -80,7 +80,7 @@ def radio_plan():
     if selected not in ('149', '157', '165'):
         raise RuntimeError('热点主信道配置无效')
     ch = int(selected)
-    width = os.environ.get('PIPER_AP_WIDTH', '20' if ch == 165 else '80')
+    width = os.environ.get('PIPER_AP_WIDTH', '20')
     if width not in ('20', '80') or (ch == 165 and width != '20'):
         raise RuntimeError('热点频宽配置无效')
     freq = 5000 + 5 * ch

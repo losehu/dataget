@@ -67,7 +67,7 @@ def configure(session, plan):
                                   psk=opts.get('wifi_password',''))
     if mode == 'ap' and opts.get('wifi_ap80', True) is True:
         plan['wifi']['ap80'] = True
-        session.log('使用独立热点 '+plan['wifi']['ssid']+'，5 GHz 149 信道，80 MHz')
+        session.log('使用独立热点 '+plan['wifi']['ssid']+'，5 GHz，默认 20 MHz')
     for role in ('arm', 'cat'):
         session.step(role, 'wifi-up', plan={'wifi':plan['wifi']}, active=bool(active))
     # Both system keyfiles have been written. Do not forward the PSK to any
@@ -81,7 +81,7 @@ def configure(session, plan):
             plan['wifi']['verified_ap80'] = True
             session.results.append('两端确认 80 MHz，非录制时归档最高 5 MB/s')
         else:
-            session.results.append('主机已开 80 MHz 热点，Cat 未确认 80 MHz，保留 3 MB/s 上限')
+            session.results.append('独立热点已开，未使用 80 MHz，归档上限 3 MB/s')
     session.results.append('WiFi 直连路由及 Cat 主机指纹')
 
 
