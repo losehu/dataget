@@ -105,6 +105,37 @@ class CameraPairer:
         self.last = {name: None for name in names}
         self.dropped = {name: 0 for name in names}
         self.initialized = False
+        # Three or more cameras: time of the frame before the next one of each
+        # view, and frames still to discard so all views stay in the same slot.
+        self.previous = {name: None for name in names}
+        self.owed = {name: 0 for name in names}
+
+    def keep_slot(self, available):
+        """Follow a frame one camera really lost by skipping its partners.
+
+        Three free-running cameras can sit two thirds of a period apart, so the
+        skew limit alone accepts a group shifted by one frame and would keep
+        that shift for the rest of the episode. Return False to wait for more.
+        """
+        while True:
+            for name, items in zip(self.names, available):
+                while self.owed[name] and items:
+                    frame = items.pop(0)
+                    self.last[name], self.previous[name] = frame['number'], frame['t']
+                    self.dropped[name] += 1
+                    self.owed[name] -= 1
+            if not all(available):
+                return False
+            # 53 ms at 30 fps: driver stamps move by 4 ms, a lost frame by 33.
+            lost = [0 if self.previous[name] is None else
+                    max(0, int((items[0]['t']-self.previous[name])/self.period + .4)-1)
+                    for name, items in zip(self.names, available)]
+            if not any(lost):
+                return True
+            for name, items, count in zip(self.names, available, lost):
+                self.owed[name] = max(lost)-count
+                if count:
+                    self.previous[name] = items[0]['t']-self.period
 
     def take(self, buffers):
         if len(self.names) > 2:
@@ -159,11 +190,21 @@ class CameraPairer:
                 for items in available[1:]:
                     right = next((i for i, frame in enumerate(items) if frame['t'] >= anchor['t']), len(items)-1)
                     candidates.append(sorted({max(0,right-1), right}))
+                def stamps_of(choice):
+                    return [anchor['t']]+[available[i+1][index]['t'] for i,index in enumerate(choice)]
+                # One late stamp must not pick a looser grouping for the whole
+                # episode: judge each choice on the preceding frames as well.
+                history = [[frame['t'] for frame in buffers[name]] for name in self.names]
                 def score(choice):
-                    stamps = [anchor['t']]+[available[i+1][index]['t'] for i,index in enumerate(choice)]
-                    return max(stamps)-min(stamps), sum(abs(t-anchor['t']) for t in stamps)
+                    stamps = stamps_of(choice)
+                    ends = [times.index(t)+1 for times, t in zip(history, stamps)]
+                    depth = min(min(ends), 15)
+                    rows = [times[end-depth:end] for times, end in zip(history, ends)]
+                    spreads = sorted(max(row)-min(row) for row in zip(*rows))
+                    return spreads[depth//2], sum(abs(t-anchor['t']) for t in stamps)
                 choice = min(itertools.product(*candidates), key=score)
-                if score(choice)[0] <= self.max_skew:
+                stamps = stamps_of(choice)
+                if max(stamps)-min(stamps) <= self.max_skew:
                     for index, count in enumerate(choice, 1):
                         if count:
                             self.last[self.names[index]] = available[index][count-1]['number']
@@ -175,17 +216,20 @@ class CameraPairer:
                     self.last[self.names[earliest]] = frame['number']
                     self.dropped[self.names[earliest]] += 1
                     continue
+            if not self.keep_slot(available):
+                return None
             selected = tuple(items[0] for items in available)
             stamps = [frame['t'] for frame in selected]
             if max(stamps)-min(stamps) <= self.max_skew:
                 if not all(frame['clock_valid'] for frame in selected):
                     raise RuntimeError('相机组时间戳无效，禁止采集')
                 for name, frame in zip(self.names, selected):
-                    self.last[name] = frame['number']
+                    self.last[name], self.previous[name] = frame['number'], frame['t']
                 return selected
             earliest = min(range(len(available)), key=lambda i: available[i][0]['t'])
             frame = available[earliest].pop(0)
             self.last[self.names[earliest]] = frame['number']
+            self.previous[self.names[earliest]] = frame['t']
             self.dropped[self.names[earliest]] += 1
         return None
 

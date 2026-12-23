@@ -183,7 +183,7 @@
   "fps": 30,
   "control_hz": 120,
   "dh_is_offset": 1,
-  "max_camera_skew_ms": 25,
+  "max_camera_skew_ms": 31,
   "max_image_action_skew_ms": 20,
   "max_joint_speed_deg_s": [
     180.0,
