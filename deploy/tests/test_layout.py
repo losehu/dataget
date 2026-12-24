@@ -71,6 +71,12 @@ class LayoutTests(unittest.TestCase):
             output[rel] = content, mode
         return output
 
+    def test_swing_model_is_shipped_and_installed(self):
+        from deploy import transport
+        model = Path('arm/piper_teleop_cat_door/bag_sway.onnx')
+        self.assertTrue(layout.runtime_source(Path(model.name)))
+        self.assertIn(model, set(transport.deploy_files()))
+
     def test_legacy_mount_files_are_not_installed(self):
         stage = self.work / 'stage'
         door = stage / layout.DOOR

@@ -75,7 +75,7 @@ def configs(role, plan, existing):
 
 
 def runtime_source(rel):
-    """Whitelist only shipped source. No logs, recordings, model, caches or credentials."""
+    """Whitelist only shipped source. No logs, recordings, robot model, caches or credentials."""
     if rel.match('leader_mount*.json'):
         return False
     if any(part.startswith('.') or part in ('__pycache__', 'cat_side', 'logs', 'robot_model')
@@ -83,7 +83,7 @@ def runtime_source(rel):
         return False
     if rel.name.startswith(('test_', 'patch_', 'fix_', 'repair_')) or rel.name in ('home_planner.py', 'network.arm.json'):
         return False
-    return rel.suffix in ('.py', '.sh', '.json', '.desktop', '.c') or rel.name == 'v4l2_capture'
+    return rel.suffix in ('.py', '.sh', '.json', '.desktop', '.c', '.onnx') or rel.name == 'v4l2_capture'
 
 
 def stage_sources(role, destination):

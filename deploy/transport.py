@@ -49,7 +49,7 @@ def deploy_files(root=ROOT):
             if p.name.startswith('test_') or 'tests' in rel.parts:
                 continue
             if p.suffix in ('.py','.sh','.service','.rules','.conf','.nmconnection','.patch',
-                            '.sha256','.desktop','.c','.h','.txt','.md') or (
+                            '.sha256','.desktop','.c','.h','.txt','.md','.onnx') or (
                     p.name in ('config.json','base_velocity.json','live_archive.json','network.json',
                                'mit_assist.json','mit_assist_filtered.json','realsense_sdk_wheel.json',
                                '.usb_config','Makefile','piper-arm-rt','piper-cat-storage-launch',

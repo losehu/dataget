@@ -68,8 +68,9 @@ class BoardCatalog:
     def pending(self, episode):
         if episode.start_rejected:
             return self.cancel(episode.episode_id, episode.error)
+        extra = {key: episode.quality[key] for key in ('bag_sway',) if key in episode.quality}
         return self.rpc('pending', id=episode.episode_id, request=episode.request,
-                        issues=episode.quality.get('issues', []))
+                        issues=episode.quality.get('issues', []), **extra)
 
     def decide(self, entry, keep):
         return self.rpc('decide', id=entry['id'], file=entry['file'],

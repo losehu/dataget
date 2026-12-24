@@ -67,6 +67,9 @@ class RecordingLamp(tk.Canvas):
         self.title = self.create_text(0, 0, anchor='w')
         self.detail = self.create_text(0, 0, anchor='w', fill='#d5e2f1')
         self.metrics = self.create_text(0, 0, anchor='w', fill='#b6c9df')
+        self.angle = self.create_text(0, 0, anchor='w')
+        self.swing = [self.create_text(0, 0, anchor='w', fill='#d5e2f1') for _ in range(3)]
+        self.last_swing = None
         self.phase = None
         self.last_metrics = None
         self.bind('<Configure>', self._layout)
@@ -91,6 +94,8 @@ class RecordingLamp(tk.Canvas):
         width, height = self.winfo_width(), self.winfo_height()
         if width < 2 or height < 2 or self.phase is None:
             return
+        if self.last_swing is not None:
+            return self._layout_swing(width, height)
         # Negative Tk font sizes are pixels, so the longest label also fits at high DPI.
         scale = min(width / 480, height / 170, 1.25)
         y = height // 2
@@ -104,7 +109,42 @@ class RecordingLamp(tk.Canvas):
             self.coords(item, text_x, top + round(offset * scale))
             self.itemconfigure(item, font=('Noto Sans CJK SC', -max(1, round(size * scale)), weight))
 
+    def _layout_swing(self, width, height):
+        """State on top, the last recording's swing angle in large type below it."""
+        scale = min(width / 480, height / 176, 1.4)
+        top = (height - 176*scale) / 2
+
+        def place(item, x, y, size, weight='normal'):
+            self.coords(item, round(x*scale), round(top + y*scale))
+            self.itemconfigure(item, font=('Noto Sans CJK SC', -max(1, round(size*scale)), weight))
+        self.coords(self.light, round(42*scale), round(top + 39*scale))
+        self._paint_light(max(12, round(66*scale)), STATES[self.phase][0])
+        place(self.title, 88, 25, 36, 'bold')
+        place(self.detail, 88, 61, 18)
+        place(self.metrics, 232, 61, 18)
+        place(self.angle, 10, 130, 72, 'bold')
+        for index, item in enumerate(self.swing):
+            place(item, 228, 102 + 28*index, 18)
+
+    def _refresh_swing(self, app):
+        readout = getattr(app, 'sway_readout', None)
+        # Without the detector there is nothing to show, and the lamp stays as large as before.
+        shown = readout is not None and (getattr(app, 'sway', None) is not None or readout.last)
+        lines = readout.lines() if shown else None
+        if lines == self.last_swing:
+            return
+        layout = (lines is None) != (self.last_swing is None)
+        self.last_swing = lines
+        angle, over, small = lines or ('', False, ())
+        self.itemconfigure(self.angle, text=angle, fill=RED if over else GREEN if angle != '—' else '#7d8fa6')
+        for item, text in zip(self.swing, (*small, '', '', '')):
+            self.itemconfigure(item, text=text)
+        self.itemconfigure(self.swing[0], fill=RED if over else '#d5e2f1')
+        if layout:
+            self._layout()
+
     def refresh(self, app):
+        self._refresh_swing(app)
         phase = lamp_state(app)
         if phase != self.phase:
             self.phase = phase

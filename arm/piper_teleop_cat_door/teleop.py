@@ -21,7 +21,7 @@ from PIL import Image, ImageTk
 from control import leader_first, Controller, PassiveSampler, LEADER_MOUNT_RIGHT
 from hardware import Cameras, CanReader, FramesUnavailable, arm_locks, check_interfaces, emergency, transmit, query_firmware, restore_leader_drag
 from recorder import Episode
-from library import Library, collected_today
+from library import Library, collected_today, swing_today
 from arm_view import ArmView
 from home_dialog import HomePlanDialog
 from wired_client import open_bus, get_link
@@ -36,6 +36,8 @@ from storage import require_storage
 import action_state
 import live_archive_ui
 import base_feed_ui
+import bag_sway
+import wired_cameras
 from transport_profiles import PROFILES, current_profile, label as transport_label
 from transport_switch import switch_idle, ensure_startup_connection
 
@@ -120,6 +122,9 @@ class App:
         self.start_hint = None
         self.sound_phase = None
         self.sounds = Sounds()
+        self.sway_note = tk.StringVar()
+        self.sway_readout = bag_sway.Readout()
+        self.sway = None
         build_collector_layout(self, cfg)
         self.window.bind('<Return>', self.on_enter)
         self.window.bind('<KP_Enter>', self.on_enter)
@@ -132,6 +137,7 @@ class App:
         signal.signal(signal.SIGHUP, lambda *a: self.close())
         live_archive_ui.start(self)
         base_feed_ui.start(self)
+        self.start_sway()
         self.window.after(100, self.tick)
 
 
@@ -644,6 +650,37 @@ class App:
         if not operator_choice(error):
             self.sound('fault')
 
+    def start_sway(self):
+        wrist = next((c['name'] for c in self.cfg['cameras'] if c.get('role') == 'wrist'), None)
+        if self.diagnostic_seconds or wrist is None or not bag_sway.MODEL.is_file():
+            return
+        try:
+            self.sway = bag_sway.SwayMonitor(wrist, self.cfg.get('sway_alert_deg', bag_sway.LIMIT_DEG))
+            wired_cameras.preview_listener = self.sway.frame
+        except Exception as error:
+            self.sway = None
+            print('晃动检测未启动：' + describe(error), flush=True)
+
+    def watch_sway(self, vectors):
+        sway = getattr(self, 'sway', None)
+        if sway is None:
+            return
+        try:
+            control = self.control
+            following = bool(control and control.ready and not control.stop.is_set())
+            measured = vectors.get(self.cfg['follower'])
+            if sway.update(following, None if measured is None else float(measured[6]), self.episode,
+                           lamp_state(self) == '录制中'):
+                self.sound('sway')
+        except Exception as error:
+            wired_cameras.preview_listener = self.sway = None
+            sway.close()
+            print('晃动检测已关闭：' + describe(error), flush=True)
+
+    def annotate_sway(self, ep):
+        if getattr(self, 'sway', None) is not None:
+            self.sway.annotate(ep)
+
     def sound_recording(self):
         """Sound on what really happened, not on the key press."""
         phase = lamp_state(self)
@@ -892,6 +929,7 @@ class App:
             except Exception as e:
                 texts.append(explain(e, self.cfg))
         self.summary.set('\n'.join(texts))
+        self.watch_sway(vectors)
         self.arm_view.draw({name: vectors[channel]
                             for name, channel in (('can0', self.cfg['leader']),
                                                   ('can1', self.cfg['follower']))
@@ -900,6 +938,7 @@ class App:
             try:
                 counts = self.library.counts()
                 self.pending_count = counts['pending']
+                self.sway_readout.today = swing_today(counts)
                 if getattr(self,'initial_catalog',False):
                     self.initial_catalog = False
                     if counts['pending'] and not self.episode and not self.busy:
@@ -980,6 +1019,7 @@ class App:
             elif self.last_ep is not ep and not self.io_action and self.pending_error is not ep:
                 if self.library:
                     self.record_status.set('正在登记第 %06d 条…' % ep.episode_id)
+                    self.annotate_sway(ep)
                     self._submit_library('登记', lambda: self.library.pending(ep),
                                          lambda entry: self._registered(ep, entry))
                 else:
@@ -1078,6 +1118,9 @@ class App:
             self._clear_next_recording()
             if keep:
                 self.session_saved += 1
+                if hasattr(self, 'sway_note'):
+                    self.sway_readout.saved(saved)
+                    self.sway_note.set(bag_sway.note(saved))
                 self.sound('saved')
             self._record_notice(None, ('✓ 已保留' if keep else '已丢弃') + '第 %06d 条 · 回车开始下一条' % saved['id'])
             quality = saved.get('quality', {})
@@ -1151,6 +1194,7 @@ class App:
                     elif name == '登记' and self.episode.discard_requested and result['status'] == 'pending':
                         self.library.decide(result, False)
                 elif self.episode and self.episode.done.is_set() and self.last_ep is not self.episode:
+                    self.annotate_sway(self.episode)
                     entry = self.library.pending(self.episode)
                     if self.episode.discard_requested and entry['status'] == 'pending':
                         self.library.decide(entry, False)
@@ -1158,6 +1202,9 @@ class App:
                 self.log('catalog_error', action='关闭', reason=describe(error))
             finally:
                 self.library.close()
+        if getattr(self, 'sway', None) is not None:
+            wired_cameras.preview_listener = None
+            self.sway.close()
         live_archive_ui.close(self)
         base_feed_ui.close(self)
         if self.cameras:self.cameras.close()

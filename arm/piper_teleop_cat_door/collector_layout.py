@@ -37,7 +37,7 @@ def compact_network(text):
     return '%s %s ms · LubanCat 本地保存' % (mode,rtt[1]) if rtt else text.split('；')[0]
 
 
-def compact_state(follow, record, status):
+def compact_state(follow, record, status, sway=''):
     if follow.startswith('跟随中'):
         follow = '跟随中' + ('（主臂静止）' if '主臂静止' in follow else '')
     elif follow.startswith('未启动'):
@@ -52,7 +52,7 @@ def compact_state(follow, record, status):
     routine = (status.startswith(('预览中', '正在记录', '正在准备录制', '相机已切换'))
                or re.match(r'^\d+ 路相机在线', status))
     message = '' if routine else status.replace('\n', ' ').split('；')[0]
-    return '  |  '.join(part for part in (follow, record, message) if part)
+    return '  |  '.join(part for part in (follow, record, sway, message) if part)
 
 
 class CompactReadouts:
@@ -68,8 +68,12 @@ class CompactReadouts:
             self.lamp.grid(row=1, column=0, sticky='nsew', padx=6)
         self.traces = [variable.trace_add('write', self.refresh)
                        for variable in (app.counter, app.network_status, app.follow_status,
-                                        app.record_status, app.status)]
+                                        app.record_status, app.status, *self.sway())]
         self.refresh()
+
+    def sway(self):
+        variable = getattr(self.app, 'sway_note', None)
+        return () if variable is None else (variable,)
 
     def refresh(self, *unused):
         app = self.app
@@ -77,17 +81,19 @@ class CompactReadouts:
             self.lamp.refresh(app)
         values = tuple(variable.get() for variable in
                        (app.counter, app.network_status, app.follow_status, app.record_status, app.status))
+        # The lamp shows the angle in large type. Only layouts without it need this line.
+        sway = '' if self.lamp is not None else ''.join(variable.get() for variable in self.sway())
         phase = self.lamp.phase if self.lamp is not None else None
-        if (values, phase) == self.cache:
+        if (values, phase, sway) == self.cache:
             return
-        self.cache = values, phase
+        self.cache = values, phase, sway
         counter, network, follow, record, status = values
         self.counter_label.configure(text=compact_counter(counter))
         self.network_label.configure(text=compact_network(network),
                                      fg='#ff7777' if '异常' in network else '#8ad8ff')
         alert = any(word in status for word in ('错误', '失败', '异常', '禁止', '超时', '超出'))
         colour = STATES[phase][0] if phase else '#ffdc8c'
-        self.state_label.configure(text=compact_state(follow, record, status),
+        self.state_label.configure(text=compact_state(follow, record, status, sway),
                                    fg='#ff7777' if alert else colour)
 
     def show_details(self):

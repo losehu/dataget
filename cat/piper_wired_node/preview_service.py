@@ -28,6 +28,12 @@ from local_recorder import LocalRecorder
 PREVIEW_RATES = dict.fromkeys(('usb_rndis', 'ethernet', 'wifi'), 1024 * 1024)
 SPLIT_MAGIC = b'PIPER2PV'
 WIFI_PREVIEW_RATE = 320 * 1024
+# The host measures bag sway in the wrist view, which needs about 15 pictures a
+# second. The other views only need to look alive, so the total stays the same.
+WRIST_STEP = 2       # every second 30 fps frame
+OTHER_EVERY = 4      # one picture of each other view per four of the wrist
+WRIST_PACE = 640 * 1024      # while one picture is on its way
+WRIST_CREDIT = 32 * 1024     # the average stays below WIFI_PREVIEW_RATE
 
 
 def exact(conn,count):
@@ -43,7 +49,7 @@ def send_preview(conn,packet,stopped,shutdown,byte_rate=None, *, split=False):
     # A slow receiver may hold a partial TCP packet. Keep that one packet, while
     # the independent capture/record threads continue; never queue old previews.
     view=memoryview(packet);offset=0
-    chunk_size=3072 if split and byte_rate == WIFI_PREVIEW_RATE else (8192 if byte_rate else 65536)
+    chunk_size=3072 if split and byte_rate in (WIFI_PREVIEW_RATE, WRIST_PACE) else (8192 if byte_rate else 65536)
     deadline = time.monotonic() + 1.0 if split else None
     while offset<len(view) and not stopped.is_set() and not shutdown.is_set():
         # A partial frame must never be followed by a different header on the
@@ -105,6 +111,40 @@ def synchronized_preview_set(cameras, names, previous, max_skew, now):
         if skew <= max_skew and key > best_key:
             best, best_key = group, key
     return best
+
+
+def next_preview(cameras, name, previous, step, now):
+    """The next evenly spaced frame, or the newest one after falling behind."""
+    with cameras.lock:
+        frames = [frame for frame in cameras.buffers[name]
+                  if frame['clock_valid'] and now-frame['t'] <= .2 and now-frame['arrival_t'] <= .2]
+    if name in previous:
+        frames = [frame for frame in frames if frame['number'] >= previous[name]+step]
+    if not frames:
+        return None
+    oldest = min(frames, key=lambda frame: frame['number'])
+    if name in previous and now-oldest['t'] <= .15:
+        return oldest
+    return max(frames, key=lambda frame: frame['number'])
+
+
+def wrist_schedule(cameras, configured, previous, state, now):
+    """Pictures due now as (camera, frame). The wrist view sets the pace."""
+    wrist = next(camera for camera in configured if camera.get('role') == 'wrist')
+    others = [camera for camera in configured if camera is not wrist]
+    frame = next_preview(cameras, wrist['name'], previous, WRIST_STEP, now)
+    # A silent wrist camera must not freeze the other views.
+    if frame is None and now-state['at'] < .15:
+        return []
+    due = [(wrist, frame)] if frame is not None else []
+    for index, camera in enumerate(others):
+        # Spread them out, so two never delay the same wrist picture.
+        if state['credit'] > 0 and state['tick'] % OTHER_EVERY == index*OTHER_EVERY//len(others):
+            other = next_preview(cameras, camera['name'], previous, 1, now)
+            if other is not None:
+                due.append((camera, other))
+    state.update(at=now, tick=state['tick']+1)
+    return due
 
 
 @contextmanager
@@ -170,12 +210,15 @@ def preview_loop(conn, key, cameras, cameras_cfg, profile, preview_rate, stopped
     names = [camera['name'] for camera in cameras_cfg['cameras']]
     max_skew = cameras_cfg.get('max_camera_skew_ms', 25) / 1000
     wireless = split and profile == 'wifi'
+    wrist = wireless and sum(camera.get('role') == 'wrist' for camera in cameras_cfg['cameras']) == 1
     if wireless:
-        preview_rate = WIFI_PREVIEW_RATE
-    period = .125 if wireless else .1
+        preview_rate = WRIST_PACE if wrist else WIFI_PREVIEW_RATE
+    period = .01 if wrist else .125 if wireless else .1
     previous = {}
     preview_drops = {}
     deadline = last_sent = time.monotonic()
+    state = dict(at=last_sent, tick=0, credit=0)
+    refilled = last_sent
     while not stopped.is_set() and not shutdown.is_set():
         delay = deadline - time.monotonic()
         if delay > 0 and stopped.wait(delay):
@@ -194,10 +237,16 @@ def preview_loop(conn, key, cameras, cameras_cfg, profile, preview_rate, stopped
                 cameras.latest()
             except CameraNotReady:
                 continue
-        frames = synchronized_preview_set(cameras, names, previous, max_skew, time.monotonic())
-        if frames is None:
-            continue
-        for camera, frame in zip(cameras_cfg['cameras'], frames):
+        if wrist:
+            state['credit'] = min(WRIST_CREDIT, state['credit'] + (now-refilled)*WIFI_PREVIEW_RATE)
+            refilled = now
+            pictures = wrist_schedule(cameras, cameras_cfg['cameras'], previous, state, now)
+        else:
+            frames = synchronized_preview_set(cameras, names, previous, max_skew, time.monotonic())
+            if frames is None:
+                continue
+            pictures = zip(cameras_cfg['cameras'], frames)
+        for camera, frame in pictures:
             if stopped.is_set() or shutdown.is_set():
                 return
             name=camera['name']
@@ -222,6 +271,7 @@ def preview_loop(conn, key, cameras, cameras_cfg, profile, preview_rate, stopped
             body=json.dumps(header,separators=(',',':'),allow_nan=False).encode()
             send_preview(conn,struct.pack('!I',len(body))+body+raw+hmac.digest(key,body+raw,'sha256'),
                          stopped,shutdown,preview_rate,split=split)
+            state['credit'] -= len(raw)
             last_sent = time.monotonic()
 
 

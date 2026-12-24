@@ -132,7 +132,7 @@ class CatalogTest(unittest.TestCase):
         lib._publish(lib._scan_recordings())
         counts = lib.counts()
         self.assertEqual(library.collected_today(counts), 2)
-        del counts['collected_by_day']
+        del counts['collected_by_day'], counts['swing_by_day']
         self.assertEqual(counts, dict(accepted=0, retained_issues=0, collected=2,
                                       pending=1, discarded=1))
         lib.close()

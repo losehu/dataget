@@ -14,11 +14,12 @@ import numpy as np
 
 RATE = 44100
 FOLDER = Path.home() / '.cache' / 'piper-sounds'
-# (Hz, seconds); 0 Hz is a gap. Rhythm differs as well as pitch, so the three
+# (Hz, seconds); 0 Hz is a gap. Rhythm differs as well as pitch, so the four
 # cues stay distinguishable from across a noisy room.
 CUES = {
     'start': ((784, .14), (1175, .14), (1568, .34)),                    # one rising call
     'saved': ((1568, .11), (0, .08), (1568, .11)),                      # two short beeps
+    'sway': ((440, .30), (0, .12)) * 3,                                 # three long low hoots
     'fault': ((1046, .22), (622, .22)) * 4,                             # alternating alarm
 }
 

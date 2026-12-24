@@ -72,7 +72,7 @@ class SoundTests(unittest.TestCase):
         for name, clip in clips.items():
             self.assertGreaterEqual(np.abs(clip).max(), 32700)
             self.assertLess(len(clip)/sounds.RATE, 2)
-        self.assertEqual(len({len(c) for c in clips.values()}), 3)
+        self.assertEqual(len({len(c) for c in clips.values()}), 4)
 
     def make(self, folder):
         with patch.object(sounds.threading, 'Thread'), patch.object(sounds.shutil, 'which', lambda n: '/bin/' + n):

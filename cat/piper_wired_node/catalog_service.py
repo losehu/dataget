@@ -1,5 +1,6 @@
 """Session-scoped, serialized local catalog. No paths from the peer."""
 import json
+import math
 import queue
 import re
 import threading
@@ -9,13 +10,30 @@ from types import SimpleNamespace
 from board_library import Library
 from storage import LOCAL
 
+SWAY_STATES = ('measured', 'partly_measured', 'no_grasp', 'no_bag', 'lost', 'no_picture', 'detector_off')
+SWAY_NUMBERS = ('version', 'max_deg', 'limit_deg', 'over_s', 'max_at_s', 'held_s', 'measured_s')
+
+def bag_sway(value):
+    """The host's swing measurement for one recording. A note only, never a reason to refuse a save."""
+    if not isinstance(value, dict) or value.get('status') not in SWAY_STATES:
+        return {}
+    report = dict(status=value['status'], over_limit=value.get('over_limit') is True)
+    for name in SWAY_NUMBERS:
+        number = value.get(name)
+        if number is not None and (type(number) not in (int, float) or not math.isfinite(number)):
+            return {}
+        report[name] = number
+    # A flag of its own, present only on recordings that swung past the limit.
+    return dict(bag_sway=report, **({'bag_sway_alert': True} if report['over_limit'] else {}))
+
 def summary(entry):
     if 'quality' not in entry:
         return entry
     return dict(entry, quality={k:v for k,v in entry['quality'].items()
         if k in ('issues','warnings','fatal_error','quality_only','quality_checked',
                  'camera_pair_skew_ms','image_feedback_skew_ms','image_action_skew_ms',
-                 'operator_discarded','recording_aborted','recording_mode','dropped_control_samples')})
+                 'operator_discarded','recording_aborted','recording_mode','dropped_control_samples',
+                 'bag_sway','bag_sway_alert')})
 
 class Catalog:
     def __init__(self, recorder, stopped, root=LOCAL):
@@ -65,6 +83,7 @@ class Catalog:
                 # A lost reply may hide a sealed file. Never accept it silently.
                 episode = SimpleNamespace(episode_id=idx, path='', frames=0,
                     quality={'issues':msg['issues'] + ['保存报告缺失，请人工核对'], 'quality_checked':False})
+            episode.quality.update(bag_sway(msg.get('bag_sway')))
             return summary(lib.pending(episode))
         if op == 'decide':
             keep = msg['keep']

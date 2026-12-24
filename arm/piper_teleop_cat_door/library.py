@@ -27,7 +27,7 @@ RETAINED = ('accepted', 'retained_issues')
 FINAL = ('accepted', 'retained_issues', 'discarded', 'cancelled')
 SLIM_TRUTHY = ('warnings', 'fatal_error', 'recording_aborted', 'quality_only',
                'dropped_control_samples')
-SLIM_PRESENT = ('quality_checked', 'operator_discarded')
+SLIM_PRESENT = ('quality_checked', 'operator_discarded', 'bag_sway', 'bag_sway_alert')
 WRITER_RETRY = (.5, 1, 2, 5)
 INVENTORY_TIMEOUT = 60.
 MANIFEST_CHUNK = 32 * 1024
@@ -117,6 +117,23 @@ def collected_today(counts, today=None):
     """Retained recordings reserved today (local time); resets at midnight."""
     day = (today or datetime.date.today()).isoformat()
     return counts.get('collected_by_day', {}).get(day, 0)
+
+
+def swing_today(counts, today=None):
+    """[recordings, sum of their largest swings] today, None from a board that does not report it."""
+    day = (today or datetime.date.today()).isoformat()
+    swings = counts.get('swing_by_day')
+    return None if swings is None else swings.get(day, [0, 0.])
+
+
+def _swing(entry):
+    """Largest swing of a retained recording in degrees, None when it was not measured."""
+    quality = entry.get('quality')
+    report = quality.get('bag_sway') if isinstance(quality, dict) else None
+    if not isinstance(report, dict) or type(report.get('max_deg')) not in (int, float):
+        return None
+    # Version 1 also measured an empty gripper, so its angles would spoil an average.
+    return report['max_deg'] if (report.get('version') or 0) >= 2 else None
 
 
 def _encode_row(entry):
@@ -481,7 +498,7 @@ class Library:
     def _publish(self, files, generation=None):
         # Build outside the lock. Tk only copies a small, immutable summary.
         counts = dict.fromkeys(('accepted', 'retained_issues', 'pending', 'discarded'), 0)
-        pending, collected, by_day = [], 0, {}
+        pending, collected, by_day, swings = [], 0, {}, {}
         for entry in self.data['episodes']:
             status, filename = entry['status'], entry.get('file')
             if status in RETAINED:
@@ -489,6 +506,10 @@ class Library:
                 day = _local_day(entry.get('created'))
                 if day:
                     by_day[day] = by_day.get(day, 0) + 1
+                    swing = _swing(entry)
+                    if swing is not None:
+                        number, total = swings.get(day, (0, 0.))
+                        swings[day] = [number + 1, round(total + swing, 1)]
             if status not in counts or not filename:
                 continue
             path = self.root / filename
@@ -502,6 +523,7 @@ class Library:
             counts[status] += 1
         counts['collected'] = collected
         counts['collected_by_day'] = by_day  # replaced, never mutated
+        counts['swing_by_day'] = swings      # recordings measured and the sum of their angles
         with self._inventory_lock:
             if generation is not None and generation != self._inventory_generation:
                 return

@@ -88,9 +88,10 @@ class PreviewIntegration(unittest.TestCase):
                         transport_profiles=NS(endpoint_profiles=None)):
             self.cat = load('preview_service')
         self.cat.camera_memory = nullcontext
-        frames = self.cat.synchronized_preview_set
-        self.cat.synchronized_preview_set = lambda *a, **kw: (
-            None if self.pause_preview.is_set() else frames(*a, **kw))
+        for choose, nothing in (('synchronized_preview_set', None), ('wrist_schedule', [])):
+            frames = getattr(self.cat, choose)
+            setattr(self.cat, choose, lambda *a, frames=frames, nothing=nothing, **kw: (
+                nothing if self.pause_preview.is_set() else frames(*a, **kw)))
         self.shutdown = threading.Event()
         self.exceptions = []
 

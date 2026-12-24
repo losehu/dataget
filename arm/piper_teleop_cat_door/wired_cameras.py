@@ -19,7 +19,10 @@ from link_timing import timing as link_timing
 
 
 CAPTURE_MAX_AGE = .2
+PREVIEW_MAX_AGE = .7   # over WiFi the two fixed views refresh about 4 times a second
 CAPTURE_REFRESH_TIMEOUT = .060
+
+preview_listener = None   # called with (name, frame) for every valid preview
 
 
 class CaptureNotReady(RuntimeError):
@@ -300,6 +303,12 @@ class Cameras:
                     count['skipped'] += max(0, item['number']-previous[name]-1)
                     count['backwards'] += int(item['number'] <= previous[name])
                 previous[name] = item['number']
+            listener = preview_listener
+            if valid and compact_preview and listener is not None:
+                try:
+                    listener(name, item)
+                except Exception as error:
+                    print('预览处理异常：%s' % (str(error)[:160] or type(error).__name__), flush=True)
 
     def previews(self):
         """A stale thumbnail must not freeze other panes or count as live video."""
@@ -316,8 +325,10 @@ class Cameras:
         if preview_only and self.cfg.get('record_on_nvidia'):
             # Compact JPEGs arrive sequentially. A late thumbnail cannot
             # invalidate the other views. Never return a held image here.
-            return {name: f for name, f in result.items()
-                    if f['clock_valid'] and now - f['arrival_t'] <= limit}
+            roles = {c['name']: c.get('role') for c in self.cfg['cameras']}
+            slower = self.split_preview and self.network_slack and 'wrist' in roles.values()
+            return {name: f for name, f in result.items() if f['clock_valid'] and now - f['arrival_t'] <=
+                    (max(limit, PREVIEW_MAX_AGE) if slower and roles[name] != 'wrist' else limit)}
         elif len(result) != len(self.cfg['cameras']) or any(now-f['arrival_t'] > limit for f in result.values()):
             raise RuntimeError('等待 %d 台远程相机 / %s视频超时' % (len(self.cfg['cameras']), self.link_label))
         if any(not f['clock_valid'] for f in result.values()):
