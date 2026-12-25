@@ -50,10 +50,16 @@ def _leader_bus(cfg):
                                      '/sys/class/net/' + channel], text=True)
     if 'ID_SERIAL=' + cfg['adapter_serials'][channel] not in props.splitlines():
         raise RuntimeError(channel + ' USB-CAN 序列号不匹配，拒绝控制。')
-    info = json.loads(subprocess.check_output(['ip', '-j', '-details', 'link', 'show', channel]))[0]
+    info = json.loads(subprocess.check_output(['ip', '-j', '-s', '-details', 'link', 'show', channel]))[0]
     if 'UP' not in info['flags'] or info['linkinfo']['info_data']['bittiming']['bitrate'] != 1000000:
         raise RuntimeError(channel + ' 必须已启用且为 1 Mbps。')
-    return info['linkinfo']['info_data']
+    faults = info['linkinfo'].get('info_xstats')
+    # A replug changes the index, and every new fault raises one of the counts.
+    history = (info['ifindex'], tuple(sorted(faults.items()))) if faults and 'ifindex' in info else None
+    return dict(info['linkinfo']['info_data'], history=history)
+
+
+_proven = None          # fault history up to which _prove_leader_bus found the bus working
 
 
 def _bus_usable(bus):
@@ -64,14 +70,54 @@ def _bus_usable(bus):
     """
     if bus['state'] == 'ERROR-ACTIVE':
         return True
-    counters = bus.get('berr_counter') or {}
-    return (bus['state'] in ('ERROR-WARNING', 'ERROR-PASSIVE')
-            and all(type(counters.get(k)) is int and 0 <= counters[k] < 96 for k in ('tx', 'rx')))
+    if bus['state'] not in ('ERROR-WARNING', 'ERROR-PASSIVE'):
+        return False
+    counters = bus.get('berr_counter')
+    if not counters:                            # older adapter firmware cannot report them
+        return bus.get('history') is not None and bus['history'] == _proven
+    return all(type(counters.get(k)) is int and 0 <= counters[k] < 96 for k in ('tx', 'rx'))
 
 
 def _check_leader(cfg):
     if not _bus_usable(_leader_bus(cfg)):
         raise RuntimeError(cfg['leader'] + ' CAN 总线处于异常状态，请先检查连接后重新启动 CAN 接口。')
+
+
+def _prove_leader_bus(cfg, bus, cancelled):
+    """For an adapter without error counters: count what the arm answers instead.
+
+    Every answered query lowers the hidden transmit counter by one. It is at most 127
+    in ERROR-WARNING and 255 in ERROR-PASSIVE, so that many complete answers without
+    a new fault bring it below 96. The proof ends with the next fault or a replug.
+    """
+    global _proven
+    if bus.get('history') is None:
+        return False
+    needed = (127 if bus['state'] == 'ERROR-WARNING' else 255) - 95
+    complete = None                             # frames in one answer; the first two must agree
+    with open_bus(channel=cfg['leader'], interface='socketcan') as can_bus:
+        for turn in range(needed + 2):
+            if cancelled():
+                return False
+            transmit(can_bus, 0x4AF, [1, 0, 0, 0, 0, 0, 0, 0])
+            learning = turn < 2
+            received, end = 0, time.monotonic() + (.3 if learning else .15)
+            while (learning or received < complete) and time.monotonic() < end:
+                msg = can_bus.recv(.02)
+                if msg is None:
+                    continue
+                if msg.is_error_frame:
+                    return False
+                if msg.is_rx and msg.arbitration_id == 0x4AF:
+                    received += 1
+            if not received or received != (complete or received):
+                return False
+            complete = complete or received
+    now = _leader_bus(cfg)
+    if now['history'] != bus['history'] or now['state'] != bus['state']:
+        return False
+    _proven = bus['history']
+    return True
 
 
 def settle_leader_bus(cfg, cancelled=lambda: False, timeout=2.):
@@ -85,6 +131,8 @@ def settle_leader_bus(cfg, cancelled=lambda: False, timeout=2.):
     if _bus_usable(bus) or bus['state'] not in ('ERROR-WARNING', 'ERROR-PASSIVE'):
         return False
     query_firmware(channel)                     # the arm must answer first
+    if not bus.get('berr_counter'):
+        return _prove_leader_bus(cfg, bus, cancelled)
     end = time.monotonic() + timeout
     with open_bus(channel=channel, interface='socketcan') as can_bus:
         while not cancelled() and time.monotonic() < end:

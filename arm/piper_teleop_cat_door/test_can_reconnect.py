@@ -2,6 +2,7 @@
 import json
 import threading
 import unittest
+from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 import hardware as hw
@@ -203,6 +204,100 @@ class StickyStateTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, '未回复'):
             self.settle(bus, firmware=RuntimeError('can0 本体未回复固件查询'))
         self.assertEqual(self.settle(bus, cancelled=lambda: True), (False, []))
+
+
+class NoCounterTests(unittest.TestCase):
+    """arm's adapter reports no error counters, so complete answers have to prove the bus."""
+    CFG = StickyStateTests.CFG
+
+    def setUp(self):
+        self.info = dict(state='ERROR-WARNING', bittiming=dict(bitrate=1000000))
+        self.faults = dict(error_warning=30, error_passive=1, bus_off=0)
+        self.ifindex, self.tec, self.sent, self.clock, self.queue = 8, 127, [], 0., []
+        self.answer = lambda n: 11              # frames answered to query n
+        for patcher in (patch.object(hw, '_proven', None), patch.object(hw, 'open_bus', side_effect=self.open),
+                        patch.object(hw, 'query_firmware'), patch.object(hw, 'transmit', side_effect=self.send),
+                        patch.object(hw.time, 'monotonic', side_effect=lambda: self.clock),
+                        patch.object(hw.subprocess, 'check_output', side_effect=self.lookup)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def lookup(self, command, text=None):
+        if command[0] == 'udevadm':
+            return 'ID_SERIAL=leader\n'
+        self.assertIn('-s', command)
+        return json.dumps([dict(ifindex=self.ifindex, flags=['UP'],
+                                linkinfo=dict(info_data=self.info, info_xstats=self.faults))])
+
+    def open(self, **kwargs):
+        bus = Mock()
+        bus.__enter__ = Mock(return_value=bus)
+        bus.__exit__ = Mock(return_value=False)
+        bus.recv.side_effect = self.recv
+        return bus
+
+    def send(self, bus, cid, data):
+        self.sent.append((cid, bytes(data)))
+        frames = self.answer(len(self.sent))
+        self.tec -= bool(frames)
+        self.queue += [NS(is_error_frame=False, is_rx=False, arbitration_id=0x4AF)]
+        self.queue += [NS(is_error_frame=frames < 0, is_rx=True, arbitration_id=0x4AF)] * abs(frames)
+
+    def recv(self, timeout):
+        self.clock += .002 if self.queue else timeout
+        return self.queue.pop(0) if self.queue else None
+
+    def refused(self):
+        with self.assertRaisesRegex(RuntimeError, '异常状态'):
+            hw._check_leader(self.CFG)
+
+    def test_enough_complete_answers_prove_the_bus(self):
+        for state, tec in (('ERROR-WARNING', 127), ('ERROR-PASSIVE', 255)):
+            with self.subTest(state=state):
+                self.info['state'], self.tec, self.sent = state, tec, []
+                hw._proven = None
+                self.refused()
+                self.assertTrue(hw.settle_leader_bus(self.CFG))
+                self.assertLess(self.tec, 96)
+                self.assertEqual(set(self.sent), {(0x4AF, b'\x01' + bytes(7))})
+                hw._check_leader(self.CFG)
+                self.assertLess(self.clock, 6)
+                count = len(self.sent)
+                self.assertFalse(hw.settle_leader_bus(self.CFG))        # proven: nothing more to send
+                self.assertEqual(len(self.sent), count)
+
+    def test_proof_ends_with_a_new_fault_or_a_replug(self):
+        self.assertTrue(hw.settle_leader_bus(self.CFG))
+        self.faults['error_warning'] += 1
+        self.refused()
+        self.assertTrue(hw.settle_leader_bus(self.CFG))
+        self.ifindex += 1
+        self.refused()
+        self.info['state'] = 'BUS-OFF'
+        self.assertFalse(hw.settle_leader_bus(self.CFG))
+        self.refused()
+
+    def test_missing_answers_faults_and_cancel_are_no_proof(self):
+        def new_fault(n):
+            self.faults['error_passive'] += n == 20
+            return 11
+        for name, answer in (('silent', lambda n: 0), ('stops', lambda n: 11 * (n < 20)), ('lossy', lambda n: 11 - (n == 30)),
+                             ('short first answer', lambda n: 8 if n == 1 else 11), ('error frame', lambda n: -1 if n == 5 else 11),
+                             ('counted fault', new_fault)):
+            with self.subTest(name):
+                self.answer, self.sent, self.queue = answer, [], []
+                self.assertFalse(hw.settle_leader_bus(self.CFG))
+                self.refused()
+        self.answer, self.sent = (lambda n: 11), []
+        self.assertFalse(hw.settle_leader_bus(self.CFG, lambda: len(self.sent) >= 3))
+        self.assertEqual(len(self.sent), 3)
+        self.refused()
+
+    def test_kernel_without_fault_counts_is_refused(self):
+        self.faults = None
+        self.assertFalse(hw.settle_leader_bus(self.CFG))
+        self.assertEqual(self.sent, [])
+        self.refused()
 
 
 if __name__ == '__main__':

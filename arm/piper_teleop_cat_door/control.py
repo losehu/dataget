@@ -21,7 +21,7 @@ from wired_cameras import CaptureNotReady
 from link_timing import feedback_max_age
 
 from operator_messages import camera_fault
-from hardware import (arm_locks, bounded_target, check_interfaces, command_target, emergency,
+from hardware import (arm_locks, bounded_target, check_interfaces, command_target, emergency, settle_leader_bus,
                       transmit, watchdog, FirmwareHeartbeat, FramesUnavailable, restore_leader_drag)
 from hardware import command_joint_pose, startup_joint_target, map_leader_gripper, joint_speed_limits
 from pathlib import Path
@@ -1186,6 +1186,8 @@ class Controller:
         try:
             if self.mit is not None:
                 self.gain_watcher = GainWatcher(self.mit_file, self.cfg, Path(__file__).resolve().parent / 'logs')
+            with arm_locks(self.cfg):
+                settle_leader_bus(self.cfg, self.stop.is_set)   # this process keeps its own proof
             check_interfaces(self.cfg)
             with arm_locks(self.cfg), open_bus(channel=self.cfg['follower'], interface='socketcan') as bus:
                 # CLAIM stops the previous session's damping guard transmissions.
