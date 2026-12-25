@@ -136,6 +136,8 @@ def build_collector_layout(app, cfg):
     counter.pack(side='left', padx=18)
     network = tk.Label(header, bg=BG, font=('Sans', 10))
     network.pack(side='right', padx=12)
+    app.battery_label = tk.Label(header, bg=BG, font=('Sans', 11, 'bold'))     # filled by base_feed_ui
+    app.battery_label.pack(side='right', padx=6)
 
     inputs = tk.Frame(window, bg=BG)
     inputs.pack(fill='x', padx=14, pady=(2, 5))

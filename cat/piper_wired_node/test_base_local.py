@@ -204,7 +204,7 @@ class LocalJoystick(unittest.TestCase):
     def test_real_pipe_heartbeat_and_disconnect(self):
         self.writer()
         command = [sys.executable, '-B', '-u', '-c',
-                   "import sys; assert sys.stdin.readline()=='\\n'; "
+                   "import sys; assert sys.stdin.readline()=='B\\n'; "
                    "print('5,.1,-.2,.3'); print('5.02,0,0,0'); print('5.04,1,0,0')"]
         local.pump(self.w, command, threading.Event())
         info = self.reader.status()
@@ -212,6 +212,25 @@ class LocalJoystick(unittest.TestCase):
         self.assertEqual(info['lines'], 3)
         self.assertEqual(info['restarts'], 1)
         self.missing(self.reader.sample(self.now))
+
+    def test_battery_lines_never_disturb_the_joystick(self):
+        self.writer()
+        self.assertEqual(self.reader.battery(self.now), (None, None))
+        command = [sys.executable, '-B', '-u', '-c',
+                   "import sys; sys.stdin.readline(); print('5,.1,-.2,.3'); print('battery,5.01,41.6'); "
+                   "print('5.02,0,0,0'); print('battery,5.03,nan'); print('battery,5.03,900'); print('battery,x'); "
+                   "print('5.04,1,0,0')"]
+        with patch.object(self.w, '_event', wraps=self.w._event) as event:
+            local.pump(self.w, command, threading.Event())
+        self.assertEqual([c.args[0] for c in event.call_args_list], ['offline'])
+        self.assertEqual((self.w.lines, self.w.rejected), (3, 0))
+        saved = json.loads(Path(str(self.path)+'.battery').read_text())
+        self.assertEqual(saved['percent'], 41.6)
+        self.assertEqual(self.reader.battery(saved['t'] + 12), (41.6, 12.))
+        self.assertEqual(self.reader.battery(saved['t'] + 61), (None, None))
+        self.assertEqual(self.reader.battery(saved['t'] - 1), (None, None))
+        Path(str(self.path)+'.battery').write_text('{')
+        self.assertEqual(self.reader.battery(saved['t']), (None, None))
 
     def test_no_authentication_or_robot_options_in_cli(self):
         with patch.object(sys, 'argv', ['base_local.py', '--ring', str(self.path),

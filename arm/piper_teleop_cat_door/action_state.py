@@ -35,7 +35,7 @@ def available(app):
     return dict(
         motion=usable and idle(app) and app.cameras_ready
         and not (app.recovery.running or app.recovery.waiting),
-        start=usable and following(app) and start,
+        start=usable and following(app) and start and not getattr(getattr(app, 'battery', None), 'low', False),
         queueing=queueing,
         save=usable and recording,
         discard=usable and (app.start_after_save or reserving or (recording and not app.busy)),

@@ -326,7 +326,7 @@ class WindowTest(Base):
         self.assertEqual(monitor.update.call_args.args[:2], (True, .004))
         self.assertTrue(monitor.update.call_args.args[3])
         cues = [sounds.render(notes).tobytes() for notes in sounds.CUES.values()]
-        self.assertEqual(len(set(cues)), 4)
+        self.assertEqual(len(set(cues)), 5)
 
     def test_failure_switches_only_the_detector_off(self):
         monitor = Mock()

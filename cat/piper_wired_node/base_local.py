@@ -9,6 +9,7 @@ the action timestamp. SSH backlog cannot retroactively fill a gap in a demo.
 import argparse
 from collections import deque, namedtuple
 import fcntl
+import json
 import math
 import mmap
 import os
@@ -29,6 +30,7 @@ FIRST_SAMPLE_TIMEOUT = 65.      # ROS discovery and X1W private SDK can take >35
 STREAM_TIMEOUT = 5.
 MAX_AGE = .300
 STALE_NAN = 1.0
+BATTERY_MAX_AGE = 60.
 LIMIT = 1.5                      # Same input validation as ARM base_feed.py.
 NAN = float('nan')
 MISSING = ((NAN, NAN, NAN), NAN)
@@ -83,6 +85,7 @@ class Writer:
         except BaseException:
             os.close(fd)
             raise
+        self.path = path
         self.seq = 0
         self.pid = os.getpid()
         self.lines = self.rejected = self.restarts = 0
@@ -151,6 +154,20 @@ class Writer:
             self._emit('live', arrived, source, mapped, (x, y, yaw))
         return True
 
+    def battery(self, line, arrived):
+        """'battery,<source time>,<percent>': kept beside the ring, not a joystick sample."""
+        try:
+            percent = float(line.split(b',')[2])
+            if not 0 <= percent <= 100:
+                return
+            temporary = '%s.battery.%d' % (self.path, self.pid)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'w') as out:
+                json.dump(dict(percent=percent, t=arrived), out)
+            os.replace(temporary, '%s.battery' % self.path)
+        except (ValueError, IndexError, OSError):
+            pass
+
     def close(self):
         if self.fd is not None:
             self._event('offline', time.monotonic())
@@ -168,6 +185,21 @@ class Reader:
 
     def close(self):
         self._mapping = None
+
+    def battery(self, now=None):
+        """Percent and age in seconds, (None, None) without a recent value."""
+        now = time.monotonic() if now is None else now
+        try:
+            fd = os.open('%s.battery' % self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as source:
+                _safe_file(source.fileno())
+                saved = json.loads(source.read(256))
+            percent, age = float(saved['percent']), now - saved['t']
+            if 0 <= percent <= 100 and 0 <= age <= BATTERY_MAX_AGE:
+                return percent, round(age, 1)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None, None
 
     def _snapshot(self):
         try:
@@ -277,7 +309,8 @@ def pump(writer, command, stop):
                 break
             if now >= beat:
                 # The remote read-only program requires a heartbeat on stdin.
-                os.write(p.stdin.fileno(), b'\n')
+                # B: this side understands battery lines. Older scripts ignore it.
+                os.write(p.stdin.fileno(), b'B\n')
                 beat = now + 2.
             if not select.select([p.stdout], [], [], .2)[0]:
                 continue
@@ -292,7 +325,9 @@ def pump(writer, command, stop):
             for line in lines:
                 if len(line) > 256:
                     return
-                if writer.accept(line, arrived):
+                if line.startswith(b'battery,'):
+                    writer.battery(line, arrived)
+                elif writer.accept(line, arrived):
                     expiry = arrived + STREAM_TIMEOUT
     finally:
         writer.offline()

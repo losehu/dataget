@@ -174,11 +174,16 @@ class LocalRecorder:
         except (ValueError, OSError, RuntimeError):
             info = {}
         ready = info.get('fresh') is True
+        try:
+            battery, battery_age = self.base_reader.battery(now)
+        except (ValueError, TypeError):         # a START also comes through here
+            battery = battery_age = None
         reasons = {'warming': '手柄数据正在预热', 'stale': '手柄指令超龄',
                    'invalid': '手柄数据无效', 'offline': '工控机手柄源未连接'}
         return dict(type='BASE_STATUS', t=now, ready=ready,
                     age_ms=info.get('age_ms'), latency_ms=info.get('latency_ms'),
                     hz=info.get('hz'), u=info.get('u') if ready else None,
+                    battery_pct=battery, battery_age_s=battery_age,
                     error=None if ready else reasons.get(info.get('state'), '手柄源不可用'))
 
     def check_base(self, cfg, diagnostic):

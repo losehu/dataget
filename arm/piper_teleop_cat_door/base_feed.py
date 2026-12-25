@@ -407,12 +407,22 @@ class Feed:
         self.jitter = collections.deque()
         self.last_source_t = None
         self.lines = self.rejected = self.restarts = 0
+        self.battery = None, None                 # 百分比，本机收到的时刻
         self.state, self.error = 'starting', None
 
     # -- 解析 ---------------------------------------------------------------
     def reject(self, reason, local_t):
         self.rejected += 1
         self.timing.push(reason, local_t)
+
+    def accept_battery(self, line, local_t):
+        """'battery,<源端时间>,<百分比>'。只用于显示和低电量提示，不算手柄样本。"""
+        try:
+            percent = float(line.strip().split(',')[2])
+            if 0 <= percent <= 100:
+                self.battery = percent, local_t
+        except (ValueError, IndexError):
+            pass
 
     def accept(self, line, local_t):
         parts = line.strip().split(',')
@@ -463,6 +473,8 @@ class Feed:
                   'clock_offset_s': self.clock.offset, 'lines': self.lines,
                   'rejected': self.rejected, 'restarts': self.restarts,
                   'pid': os.getpid(), 'error': self.error,
+                  'battery_pct': self.battery[0],
+                  'battery_age_s': None if self.battery[1] is None else round(time.monotonic() - self.battery[1], 1),
                   'source': ' '.join(self.command),
                   'semantics': 'normalized joystick command u (x, y, yaw) in [-1, 1]; not m/s'}
         temp = self.status_path.with_suffix('.tmp')
@@ -532,7 +544,7 @@ class Feed:
                 if process.poll() is not None:
                     return
                 try:
-                    process.stdin.write('\n')
+                    process.stdin.write('B\n')    # B：这一端认得电量行；旧脚本会忽略
                     process.stdin.flush()
                 except Exception:                 # noqa: BLE001 - 对面已经走了
                     return
@@ -545,7 +557,9 @@ class Feed:
                 local_t = time.monotonic()
                 if self.stop.is_set() or self.expired():
                     break
-                if self.accept(line, local_t) is not None:
+                if line.startswith('battery,'):
+                    self.accept_battery(line, local_t)
+                elif self.accept(line, local_t) is not None:
                     self.state = 'live'
                     self.error = None
                 if local_t - last_status >= .5:

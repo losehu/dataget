@@ -21,6 +21,7 @@ import time
 import tkinter as tk
 
 import base_feed
+from battery import Battery
 
 FEED = Path(__file__).resolve().parent / 'base_feed.py'
 BG = '#101827'
@@ -37,11 +38,12 @@ def settings(app):
 
 def start(app):
     """永不抛错：它跑在 App.__init__ 里，采集还没可用。"""
-    app.base_feed = None
+    app.base_feed = app.battery = None
     try:
         path, cfg = settings(app)
         if not cfg.get('enabled'):
             return
+        app.battery = Battery(cfg)
         local = cfg.get('source_mode') == 'cat_local'
         if local:
             # Preserve the required recording gate even if a label fails to
@@ -157,8 +159,11 @@ def quality_settings(app):
 def record_block_reason(app):
     """返回拒绝开始录制的原因；没有理由拒绝时返回 None。永不抛错。
 
-    文案里必须带 collector_layout.py 认的关键词（超时 / 异常），状态行才会变红。
+    文案里必须带 collector_layout.py 认的关键词（超时 / 异常 / 禁止），状态行才会变红。
     """
+    battery = getattr(app, 'battery', None)
+    if battery is not None and battery.reason():
+        return battery.reason()
     try:
         state = getattr(app, 'base_feed', None)
         if state and state.get('cat_local'):
@@ -190,8 +195,29 @@ def record_block_reason(app):
         return None
 
 
+def _tick_battery(app):
+    battery = getattr(app, 'battery', None)
+    if battery is None:
+        return
+    try:
+        report = status(app)
+        written, age = report.get('updated_monotonic'), report.get('battery_age_s')
+        if written is not None and age is not None:
+            # 主机转发模式读的是文件：feed 停了以后，里面的年龄不会再变。
+            report = dict(report, battery_age_s=age + max(0., time.monotonic() - written))
+        if battery.update(report):
+            app.sound('battery')
+        text, colour = battery.text()
+        if app.battery_label['text'] != text:
+            app.battery_label.configure(text=text, fg=colour)
+    except Exception as error:                      # noqa: BLE001 - 电量只是提示，绝不影响采集
+        app.battery = None
+        print('battery display disabled:', error, flush=True)
+
+
 def tick(app):
     """永不抛错、永不阻塞：App.tick 之后就是 0.6 秒控制看门狗。"""
+    _tick_battery(app)
     try:
         _tick(app)
     except Exception as error:                      # noqa: BLE001

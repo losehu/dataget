@@ -9,6 +9,12 @@
   x,y,yaw   geometry_msgs/Twist 的 linear.x / linear.y / angular.z，**原样转发**
             = 操作员手柄的归一化量 u ∈ [-1,1]，不是 m/s，不是里程计，这里不做任何缩放/死区/expo
 
+对方在心跳里发 B 时，另外每 5 秒输出一行机器狗电量（取自 /battery_state，只读）：
+
+    battery,ipc_mono,percent    例如  battery,73421.482000,98.8
+
+  没有 B 就不输出，旧版接收端不会收到不认识的行；电量读不到时不输出，手柄数据不受影响。
+
 本进程只订阅，不发布任何话题、不调用任何控制接口、不让机器人动。
 private 模式下临时拉起的 SDK 实例全程 enable_control=False、RPC 指向本机空端口。
 
@@ -40,6 +46,8 @@ import tempfile
 import time
 
 TOPIC = '/galileo/joystick_data'                  # geometry_msgs/Twist，不是 Joy，也不是里程计
+BATTERY = '/battery_state'                        # sensor_msgs/BatteryState，SDK 约 2 Hz
+BATTERY_EVERY, BATTERY_OLD = 5., 15.              # 秒：输出间隔；超过这么久没有新消息就不再输出
 SELF = str(Path(__file__).resolve())              # os.chdir 到临时目录之后还要能找回自己
 HOME = Path.home()  # Fixed by the installed SSH wrapper before import.
 SDK_CONFIG = HOME / 'galileo_nav_stack/install/galileo_robot_sdk/share/galileo_robot_sdk/config/galileo_robot.yaml'
@@ -52,6 +60,33 @@ EXIT_NO_PUBLISHER = 42
 def format_line(stamp, x, y, yaw):
     """唯一的输出格式。ARM base_feed.accept() 解析的就是这一行。"""
     return '%.6f,%.6f,%.6f,%.6f' % (stamp, x, y, yaw)
+
+
+def battery_percent(message):
+    """百分比 0..100；BatteryState 的 percentage 是 0..1。读数不可信时返回 None。"""
+    share, volts = message.percentage, message.voltage
+    if not message.present or not finite((share, volts)) or not 0 <= share <= 1 or volts <= 0:
+        return None
+    return 100. * share
+
+
+class BatteryLine:
+    """决定什么时候输出电量行。"""
+
+    def __init__(self):
+        self.percent, self.seen, self.sent = None, 0., -math.inf
+
+    def update(self, message, now):
+        percent = battery_percent(message)
+        if percent is not None:
+            self.percent, self.seen = percent, now
+
+    def due(self, now, wanted):
+        if (not wanted or self.percent is None or now - self.seen > BATTERY_OLD
+                or now - self.sent < BATTERY_EVERY):
+            return None
+        self.sent = now
+        return 'battery,%.6f,%.1f' % (self.seen, self.percent)
 
 
 def finite(values):
@@ -80,6 +115,7 @@ class Liveness:
 
     def __init__(self, timeout):
         self.timeout, self.last, self.stopping = timeout, time.monotonic(), False
+        self.battery = False                      # 对方说过它认得电量行
         for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, self.stop)
 
@@ -89,8 +125,10 @@ class Liveness:
     def alive(self):
         if self.timeout and select.select([0], [], [], 0)[0]:
             try:
-                if not os.read(0, 4096):
+                data = os.read(0, 4096)
+                if not data:
                     return False                  # stdin EOF = ARM 那头的 SSH 没了
+                self.battery |= b'B' in data
             except OSError:
                 return False
             self.last = time.monotonic()
@@ -200,6 +238,14 @@ def stream(mode, hz, domain, seconds, idle_timeout, liveness, out=sys.stdout):
             out.flush()
 
         node.create_subscription(Twist, TOPIC, on_twist, qos_profile_sensor_data)
+        battery = BatteryLine()
+        try:
+            from sensor_msgs.msg import BatteryState
+            node.create_subscription(BatteryState, BATTERY,
+                                     lambda message: battery.update(message, time.monotonic()),
+                                     qos_profile_sensor_data)
+        except Exception as error:                # noqa: BLE001 - 没有电量也要照常输出手柄
+            print('battery unavailable: %s' % error, file=sys.stderr, flush=True)
         saw_publisher = False
         try:
             if mode == 'private':
@@ -223,6 +269,10 @@ def stream(mode, hz, domain, seconds, idle_timeout, liveness, out=sys.stdout):
             while liveness.alive():
                 rclpy.spin_once(node, timeout_sec=.08)
                 now = time.monotonic()
+                line = battery.due(now, liveness.battery)
+                if line:
+                    out.write(line + '\n')
+                    out.flush()
                 if bridge and bridge.poll() is not None:
                     raise RuntimeError('read-only status bridge exited')
                 if now > check:
@@ -294,6 +344,20 @@ def selftest():
     check('hz=0 时不抽样（每条都输出）', all(Grid(0).due(t) for t in (1., 1., 1.)))
     check('private 的备用 domain 和现场的 22 完全分开（80..99）',
           list(PRIVATE_DOMAINS) == list(range(80, 100)) and 22 not in PRIVATE_DOMAINS)
+
+    from types import SimpleNamespace as Message
+    def state(share, volts=53.5, present=True):
+        return Message(percentage=share, voltage=volts, present=present)
+    check('电量 0..1 换算成百分比', abs(battery_percent(state(.988)) - 98.8) < 1e-9)
+    check('不可信的电量读数一律丢弃', all(battery_percent(m) is None for m in (
+        state(float('nan')), state(1.2), state(-.1), state(.5, 0.), state(.5, float('nan')), state(.5, present=False))))
+    battery = BatteryLine()
+    battery.update(state(.42), 100.)
+    check('对方没说认得电量行就不输出', battery.due(100., False) is None)
+    check('电量行的格式', battery.due(100., True) == 'battery,100.000000,42.0')
+    battery.update(state(.41), 104.)
+    check('每 5 秒最多一行', battery.due(104., True) is None and battery.due(105., True) == 'battery,104.000000,41.0')
+    check('没有新消息就不再输出', battery.due(119.5, True) is None)
 
     print('selftest: %d failed' % len(failures))
     return 1 if failures else 0
