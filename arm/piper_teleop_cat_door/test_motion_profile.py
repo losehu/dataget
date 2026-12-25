@@ -36,8 +36,10 @@ class ProfileTests(unittest.TestCase):
                 with patch.object(sys, 'argv', ['teleop.py', '--config', str(path), *argv]), \
                      patch.object(wired_client, 'use_motion_process') as isolate, \
                      patch.object(teleop, 'ensure_startup_connection'), \
+                     patch.object(teleop, 'arm_locks'), patch.object(teleop, 'settle_leader_bus') as settle, \
                      patch.object(teleop, 'check_interfaces'), patch.object(teleop, 'App'):
                     teleop.main()
+                settle.assert_called_once()
                 self.assertEqual(isolate.called, worker)
 
     def test_only_explicit_720p_mjpeg_allows_verified_usb2(self):

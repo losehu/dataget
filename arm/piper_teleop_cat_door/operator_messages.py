@@ -115,8 +115,11 @@ GUIDES = (
 ACTIVE_ARM = re.compile(r'(?<![a-zA-Z0-9_])(netcan0|can0|can1)(?![a-zA-Z0-9_])|(主臂)|(从臂)')
 
 
-def stop_guide(error, cfg, leader_resting=False):
-    """What the banner says: title, what to check, next step, original detail."""
+def stop_guide(error, cfg, leader_resting=False, blocker=None, restored=False):
+    """What the banner says: title, what to check, next step, original detail.
+
+    blocker: what still keeps the start button off. restored: the devices came back.
+    """
     raw = str(error or '').strip()
     found = ACTIVE_ARM.search(raw)
     arm = '机械臂' if not found else ARMS[found[1]] if found[1] else found[0]
@@ -137,6 +140,14 @@ def stop_guide(error, cfg, leader_resting=False):
     ready = '等三路画面恢复（会自动重连）。' if camera_fault(raw) else ''
     if choice:
         check = ('从臂已急停，会缓慢下沉，请托住' if leader_resting else '两臂已急停，会缓慢下沉，请托住')
-    return dict(title=title, check=check if choice else '先做：' + check, operator=choice,
-                next=ready + support + '再点左下角绿色启动按钮',
+    check = check if choice else '先做：' + check
+    step = '下一步：' + ready + support + '再点左下角绿色启动按钮'
+    restored = bool(restored and not blocker)
+    if blocker:
+        step = '现在还不能回位：' + blocker
+    elif restored:
+        if not choice:
+            title, check = '设备已重新连上，可以回位', '上次停止：' + title
+        step = '下一步：' + support + '再点左下角绿色启动按钮'
+    return dict(title=title, check=check, operator=choice, restored=restored, next=step,
                 detail='' if choice else '原始原因：' + device_names(raw, cfg))

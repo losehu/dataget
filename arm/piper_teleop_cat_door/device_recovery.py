@@ -5,6 +5,16 @@ from collector_support import describe
 from operator_messages import explain
 
 
+LABELS = dict(cameras='相机', leader='主臂', follower='从臂', link='采集板', feedback='从臂反馈')
+REGISTER_TRIES = 3
+
+
+def unregistered(app):
+    """The last recording is sealed on the board, but its registration failed."""
+    episode = app.episode
+    return bool(episode and episode.done.is_set() and getattr(app, 'pending_error', None) is episode)
+
+
 def idle(app):
     control = app.control
     guard = getattr(control, 'guard', None)
@@ -13,7 +23,10 @@ def idle(app):
                 or app.switching_transport or app.switching_views or app.transport_failed
                 or app.io_action or (control and control.thread.is_alive())
                 or (guard and guard.is_alive())
-                or (episode and (not episode.done.is_set() or app.last_ep is not episode)))
+                # A failed registration needs the connection back. Waiting for it here
+                # would block the reconnect, and homing, until the window is reopened.
+                or (episode and (not episode.done.is_set()
+                                 or (app.last_ep is not episode and not unregistered(app)))))
 
 
 class DeviceRecovery:
@@ -30,6 +43,8 @@ class DeviceRecovery:
         self.confirmed = False
         self.waiting = set()
         self.camera_reason = ''
+        self.restored = False       # everything lost since the last stop is back
+        self.register_tries = 0
 
     def observe(self, stream, frames, now):
         # Require fresh frames from the replacement socket itself. A prior
@@ -67,6 +82,20 @@ class DeviceRecovery:
         count = min(4, self.failures.get(part, 0) + 1)
         self.failures[part] = count
         self.retry_at[part] = now + min(5, 2 ** (count - 1))
+
+    def retry_registration(self, app, now):
+        """Repeat the exact registration once the devices are back; tick submits it."""
+        if not unregistered(app):
+            self.register_tries = 0
+            self.retry_at.pop('register', None)
+            return
+        due = self.retry_at.setdefault('register', now + 1)
+        if not app.cameras_ready or now < due or self.register_tries >= REGISTER_TRIES:
+            return
+        self.register_tries += 1
+        self.retry_at['register'] = now + 5
+        app.pending_error = None
+        app.log('registration_retried', attempt=self.register_tries)
 
     def poll(self, app, link, now):
         if self.running or not idle(app):
@@ -113,11 +142,14 @@ class DeviceRecovery:
             self.retry_at.pop(name, None)
             app.log('device_reconnected', device=name, motion_started=False)
             if not self.waiting:
+                self.restored, self.register_tries = True, 0
+                self.retry_at.pop('register', None)
                 app.status.set('通信已重连，未启动跟随。请检查画面和机械臂状态。')
         if not self.waiting:
+            self.retry_registration(app, now)
             return
-        labels = dict(cameras='相机', leader='主臂', follower='从臂', link='采集板', feedback='从臂反馈')
-        message = '、'.join(labels[n] for n in sorted(self.waiting))
+        self.restored = False
+        message = '、'.join(LABELS[n] for n in sorted(self.waiting))
         if self.waiting == {'cameras'} and self.camera_reason:
             message = explain(self.camera_reason, app.cfg)
         elif self.waiting == {'feedback'}:

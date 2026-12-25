@@ -3,7 +3,7 @@
 The conditions mirror the handlers in teleop.App, so an enabled button does what it says
 and a disabled one would have been refused. Stop is not listed: Esc must always work.
 """
-from device_recovery import idle
+from device_recovery import LABELS, idle
 
 OFF = ('#2a3444', '#6f7d90')            # background, text
 
@@ -47,6 +47,48 @@ def available(app):
         swing=bool(usable and settled and not (app.busy or app.config_pending or homing or reserving)),
         transport=bool(at_rest),        # a failed link is repaired by choosing one again
     )
+
+
+HINTS = dict(cameras='查相机 USB 线', leader='查主臂的 USB 转接器', follower='查从臂的 USB 转接器',
+             link='查采集板电源和网络', feedback='查从臂供电和 CAN 线')
+
+
+def start_blocker(app):
+    """In plain words, what keeps the start button off after a stop. None: nothing."""
+    recovery, control, episode = app.recovery, app.control, app.episode
+    if app.closing or app.diagnostic_seconds or (control and control.thread.is_alive()):
+        return None
+    if app.transport_failed:
+        return '请重新选择连接方式'
+    if ((getattr(control, 'guard', None) and control.guard.is_alive())
+            or (episode and not episode.done.is_set())):
+        return '上一次跟随或录像还在收尾，请稍等'
+    if app.busy and not recovery.running and getattr(app, 'record_phase', None) == '等待审查':
+        return '先在弹出的质量报告里选保留或丢弃'
+    if recovery.waiting:
+        names = sorted(recovery.waiting)
+        # Without the board, whatever hangs on it cannot answer either.
+        names = ['link'] if 'link' in names else names
+        return '、'.join(LABELS[n] for n in names) + '还没连上，' + '；'.join(HINTS[n] for n in names)
+    if not idle(app):
+        return '正在处理上一步，请稍等'
+    return None if app.cameras_ready else '三路画面还没有全部恢复'
+
+
+class StartGate:
+    """Steady text for the banner, and a log line for every change of the reason."""
+    def __init__(self):
+        self.shown = self.candidate = None
+        self.since = 0.
+
+    def update(self, app, now):
+        reason = start_blocker(app)
+        if reason != self.candidate:
+            self.candidate, self.since = reason, now
+        if reason != self.shown and now - self.since >= 1:   # a late thumbnail is no reason
+            self.shown = reason
+            app.log('start_blocked' if reason else 'start_available', reason=reason)
+        return self.shown
 
 
 def paint(widget, enabled, text=None):

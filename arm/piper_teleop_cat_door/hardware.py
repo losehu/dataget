@@ -44,7 +44,7 @@ def check_gripper_effort(cfg, remote):
                            f'{limit / 1000:g} N·m，请检查两端的 gripper_effort 配置')
 
 
-def _check_leader(cfg):
+def _leader_bus(cfg):
     channel = cfg['leader']
     props = subprocess.check_output(['udevadm', 'info', '-q', 'property', '-p',
                                      '/sys/class/net/' + channel], text=True)
@@ -53,8 +53,47 @@ def _check_leader(cfg):
     info = json.loads(subprocess.check_output(['ip', '-j', '-details', 'link', 'show', channel]))[0]
     if 'UP' not in info['flags'] or info['linkinfo']['info_data']['bittiming']['bitrate'] != 1000000:
         raise RuntimeError(channel + ' 必须已启用且为 1 Mbps。')
-    if info['linkinfo']['info_data']['state'] != 'ERROR-ACTIVE':
-        raise RuntimeError(channel + ' CAN 总线处于异常状态，请先检查连接后重新启动 CAN 接口。')
+    return info['linkinfo']['info_data']
+
+
+def _bus_usable(bus):
+    """The adapter's live error counters outrank the state the driver remembers.
+
+    gs_usb changes its state only when an error frame arrives, and the adapter sends
+    none on recovery. After one fault it reports ERROR-WARNING until it is replugged.
+    """
+    if bus['state'] == 'ERROR-ACTIVE':
+        return True
+    counters = bus.get('berr_counter') or {}
+    return (bus['state'] in ('ERROR-WARNING', 'ERROR-PASSIVE')
+            and all(type(counters.get(k)) is int and 0 <= counters[k] < 96 for k in ('tx', 'rx')))
+
+
+def _check_leader(cfg):
+    if not _bus_usable(_leader_bus(cfg)):
+        raise RuntimeError(cfg['leader'] + ' CAN 总线处于异常状态，请先检查连接后重新启动 CAN 接口。')
+
+
+def settle_leader_bus(cfg, cancelled=lambda: False, timeout=2.):
+    """Work off the transmit errors of a past fault with firmware queries. No motion.
+
+    Every answered frame lowers the adapter's counter by one. Idle only, under
+    arm_locks. A bus that is still broken raises, exactly as before.
+    """
+    channel = cfg['leader']
+    bus = _leader_bus(cfg)
+    if _bus_usable(bus) or bus['state'] not in ('ERROR-WARNING', 'ERROR-PASSIVE'):
+        return False
+    query_firmware(channel)                     # the arm must answer first
+    end = time.monotonic() + timeout
+    with open_bus(channel=channel, interface='socketcan') as can_bus:
+        while not cancelled() and time.monotonic() < end:
+            for _ in range(16):
+                transmit(can_bus, 0x4AF, [1, 0, 0, 0, 0, 0, 0, 0])
+                time.sleep(.004)
+            if _bus_usable(_leader_bus(cfg)):
+                return True
+    return False
 
 
 def _check_follower(cfg):

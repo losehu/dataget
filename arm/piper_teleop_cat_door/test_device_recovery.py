@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
+import device_recovery
 import hardware
 from device_recovery import DeviceRecovery
 from operator_messages import explain
@@ -109,6 +110,58 @@ class RecoveryTests(unittest.TestCase):
         a.last_ep = a.episode
         self.tick()
         self.assertEqual(len(self.tasks), 1)
+
+    def failed_registration(self):
+        a = self.app
+        a.episode = NS(done=threading.Event())
+        a.episode.done.set()
+        a.pending_error = a.episode
+        return a
+
+    def test_failed_registration_does_not_block_reconnect_and_is_repeated(self):
+        """Ghn11, 12-22 and 12-23: the camera dropped while recording, five times."""
+        a = self.failed_registration()
+        a.cameras.errors['wired'] = '腕部相机（cam0，USB 1-1.2）采集进程已退出'
+        a.cameras_ready = False
+        self.recovery.observe(a.cameras, None, self.now)
+        self.tick()
+        self.assertEqual(len(self.tasks), 1)
+        new = device()
+        with patch.object(hardware, 'Cameras', return_value=new):
+            self.finish()
+        self.assertIs(a.pending_error, a.episode)          # not before the pictures are back
+        self.observe(new)
+        a.cameras_ready = True
+        self.tick()
+        self.assertTrue(self.recovery.restored)
+        self.assertTrue(device_recovery.idle(a))           # homing is free already
+        self.now += 1.1
+        self.tick()
+        self.tick()
+        self.assertIsNone(a.pending_error)                 # tick() of the window repeats it once
+        self.assertFalse(device_recovery.idle(a))
+        a.last_ep = a.episode
+        self.tick()
+        self.assertEqual(self.recovery.register_tries, 0)
+
+    def test_registration_is_repeated_a_few_times_only(self):
+        a = self.failed_registration()
+        repeated = 0
+        for _ in range(60):
+            self.now += 1
+            self.recovery.last_frame_set = self.now
+            self.tick()
+            if a.pending_error is None:
+                repeated += 1
+                a.pending_error = a.episode                # it failed again
+        self.assertEqual(repeated, device_recovery.REGISTER_TRIES)
+        self.assertTrue(device_recovery.idle(a))
+        self.link.healthy.return_value = False
+        self.tick()
+        self.assertFalse(self.recovery.restored)
+        self.link.healthy.return_value = True
+        self.tick()
+        self.assertEqual(self.recovery.register_tries, 0)  # a new connection, new tries
 
     def test_camera_only_retries_after_link_return_and_backoff(self):
         a = self.app

@@ -53,6 +53,19 @@ class GuideTests(unittest.TestCase):
         self.assertIn('没有断电', stop_guide(CAMERA, CFG, True)['next'])
         self.assertIn('画面恢复', stop_guide(CAMERA, CFG, True)['next'])
 
+    def test_banner_says_what_is_missing_and_when_it_is_back(self):
+        reason = '链路线程异常：从臂拒绝指令: CAN 总线错误帧'
+        guide = stop_guide(reason, CFG, True, '从臂反馈还没连上，查从臂供电和 CAN 线')
+        self.assertIn('现在还不能回位：从臂反馈', guide['next'])
+        self.assertNotIn('启动按钮', guide['next'])
+        self.assertFalse(stop_guide(reason, CFG, True, '等', restored=True)['restored'])
+        guide = stop_guide(reason, CFG, True, None, True)
+        self.assertIn('可以回位', guide['title'])
+        self.assertIn('从臂通信断了', guide['check'])
+        self.assertIn('托住从臂', guide['next'])
+        self.assertIn('启动按钮', guide['next'])
+        self.assertIn('已按 Esc 停止', stop_guide('操作员停止', CFG, True, None, True)['title'])
+
     def test_operator_stop_is_not_an_alarm(self):
         for reason in ('操作员停止', '操作员取消了回零轨迹，从臂未启动，停止双臂'):
             self.assertTrue(stop_guide(reason, CFG)['operator'])

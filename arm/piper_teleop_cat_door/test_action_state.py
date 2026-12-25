@@ -31,7 +31,7 @@ class ActionTests(unittest.TestCase):
         app.io_action = app.control = app.episode = app.last_ep = None
         app.saving_episode = app.pending_error = None
         app.library, app.cameras_ready = Mock(), True
-        app.recovery = NS(running=False, waiting=set())
+        app.recovery = NS(running=False, waiting=set(), restored=False)
         app.task, app.status, app.record_status = Mock(), Mock(), Mock()
         app.task.get.return_value = 'open door'
         for name in WIDGETS:
@@ -123,6 +123,58 @@ class ActionTests(unittest.TestCase):
         self.check('start_button', *self.SETUP)
         app.control.guard.is_alive.return_value = True              # process still leaving
         self.check('sway_check')
+
+    def test_failed_registration_leaves_homing_free_but_not_recording(self):
+        app = self.app
+        self.follow()
+        ep = self.record()
+        ep.stop.set(), ep.done.set()
+        self.stopped()
+        app.pending_error = ep
+        self.check('start_button', 'review_button')
+        self.assertTrue(app.idle_for_setup(starting=True))
+        self.assertFalse(app.idle_for_setup())
+        self.assertIsNone(action_state.start_blocker(app))
+        self.follow()
+        self.check('review_button')                                 # no new take before the old one is kept
+        app.start_episode()
+        self.assertIn('待审', app.status.set.call_args.args[0])
+
+    def test_reason_for_a_disabled_start_button(self):
+        app = self.app
+        self.assertIsNone(action_state.start_blocker(app))
+        for change, text in (
+                (dict(recovery=NS(running=False, waiting={'feedback'})), '从臂供电和 CAN 线'),
+                (dict(recovery=NS(running=False, waiting={'link', 'cameras'})), '采集板还没连上'),
+                (dict(recovery=NS(running=True, waiting={'cameras'}), busy=True), '相机还没连上'),
+                (dict(cameras_ready=False), '画面'), (dict(transport_failed=True), '连接方式'),
+                (dict(busy=True, record_phase='等待审查'), '质量报告'), (dict(busy=True), '请稍等'),
+                (dict(episode=NS(stop=Event(), done=Event())), '收尾')):
+            before = {k: getattr(app, k, None) for k in change}
+            with self.subTest(change=change):
+                for k, v in change.items():
+                    setattr(app, k, v)
+                self.assertIn(text, action_state.start_blocker(app))
+                self.assertFalse(action_state.available(app)['motion'])
+            for k, v in before.items():
+                setattr(app, k, v)
+        self.follow()
+        self.assertIsNone(action_state.start_blocker(app))          # following: nothing to explain
+
+    def test_gate_ignores_flicker_and_logs_changes(self):
+        app, gate = self.app, action_state.StartGate()
+        app.log = Mock()
+        for now in range(10):                                       # one late picture in ten
+            app.cameras_ready = now % 2 == 0
+            self.assertIsNone(gate.update(app, now * .1))
+        app.log.assert_not_called()
+        app.cameras_ready = False
+        gate.update(app, 2.)
+        self.assertIn('画面', gate.update(app, 3.1))
+        app.cameras_ready = True
+        gate.update(app, 3.2)
+        self.assertIsNone(gate.update(app, 4.3))
+        self.assertEqual([c.args[0] for c in app.log.call_args_list], ['start_blocked', 'start_available'])
 
     def test_a_dead_controller_never_offers_recording(self):
         self.follow()

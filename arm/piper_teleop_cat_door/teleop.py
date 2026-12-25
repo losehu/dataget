@@ -19,7 +19,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from control import leader_first, Controller, PassiveSampler, LEADER_MOUNT_RIGHT
-from hardware import Cameras, CanReader, FramesUnavailable, arm_locks, check_interfaces, emergency, transmit, query_firmware, restore_leader_drag
+from hardware import Cameras, CanReader, FramesUnavailable, arm_locks, check_interfaces, emergency, transmit, query_firmware, restore_leader_drag, settle_leader_bus
 from recorder import Episode
 from library import Library, collected_today, swing_today
 from arm_view import ArmView
@@ -29,7 +29,7 @@ from collector_layout import build_collector_layout
 from recording_lamp import episode_phase, lamp_state
 from sounds import Sounds
 from collector_support import PRESETS, selected_preset, write_config, describe, SerialJobs
-from device_recovery import DeviceRecovery, idle as recovery_idle
+from device_recovery import DeviceRecovery, idle as recovery_idle, unregistered
 from operator_messages import device_names, explain, operator_choice
 from camera_usb import require_usb3
 from storage import require_storage
@@ -70,6 +70,7 @@ class App:
         self.cameras_ready = False
         self.preview_held = False
         self.recovery = DeviceRecovery()
+        self.start_gate = action_state.StartGate()
         self.diagnostic_seconds = diagnostic_seconds
         self.diagnostic_ready_at = None
         require_storage(cfg)
@@ -402,12 +403,14 @@ class App:
             self.discard_episode()
             return 'break'
 
-    def idle_for_setup(self):
+    def idle_for_setup(self, starting=False):
+        # Following does not need the last recording registered; the next recording does.
         if self.transport_failed:
             self.status.set('连接尚未恢复，请先重新选择连接方式。')
             return False
         if (self.busy or self.config_pending or (self.control and self.control.thread.is_alive()) or
-                (self.episode and (not self.episode.done.is_set() or self.last_ep is not self.episode))):
+                (self.episode and (not self.episode.done.is_set() or self.last_ep is not self.episode)
+                 and not (starting and unregistered(self)))):
             self.status.set('请先结束记录并停止跟随，等待保存完成后再准备。')
             return False
         return True
@@ -567,11 +570,10 @@ class App:
         return path.exists() and leader_first(json.loads(path.read_text()))
 
     def start_motion(self):
-        if not self.idle_for_setup():
-            return
         if self.diagnostic_seconds:
             return
-        if not self.motion_connection_ready():
+        if not self.idle_for_setup(starting=True) or not self.motion_connection_ready():
+            self.log('start_refused', reason=self.status.get())
             return
         self.setup_cancelled.clear()
         if any(reader.error for reader in (self.leader, self.follower)):
@@ -604,8 +606,9 @@ class App:
         """An operator retry probes health; receipt of new frames never rearms."""
         error = None
         try:
-            check_interfaces(self.cfg)
             with arm_locks(self.cfg):
+                settle_leader_bus(self.cfg, lambda: self.setup_cancelled.is_set() or self.closing)
+                check_interfaces(self.cfg)
                 for attribute in ('leader', 'follower'):
                     if self.setup_cancelled.is_set() or self.closing:
                         raise RuntimeError('已取消 CAN 恢复，未启动跟随')
@@ -630,6 +633,7 @@ class App:
             if self.closing or self.setup_cancelled.is_set():
                 return
             if error:
+                self.log('start_refused', reason=error)
                 self.status.set('机械臂检查未通过，未启动：'+explain(error, self.cfg))
                 self.show_stop(error)
             elif self.motion_connection_ready():
@@ -644,7 +648,7 @@ class App:
         if self.closing or self.setup_cancelled.is_set():
             return
         self.last_ctrl_error = None
-        if self.record_phase == '录制失败':
+        if self.record_phase == '录制失败' and not unregistered(self):
             self._record_notice(None, '未开始记录')
         if self.read_early_home() != self.early_home:
             self.status.set('主臂启动方式已更改，请重新打开程序后再回位。')
@@ -670,6 +674,7 @@ class App:
                         '自动准备与双臂同时回位中：J1=-90°，其余0°。复位时支撑两臂，运动开始后勿拖动；Esc / 红色按钮可停止。')
 
         self.start_hint = self.status.get()
+        self.recovery.restored = False
         self.stop_banner.hide()
 
     def show_stop(self, error):
@@ -757,6 +762,8 @@ class App:
         if self.busy:
             return
         if self.episode and (not self.episode.done.is_set() or self.last_ep is not self.episode):
+            if unregistered(self):
+                self.status.set('上一条还没有登记成功，请先点“待审”重试，再开始录制。')
             return
         if not self.control or not self.control.ready or self.control.stop.is_set():
             self.status.set('请先启动跟随。回车只负责记录，不启动机械臂。')
@@ -1077,7 +1084,8 @@ class App:
             self.show_video_notice()
         if self.control and self.last_ctrl_error and not self.diagnostic_seconds:
             # A later power loss or manual command can change how to hold the leader.
-            self.stop_banner.show(self.last_ctrl_error, self.leader_resting())
+            self.stop_banner.show(self.last_ctrl_error, self.leader_resting(),
+                                  self.start_gate.update(self, time.monotonic()), self.recovery.restored)
         if recovery_idle(self):
             self.recovery.poll(self, link, time.monotonic())
         action_state.refresh(self)
@@ -1308,6 +1316,11 @@ def main():
             before_preview(config())
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             print('采集前对时：' + str(error), flush=True)
+    try:
+        with arm_locks(cfg):
+            settle_leader_bus(cfg)      # a past fault must not keep the window from opening
+    except (OSError, RuntimeError, can.CanError) as error:
+        print('主臂 CAN 恢复：' + str(error), flush=True)
     check_interfaces(cfg)
     if args.check:
         readers = [CanReader(cfg[c]) for c in ('leader', 'follower')]

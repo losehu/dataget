@@ -29,8 +29,10 @@ class ReaderRecovery(unittest.TestCase):
         self.addCleanup(p.stop)
         return p.start()
 
-    def local_info(self, serial='leader', bitrate=1000000, up=True, state='ERROR-ACTIVE'):
+    def local_info(self, serial='leader', bitrate=1000000, up=True, state='ERROR-ACTIVE', counters=None):
         data = dict(bittiming=dict(bitrate=bitrate), state=state)
+        if counters is not None:
+            data['berr_counter'] = dict(zip(('tx', 'rx'), counters))
         info = dict(flags=['UP'] if up else [], linkinfo=dict(info_data=data))
         self.lookup.side_effect = ['ID_SERIAL=' + serial, json.dumps([info])]
 
@@ -135,6 +137,72 @@ class ReaderRecovery(unittest.TestCase):
         self.assertFalse(hw.reader_needs_reopen(reader))
         with self.assertRaisesRegex(RuntimeError, '无需重开'):
             self.reader(reader)
+
+
+class StickyStateTests(unittest.TestCase):
+    """gs_usb keeps the state of the last error frame, although the bus works again."""
+    CFG = dict(leader='can0', adapter_serials={'can0': 'leader'})
+
+    def bus(self, state, tx=None, rx=0):
+        info = dict(state=state, bittiming=dict(bitrate=1000000))
+        if tx is not None:
+            info['berr_counter'] = dict(tx=tx, rx=rx)
+        return info
+
+    def test_live_counters_decide_only_for_warning_and_passive(self):
+        for bus, usable in ((self.bus('ERROR-ACTIVE'), True), (self.bus('ERROR-WARNING', 95), True),
+                            (self.bus('ERROR-PASSIVE', 0), True), (self.bus('ERROR-WARNING', 96), False),
+                            (self.bus('ERROR-WARNING', 0, 127), False), (self.bus('ERROR-WARNING'), False),
+                            (self.bus('BUS-OFF', 0), False), (self.bus('STOPPED', 0), False)):
+            with self.subTest(bus=bus), patch.object(hw, '_leader_bus', return_value=bus):
+                if usable:
+                    hw._check_leader(self.CFG)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, '异常状态'):
+                        hw._check_leader(self.CFG)
+
+    def settle(self, bus, answered=True, firmware=None, cancelled=lambda: False):
+        """A simulated adapter: each acknowledged frame lowers its counter by one."""
+        sent, device, clock = [], Mock(), [0.]
+        def send(_, cid, data):
+            sent.append((cid, bytes(data)))
+            if answered:
+                bus['berr_counter']['tx'] = max(0, bus['berr_counter']['tx'] - 1)
+        def sleep(seconds):
+            clock[0] += seconds
+        device.__enter__ = Mock(return_value=device)
+        device.__exit__ = Mock(return_value=False)
+        with patch.object(hw, '_leader_bus', side_effect=lambda cfg: bus), \
+                patch.object(hw, 'open_bus', return_value=device), patch.object(hw, 'transmit', side_effect=send), \
+                patch.object(hw, 'query_firmware', side_effect=firmware), \
+                patch.object(hw.time, 'sleep', side_effect=sleep), \
+                patch.object(hw.time, 'monotonic', side_effect=lambda: clock[0]):
+            result = hw.settle_leader_bus(self.CFG, cancelled)
+        self.assertLessEqual(set(sent), {(0x4AF, b'\x01' + bytes(7))})      # a query, never motion
+        return result, sent
+
+    def test_past_fault_is_worked_off_with_firmware_queries(self):
+        for state, count in (('ERROR-WARNING', 127), ('ERROR-PASSIVE', 135)):
+            bus = self.bus(state, count)
+            self.assertTrue(self.settle(bus)[0])
+            self.assertLess(bus['berr_counter']['tx'], 96)
+            with patch.object(hw, '_leader_bus', return_value=bus):
+                hw._check_leader(self.CFG)
+
+    def test_nothing_is_sent_when_healthy_or_off(self):
+        for bus in (self.bus('ERROR-ACTIVE', 0), self.bus('ERROR-WARNING', 3), self.bus('BUS-OFF', 255)):
+            self.assertEqual(self.settle(bus), (False, []))
+
+    def test_broken_bus_stays_refused(self):
+        bus = self.bus('ERROR-WARNING', 127)
+        result, sent = self.settle(bus, answered=False)
+        self.assertFalse(result)
+        self.assertLess(len(sent), 600)
+        with patch.object(hw, '_leader_bus', return_value=bus), self.assertRaises(RuntimeError):
+            hw._check_leader(self.CFG)
+        with self.assertRaisesRegex(RuntimeError, '未回复'):
+            self.settle(bus, firmware=RuntimeError('can0 本体未回复固件查询'))
+        self.assertEqual(self.settle(bus, cancelled=lambda: True), (False, []))
 
 
 if __name__ == '__main__':

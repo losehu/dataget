@@ -25,15 +25,15 @@ class StopBanner:
         for label in (self.title, *self.lines):
             label.configure(wraplength=max(200, event.width - 40))
 
-    def show(self, error, resting):
+    def show(self, error, resting, blocker=None, restored=False):
         """Safe to call every tick; only a change touches the window."""
-        if self.shown == (error, resting):
+        if self.shown == (error, resting, blocker, restored):
             return
-        self.shown = error, resting
-        guide = stop_guide(error, self.app.cfg, resting)
-        background = AMBER if guide['operator'] else RED
+        self.shown = error, resting, blocker, restored
+        guide = stop_guide(error, self.app.cfg, resting, blocker, restored)
+        background = AMBER if guide['operator'] or guide['restored'] else RED
         for widget, text in ((self.frame, None), (self.title, guide['title']), (self.lines[0], guide['check']),
-                             (self.lines[1], '下一步：' + guide['next']), (self.lines[2], guide['detail'])):
+                             (self.lines[1], guide['next']), (self.lines[2], guide['detail'])):
             widget.configure(bg=background)
             if text is not None:
                 widget.configure(text=text)

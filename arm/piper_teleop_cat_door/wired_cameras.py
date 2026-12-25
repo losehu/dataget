@@ -96,6 +96,10 @@ class Cameras:
                                and profile in ('usb_rndis', 'ethernet', 'wifi'))
             if compact_preview:
                 self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,65536)
+            if hasattr(socket, 'TCP_USER_TIMEOUT'):
+                # A keepalive leaves every 250 ms. Without this a board that lost power
+                # is noticed only after about two minutes of retransmissions.
+                self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 6000)
             self.socket.settimeout(2)
             self.socket.bind((stream_cfg['local_ip'], 0))
             self.socket.connect((stream_cfg['peer_ip'], link.cfg['video_port']))
