@@ -125,6 +125,7 @@ class App:
         self.sway_note = tk.StringVar()
         self.sway_readout = bag_sway.Readout()
         self.sway = None
+        self.sway_wanted = tk.BooleanVar(value=self.sway_enabled())
         build_collector_layout(self, cfg)
         self.window.bind('<Return>', self.on_enter)
         self.window.bind('<KP_Enter>', self.on_enter)
@@ -171,6 +172,32 @@ class App:
             self.log('follow_preset_changed', preset=requested, previous=old)
             self.status.set('已选择%s，下一次手动启动跟随时生效。' % PRESETS[requested])
         self._save_settings(dict(self.cfg, follow_preset=requested), '档位未切换，保存失败', saved)
+
+    def sway_enabled(self):
+        return self.cfg.get('sway_enabled', True) is not False
+
+    def change_sway(self):
+        """Measure the bag's swing, or not, for tasks without a bag. Remembered on this host."""
+        wanted, old = bool(self.sway_wanted.get()), self.sway_enabled()
+        self.sway_wanted.set(old)               # the box shows what is in effect
+        if wanted == old:
+            return
+        if not action_state.available(self)['swing']:
+            self.status.set('请等本条录制并保存完成，再切换晃动角度计算。')
+            return
+        def saved():
+            self.cfg['sway_enabled'] = wanted
+            self.sway_wanted.set(wanted)
+            self.log('sway_enabled_changed', enabled=wanted)
+            if wanted:
+                self.start_sway()
+                self.status.set('已打开晃动角度计算，从下一条录制开始。')
+            else:
+                self.stop_sway()
+                self.sway_readout.last = None   # the lamp returns to its large size
+                self.sway_note.set('')
+                self.status.set('已关闭晃动角度计算：不检测、不提醒，录制的数据里没有晃动结果。')
+        self._save_settings(dict(self.cfg, sway_enabled=wanted), '晃动角度计算未切换，保存失败', saved)
 
     def _save_settings(self, cfg, failure, saved=None):
         snapshot = dict(cfg)
@@ -650,9 +677,17 @@ class App:
         if not operator_choice(error):
             self.sound('fault')
 
+    def stop_sway(self):
+        sway, self.sway = getattr(self, 'sway', None), None
+        if sway is not None:
+            wired_cameras.preview_listener = None
+            sway.close()
+
     def start_sway(self):
+        self.stop_sway()
         wrist = next((c['name'] for c in self.cfg['cameras'] if c.get('role') == 'wrist'), None)
-        if self.diagnostic_seconds or wrist is None or not bag_sway.MODEL.is_file():
+        if (self.diagnostic_seconds or not self.sway_enabled() or wrist is None
+                or not bag_sway.MODEL.is_file()):
             return
         try:
             self.sway = bag_sway.SwayMonitor(wrist, self.cfg.get('sway_alert_deg', bag_sway.LIMIT_DEG))
@@ -1202,9 +1237,7 @@ class App:
                 self.log('catalog_error', action='关闭', reason=describe(error))
             finally:
                 self.library.close()
-        if getattr(self, 'sway', None) is not None:
-            wired_cameras.preview_listener = None
-            self.sway.close()
+        self.stop_sway()
         live_archive_ui.close(self)
         base_feed_ui.close(self)
         if self.cameras:self.cameras.close()

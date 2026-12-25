@@ -19,7 +19,7 @@ class Widget(dict):
 
 
 WIDGETS = ('start_button', 'record_button', 'save_button', 'discard_button', 'review_button',
-           'views_button', 'preset_selector', 'mode_selector', 'transport_selector')
+           'views_button', 'preset_selector', 'mode_selector', 'transport_selector', 'sway_check')
 
 
 class ActionTests(unittest.TestCase):
@@ -57,7 +57,7 @@ class ActionTests(unittest.TestCase):
         on = {name for name in WIDGETS if getattr(self.app, name)['state'] != 'disabled'}
         self.assertEqual(on, set(enabled))
 
-    SETUP = 'views_button', 'preset_selector', 'mode_selector', 'transport_selector'
+    SETUP = 'views_button', 'preset_selector', 'mode_selector', 'transport_selector', 'sway_check'
 
     def test_before_following_only_setup_and_motion(self):
         self.check('start_button', *self.SETUP)
@@ -70,12 +70,12 @@ class ActionTests(unittest.TestCase):
         self.app.pending_count = 2
         self.check()
         self.app.control.ready = True
-        self.check('record_button', 'review_button')
+        self.check('record_button', 'review_button', 'sway_check')
 
     def test_recording_cycle(self):
         app = self.app
         self.follow()
-        self.check('record_button')
+        self.check('record_button', 'sway_check')
         app.busy, app.io_action = True, ('预留', None)              # waiting for a number
         self.check('discard_button')
         self.assertEqual(app.discard_button['text'], 'Backspace 取消')
@@ -98,7 +98,7 @@ class ActionTests(unittest.TestCase):
         app.busy, app.io_action = True, ('登记', None)
         self.check('record_button')
         app.busy, app.io_action, app.last_ep, app.saving_episode = False, None, ep, None
-        self.check('record_button')
+        self.check('record_button', 'sway_check')
         self.assertEqual(app.record_button['text'], 'Enter 开始')
 
     def test_discarding_and_failed_episode_wait_for_registration(self):
@@ -109,7 +109,7 @@ class ActionTests(unittest.TestCase):
         ep.done.set()
         self.check()
         self.app.last_ep = ep
-        self.check('record_button')
+        self.check('record_button', 'sway_check')
 
     def test_stop_while_recording_blocks_everything_until_saved(self):
         app = self.app
@@ -122,12 +122,12 @@ class ActionTests(unittest.TestCase):
         app.last_ep = ep
         self.check('start_button', *self.SETUP)
         app.control.guard.is_alive.return_value = True              # process still leaving
-        self.check()
+        self.check('sway_check')
 
     def test_a_dead_controller_never_offers_recording(self):
         self.follow()
         self.app.control.error = '从臂反馈超时'
-        self.check()
+        self.check('sway_check')
         self.app.control.error = None
         self.app.control.thread.is_alive.return_value = False
         action_state.refresh(self.app)
@@ -141,7 +141,7 @@ class ActionTests(unittest.TestCase):
         app.busy, app.switching_transport = False, True
         self.check()
         app.switching_transport, app.transport_failed = False, True
-        self.check('review_button', 'transport_selector')
+        self.check('review_button', 'transport_selector', 'sway_check')
         app.transport_failed, app.recovery.waiting = False, {'follower'}
         self.check('review_button', *self.SETUP)
         app.recovery.waiting, app.cameras_ready = set(), False

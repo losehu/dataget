@@ -139,6 +139,13 @@ def build_collector_layout(app, cfg):
 
     inputs = tk.Frame(window, bg=BG)
     inputs.pack(fill='x', padx=14, pady=(2, 5))
+    if not app.diagnostic_seconds:
+        # First and on the right, so the task field gives way on a narrow window.
+        app.sway_check = tk.Checkbutton(inputs, text='计算晃动角度', variable=app.sway_wanted, command=app.change_sway,
+                                        bg=BG, fg='white', selectcolor='#22304a', activebackground=BG,
+                                        activeforeground='white', disabledforeground='#8593a6',
+                                        highlightthickness=0, borderwidth=0, takefocus=0)
+        app.sway_check.pack(side='right', padx=(12, 0))
     tk.Label(inputs, text='连接', bg=BG, fg='white').pack(side='left', padx=(0, 6))
     app.transport_name = current_profile()
     app.transport_label = tk.StringVar(value=PROFILES[app.transport_name]['label'])

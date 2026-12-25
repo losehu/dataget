@@ -326,6 +326,62 @@ class WindowTest(Base):
         self.assertIsNone(app.sway)
         monitor.close.assert_called_once_with()
 
+    def switch(self, **cfg):
+        app = object.__new__(teleop.App)
+        app.cfg = dict(cameras=[dict(name='cam0', role='wrist')], **cfg)
+        app.diagnostic_seconds, app.sway, app.config_pending = 0, None, False
+        box = [app.sway_enabled()]
+        app.sway_wanted = SimpleNamespace(get=lambda: box[0], set=lambda value: box.__setitem__(0, value))
+        app.sway_readout, app.sway_note, app.status, app.log = bag_sway.Readout(), Mock(), Mock(), Mock()
+        app.sway_readout.last = (7, {})
+        app.config_path, app.jobs = 'config.json', Mock()
+        return app
+
+    def click(self, app, free=True, error=None):
+        app.sway_wanted.set(not app.sway_wanted.get())      # what Tk does before the callback
+        with patch.object(teleop.action_state, 'available', return_value=dict(swing=free)), \
+                patch.object(teleop, 'write_config') as write:
+            app.change_sway()
+            if not app.jobs.submit.called:
+                return None
+            work, complete = app.jobs.submit.call_args.args
+            app.jobs.submit.reset_mock()
+            work()
+            complete(None, error)
+            return write.call_args.args[1]
+
+    def test_switched_off_there_is_no_detector_and_no_result(self):
+        import wired_cameras
+        with patch.object(bag_sway, 'SwayMonitor') as monitor, patch.object(wired_cameras, 'preview_listener', None):
+            app = self.switch()
+            app.start_sway()
+            running = app.sway
+            self.assertIs(wired_cameras.preview_listener, running.frame)
+            self.assertIs(self.click(app)['sway_enabled'], False)
+            running.close.assert_called_once_with()
+            self.assertEqual((app.sway, app.sway_readout.last, app.sway_wanted.get()), (None, None, False))
+            self.assertIsNone(wired_cameras.preview_listener)
+            ep = episode()
+            ep.quality = {}
+            app.watch_sway({})
+            app.annotate_sway(ep)
+            self.assertEqual(ep.quality, {})
+            app.start_sway()                                # the next start of the window
+            self.assertEqual(monitor.call_count, 1)
+            self.assertIs(self.click(app)['sway_enabled'], True)
+            self.assertEqual(monitor.call_count, 2)
+            self.assertIsNotNone(app.sway)
+            self.assertIs(wired_cameras.preview_listener, app.sway.frame)
+
+    def test_the_switch_stays_when_it_may_not_change_or_cannot_be_saved(self):
+        with patch.object(bag_sway, 'SwayMonitor'):
+            app = self.switch(sway_enabled=False)
+            app.start_sway()
+            self.assertIsNone(app.sway)
+            self.assertIsNone(self.click(app, free=False))
+            self.click(app, error=OSError('disk'))
+            self.assertEqual((app.sway, app.sway_wanted.get(), app.sway_enabled()), (None, False, False))
+
     def test_bottom_line_keeps_the_last_angle(self):
         calm = dict(id=7, quality=dict(bag_sway=dict(status='measured', max_deg=6.24, over_limit=False, limit_deg=10.)))
         wild = dict(id=8, quality=dict(bag_sway=dict(status='measured', max_deg=12.4, over_limit=True, limit_deg=10.)))

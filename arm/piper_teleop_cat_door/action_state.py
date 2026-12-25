@@ -43,6 +43,8 @@ def available(app):
         review=bool(usable and app.library and not app.busy and not homing and not recording
                     and (ep is None or ep.done.is_set()) and (app.pending_error or app.pending_count)),
         setup=bool(at_rest and not app.transport_failed),
+        # Between recordings, also while following: it does not touch the arms.
+        swing=bool(usable and settled and not (app.busy or app.config_pending or homing or reserving)),
         transport=bool(at_rest),        # a failed link is repaired by choosing one again
     )
 
@@ -67,6 +69,8 @@ def refresh(app):
     paint(app.review_button, can['review'], '待审 %d' % app.pending_count if app.pending_count else '待审')
     if hasattr(app, 'views_button'):
         paint(app.views_button, can['setup'])
+    if hasattr(app, 'sway_check'):
+        paint(app.sway_check, can['swing'])
     for selector, enabled in ((app.preset_selector, can['setup']), (app.mode_selector, can['setup']),
                               (app.transport_selector, can['transport'])):
         state = 'readonly' if enabled else 'disabled'
