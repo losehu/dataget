@@ -283,6 +283,18 @@ class ProcessTest(Base):
         self.assertEqual([r['grasp'] for r in monitor.results], [1]*3)
 
 
+class WorkerCpuTest(unittest.TestCase):
+    def test_efficiency_cores_but_not_the_low_power_pair(self):
+        ultra = {**{c: 4800000 for c in range(1, 5)}, **{c: 4500000 for c in (0, *range(5, 12))},
+                 **{c: 3800000 for c in range(12, 20)}, 20: 2500000, 21: 2500000}
+        self.assertEqual(bag_sway.worker_cpus(ultra, '12-21\n'), set(range(12, 20)))
+        arrow = {**{c: 6900000 for c in range(8)}, **{c: 6500000 for c in range(8, 20)}}
+        self.assertEqual(bag_sway.worker_cpus(arrow, '8-19'), set(range(8, 20)))
+        self.assertEqual(bag_sway.worker_cpus(arrow, ''), set(range(8, 20)))
+        self.assertEqual(bag_sway.worker_cpus({c: 3000000 for c in range(8)}, ''), set())
+        self.assertEqual(bag_sway.worker_cpus({}, ''), set())
+
+
 class PreviewAgeTest(unittest.TestCase):
     def test_only_the_slower_fixed_views_may_be_older(self):
         import wired_cameras

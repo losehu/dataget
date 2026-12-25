@@ -78,7 +78,7 @@ class Tracker:
         import cv2
         import numpy
         self.cv2, self.np = cv2, numpy
-        cv2.setNumThreads(1)
+        cv2.setNumThreads(2)               # one efficiency core of an Ultra 7 155H needs 61 ms, two 37
         self.net = cv2.dnn.readNetFromONNX(str(model))
         self.fingers = numpy.array([[150, 216], [185, 150], [199, 150], [234, 216]])
         self.kernel = numpy.ones((5, 5), numpy.uint8)
@@ -150,17 +150,34 @@ class Tracker:
         return level if self.gripped else None, self.gripped
 
 
+def worker_cpus(freqs=None, efficient=None):
+    """The efficiency cores, without the low power pair of a Core Ultra: those need
+    95 ms for a picture, more than the 67 between two. Empty when all cores are alike."""
+    from control_timing import _cpu_max_freqs, _performance_cpus
+    freqs = _cpu_max_freqs() if freqs is None else freqs
+    if efficient is None:
+        try:
+            efficient = Path('/sys/devices/cpu_atom/cpus').read_text()
+        except OSError:
+            efficient = ''
+    slower = set()
+    for part in filter(None, efficient.strip().split(',')):
+        first, _, last = part.partition('-')
+        slower.update(range(int(first), int(last or first) + 1))
+    slower = slower & set(freqs) or set(freqs) - _performance_cpus(freqs)
+    top = max((freqs[cpu] for cpu in slower), default=0)
+    return {cpu for cpu in slower if freqs[cpu] >= .8*top}
+
+
 def worker():
     import cv2
     import numpy as np
     try:
         os.nice(5)
-        from control_timing import _cpu_max_freqs, _performance_cpus
-        freqs = _cpu_max_freqs()
-        slower = set(freqs) - _performance_cpus(freqs)
-        if slower:
-            os.sched_setaffinity(0, slower)      # leave the fast cores to arm control
-    except (ImportError, OSError, AttributeError):
+        cpus = worker_cpus()
+        if cpus:
+            os.sched_setaffinity(0, cpus)        # leave the fast cores to arm control
+    except (ImportError, OSError, AttributeError, ValueError):
         pass
     source, output = sys.stdin.buffer, sys.stdout
     tracker, grasp = Tracker(), None
