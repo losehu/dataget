@@ -1,12 +1,14 @@
 """Large, steady readout for the unused cell below the first of three cameras."""
 import time
 import tkinter as tk
+from tkinter import font as tkfont
 
 
 RED = '#ff656d'
 ORANGE = '#ffa545'
 BLUE = '#58afff'
 GREEN = '#42e493'
+FAMILY = 'Noto Sans CJK SC'
 
 # Each headline and its light always share one colour.
 STATES = {
@@ -22,6 +24,20 @@ STATES = {
     '跟随中': (BLUE, '按 Enter 开始录制'),
     '录制中': (GREEN, ''),
 }
+
+
+def font_ratio(widget):
+    """Real pixels per requested font pixel.
+
+    Tk turns a pixel size into points with its own screen density, and Xft turns them back
+    with Xft.dpi. A desktop scaled to 200 percent therefore draws the text twice as large.
+    One CJK character is as wide as the font is high, so measuring it gives the factor.
+    """
+    try:
+        ratio = tkfont.Font(root=widget, family=FAMILY, size=-100).measure('国') / 100
+    except tk.TclError:
+        return 1.
+    return ratio if .5 <= ratio <= 4 else 1.
 
 
 def episode_phase(ep):
@@ -70,9 +86,13 @@ class RecordingLamp(tk.Canvas):
         self.angle = self.create_text(0, 0, anchor='w')
         self.swing = [self.create_text(0, 0, anchor='w', fill='#d5e2f1') for _ in range(3)]
         self.last_swing = None
+        self.ratio = font_ratio(self)
         self.phase = None
         self.last_metrics = None
         self.bind('<Configure>', self._layout)
+
+    def _font(self, pixels, weight):
+        return FAMILY, -max(1, round(pixels / self.ratio)), weight
 
     def _paint_light(self, diameter, colour):
         # Antialias the perimeter only when the colour or size changes.
@@ -96,8 +116,8 @@ class RecordingLamp(tk.Canvas):
             return
         if self.last_swing is not None:
             return self._layout_swing(width, height)
-        # Negative Tk font sizes are pixels, so the longest label also fits at high DPI.
-        scale = min(width / 480, height / 170, 1.25)
+        # Sizes are real pixels, so the longest label also fits at high DPI.
+        scale = min(width / 480, height / 170, 1.25 * max(1, self.ratio))
         y = height // 2
         self.coords(self.light, round(76 * scale), y)
         self._paint_light(max(12, round(120 * scale)), STATES[self.phase][0])
@@ -107,16 +127,16 @@ class RecordingLamp(tk.Canvas):
                                            (self.detail, 49, 19, 'normal'),
                                            (self.metrics, 81, 19, 'normal')):
             self.coords(item, text_x, top + round(offset * scale))
-            self.itemconfigure(item, font=('Noto Sans CJK SC', -max(1, round(size * scale)), weight))
+            self.itemconfigure(item, font=self._font(size * scale, weight))
 
     def _layout_swing(self, width, height):
         """State on top, the last recording's swing angle in large type below it."""
-        scale = min(width / 480, height / 176, 1.4)
+        scale = min(width / 480, height / 176, 1.4 * max(1, self.ratio))
         top = (height - 176*scale) / 2
 
         def place(item, x, y, size, weight='normal'):
             self.coords(item, round(x*scale), round(top + y*scale))
-            self.itemconfigure(item, font=('Noto Sans CJK SC', -max(1, round(size*scale)), weight))
+            self.itemconfigure(item, font=self._font(size*scale, weight))
         self.coords(self.light, round(42*scale), round(top + 39*scale))
         self._paint_light(max(12, round(66*scale)), STATES[self.phase][0])
         place(self.title, 88, 25, 36, 'bold')

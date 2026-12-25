@@ -2,7 +2,9 @@
 from threading import Event
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
+import recording_lamp
 from recording_lamp import BLUE, GREEN, ORANGE, RED, STATES, lamp_state
 
 
@@ -96,6 +98,26 @@ class RecordingLampTests(unittest.TestCase):
         self.check('跟随中')
         self.app.record_phase = '准备录制'
         self.check('准备录制')
+
+
+class FontRatioTests(unittest.TestCase):
+    def ratio(self, **measure):
+        with patch.object(recording_lamp.tkfont, 'Font') as font:
+            font.return_value.measure.configure_mock(**measure)
+            return recording_lamp.font_ratio(None)
+
+    def test_desktop_scale_is_measured(self):
+        self.assertEqual(self.ratio(return_value=100), 1)
+        self.assertEqual(self.ratio(return_value=196), 1.96)
+
+    def test_unusable_measurement_changes_nothing(self):
+        for value in (0, 5000):
+            self.assertEqual(self.ratio(return_value=value), 1)
+        self.assertEqual(self.ratio(side_effect=recording_lamp.tk.TclError), 1)
+
+    def test_requested_size_undoes_the_scale(self):
+        for ratio, size in ((1, -98), (1.96, -50)):
+            self.assertEqual(recording_lamp.RecordingLamp._font(NS(ratio=ratio), 98, 'bold')[1], size)
 
 
 if __name__ == '__main__':

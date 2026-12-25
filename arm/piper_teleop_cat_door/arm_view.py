@@ -1,6 +1,7 @@
 """Live skeleton from the official PiPER SDK FK, no control or simulation engine."""
 import math
 import tkinter as tk
+from tkinter import font as tkfont
 
 import numpy as np
 from piper_sdk.kinematics.piper_fk import C_PiperForwardKinematics
@@ -12,6 +13,8 @@ class ArmView(tk.Canvas):
         self.fk = C_PiperForwardKinematics(dh_is_offset=offset)
         self.yaw, self.pitch = -.65, .35
         self.last_mouse = None
+        # Row height follows the desktop's font scaling.
+        self.row = max(18, tkfont.Font(root=self, font=('Monospace', 9)).metrics('linespace'))
         self.vectors = {}
         self.bind('<ButtonPress-1>', self.down)
         self.bind('<B1-Motion>', self.drag)
@@ -49,7 +52,7 @@ class ArmView(tk.Canvas):
             self.create_text(end[0]+8, end[1], text=text, fill=color)
         for n, (key, label, color) in enumerate((('can0', '主臂', '#ffb24a'), ('can1', '从臂', '#5dd9ff'))):
             if key not in vectors:
-                self.create_text(8, 12+n*18, text=label + ' 无新数据', fill=color, anchor='w')
+                self.create_text(8, 3+n*self.row, text=label + ' 无新数据', fill=color, anchor='nw')
                 continue
             poses = np.array(self.fk.CalFK(vectors[key][:6].tolist()))
             points = np.vstack([np.zeros(3), poses[:, :3]])
@@ -59,7 +62,7 @@ class ArmView(tk.Canvas):
                 x, y = self.project(p)
                 radius=4*scale
                 self.create_oval(x-radius,y-radius,x+radius,y+radius,outline=color,fill='#102039',width=2*scale)
-            self.create_text(8, 12+n*18, text='%s  XYZ: %6.1f %6.1f %6.1f mm' % (label, *poses[-1, :3]),
-                             fill=color, anchor='w', font=('Monospace', 9))
-        self.create_text(max(1,self.winfo_width())/2,max(1,self.winfo_height())-12,
+            self.create_text(8, 3+n*self.row, text='%s  XYZ: %6.1f %6.1f %6.1f mm' % (label, *poses[-1, :3]),
+                             fill=color, anchor='nw', font=('Monospace', 9))
+        self.create_text(max(1,self.winfo_width())/2,max(1,self.winfo_height())-3, anchor='s',
                          text='同基座坐标叠加 · 鼠标拖动旋转视角',fill='#9cacbf',font=('Sans',9))
