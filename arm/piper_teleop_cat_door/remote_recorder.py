@@ -31,6 +31,7 @@ class RemoteEpisode:
         self.requested_wall=datetime.datetime.now().astimezone().isoformat()
         self.preparing=True;self.frames=0;self.error=self.path=None;self.quality={'issues':[]}
         self.start_rejected = False
+        self.video_notice = None      # the board repaired this recording's video
         self.cat_base = cfg.get('base_command_source') == 'cat_local'
         self.quality_only=False;self.dropped_samples=0
         self.stop,self.done=threading.Event(),threading.Event()
@@ -298,6 +299,8 @@ class RemoteEpisode:
                     remote_seen = True
                     self.preparing = not (status['frames'] or status.get('stopping') or status.get('done'))
                     self.started=self.link.clock.local(status['started']);self.frames=status['frames']
+                    notice = status.get('video_notice')
+                    if isinstance(notice, str):self.video_notice = notice
                     if status.get('path'):self.path=client_path(status['path'])
                     if status.get('stopping'):self.stop.set()
                     if status.get('done'):

@@ -726,6 +726,14 @@ class App:
                 self.sound('fault')
             self.sound_phase = phase
 
+    def show_video_notice(self):
+        """The board repaired a video: say so once, the recording goes on."""
+        ep = self.episode
+        notice = getattr(ep, 'video_notice', None)
+        if isinstance(notice, str) and notice != getattr(ep, 'video_notice_shown', None):
+            ep.video_notice_shown = notice
+            self.status.set('录制继续 · ' + explain(notice, self.cfg))
+
     def _clear_next_recording(self):
         self.saving_episode = None
         self.start_after_save = False
@@ -1066,6 +1074,7 @@ class App:
                         self.window.after(300, self.close)
         if not self.diagnostic_seconds and self.library is not None:
             self.sound_recording()
+            self.show_video_notice()
         if self.control and self.last_ctrl_error and not self.diagnostic_seconds:
             # A later power loss or manual command can change how to hold the leader.
             self.stop_banner.show(self.last_ctrl_error, self.leader_resting())
@@ -1160,6 +1169,10 @@ class App:
             self._record_notice(None, ('✓ 已保留' if keep else '已丢弃') + '第 %06d 条 · 回车开始下一条' % saved['id'])
             quality = saved.get('quality', {})
             report = '已丢弃；' if not keep else ('已标记质量问题；' if quality.get('issues') else '质量通过；')
+            if keep:
+                # Names the camera and the pictures, before the timing figures.
+                report += ''.join(explain(line, self.cfg) + '；' for line in quality.get('warnings', [])
+                                  if '图像损坏' in line or '已自动恢复' in line)
             for key, label in [('camera_pair_skew_ms', '相机间'), ('image_feedback_skew_ms', '图像与从臂反馈'), ('image_action_skew_ms', '图像与动作')]:
                 value = quality.get(key, {}).get('max')
                 if value is not None:

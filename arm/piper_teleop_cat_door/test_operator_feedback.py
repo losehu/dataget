@@ -3,6 +3,7 @@ from pathlib import Path
 import queue
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -124,6 +125,26 @@ class AppSoundTests(unittest.TestCase):
         with patch.object(teleop, 'lamp_state', return_value='录制失败'):
             self.app.sound_recording()
         self.assertEqual(self.played(), ['fault', 'fault'])
+
+    def test_repaired_video_is_announced_once(self):
+        app = self.app
+        app.status, app.cfg = Mock(), dict(cameras=[dict(name='cam2', role='top_right')])
+        app.episode = SimpleNamespace(video_notice=None)
+        app.show_video_notice()
+        app.status.set.assert_not_called()
+        app.episode.video_notice = 'cam2 第 370 帧图像损坏，已用相邻的一帧代替，共 1 帧'
+        app.show_video_notice()
+        app.show_video_notice()
+        app.status.set.assert_called_once()
+        text = app.status.set.call_args.args[0]
+        self.assertIn('录制继续', text)
+        self.assertIn('第 370 帧图像损坏', text)
+        self.assertNotIn('cam2', text)
+        app.episode.video_notice = 'cam2 第 370、391 帧图像损坏，已用相邻的一帧代替，共 2 帧'
+        app.show_video_notice()
+        self.assertEqual(app.status.set.call_count, 2)
+        app.episode = None
+        app.show_video_notice()
 
     def test_operator_stop_shows_banner_silently(self):
         self.app.show_stop('操作员停止')

@@ -91,7 +91,7 @@ class CompactReadouts:
         self.counter_label.configure(text=compact_counter(counter))
         self.network_label.configure(text=compact_network(network),
                                      fg='#ff7777' if '异常' in network else '#8ad8ff')
-        alert = any(word in status for word in ('错误', '失败', '异常', '禁止', '超时', '超出'))
+        alert = any(word in status for word in ('错误', '失败', '异常', '禁止', '超时', '超出', '损坏', '中断'))
         colour = STATES[phase][0] if phase else '#ffdc8c'
         self.state_label.configure(text=compact_state(follow, record, status, sway),
                                    fg='#ff7777' if alert else colour)

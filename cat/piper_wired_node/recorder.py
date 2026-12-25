@@ -67,6 +67,24 @@ def _hardware_output(cfg, f):
         raise QualityAbort('LubanCat H.265 硬件编码失败：' + str(error)) from error
 
 
+MAX_REPLACED_PICTURES = 3     # per camera; more than this is not training data
+
+
+def describe_repairs(repairs):
+    """One line per camera, for the operator and the quality report."""
+    lines = []
+    for name, row in repairs.items():
+        replaced = [n + 1 for n in row['replaced']]
+        if replaced:
+            lines.append('%s 第 %s 帧图像损坏，已用相邻的一帧代替，共 %d 帧' %
+                         (name, '、'.join(map(str, replaced)), len(replaced)))
+        # A damaged picture that stopped the encoder accounts for its restarts.
+        elif row['restarts']:
+            lines.append('%s 视频编码在第 %s 帧中断，已自动恢复，画面没有缺失' %
+                         (name, '、'.join(str(n + 1) for n in row['restarts'])))
+    return lines
+
+
 def mark_arm_drops(report, dropped):
     # ARM transmits a cumulative counter with SAMPLES/FINISH. Merge it once,
     # even when both sides independently report the same overflow.
@@ -439,6 +457,7 @@ class Episode:
         self.timeline = None
         self.seal = threading.Event()
         self.sealed_key = None
+        self.video_notice = None      # shown in the ARM window while recording
         self.error, self.path, self.frames = None, None, 0
         self.abort_reason = None
         self.quality_only = False
@@ -765,6 +784,7 @@ class Episode:
                         self.flush_frame_batch(root, f, batch)
                         if writer is not None:
                             writer.drain(f)
+                            self.video_notice = '；'.join(describe_repairs(writer.repairs())) or None
                         if time.monotonic() - last_sync >= 1:
                             _sync_episode_file(f, self.cfg)
                             last_sync = time.monotonic()
@@ -806,6 +826,10 @@ class Episode:
                         writer.drain(f)
                         writer.finish(f, self.frames)
                     f.attrs['video_finalized'] = True
+                    repairs = writer.repairs()
+                    if repairs:
+                        f.attrs['video_repairs_json'] = json.dumps(repairs)
+                        self.video_notice = '；'.join(describe_repairs(repairs))
                 if self.abort_reason:
                     raise (QualityAbort if self.abort_quality_only else RuntimeError)(self.abort_reason)
                 if writer is not None and not self.frames:
@@ -996,6 +1020,13 @@ def inspect_quality(path, cfg, camera_start=None, camera_end=None, error=None):
         if any(pairing_dropped.values()):
             report['pairing_unmatched_frames'] = pairing_dropped
             report['issues'].append('相机时间戳配对丢弃无法匹配的帧: ' + str(pairing_dropped))
+        repairs = json.loads(f.attrs.get('video_repairs_json', '{}'))
+        if repairs:
+            report['video_repairs'] = repairs
+            report['warnings'] += describe_repairs(repairs)
+            for name, row in repairs.items():
+                if len(row['replaced']) > MAX_REPLACED_PICTURES:
+                    report['issues'].append('%s 损坏图像超过 %d 帧，禁止训练导出' % (name, MAX_REPLACED_PICTURES))
         n = len(f.get('action', []))
         if f.attrs.get('local_can_version'):
             count = int(f.attrs.get('host_metadata_matched_frames', 0))

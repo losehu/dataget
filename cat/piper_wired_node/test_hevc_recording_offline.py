@@ -71,7 +71,7 @@ class EncoderFailure(RuntimeError):
 
 class Recording(unittest.TestCase):
     def record(self, count=5, error=None, phase='finish', discard=False, close_error=None,
-               abort=None, quality_only=False):
+               abort=None, quality_only=False, repairs=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         cfg = dict(configuration(), data_root=tmp.name, recording_codec='rk3588_mpp')
@@ -85,6 +85,7 @@ class Recording(unittest.TestCase):
 
         writer = self.writer = Mock()
         writer.start.side_effect = start
+        writer.repairs.return_value = repairs or {}
         writer.close.side_effect = close_error
         if error is not None and phase != 'finish':
             getattr(writer, phase).side_effect = error
@@ -156,6 +157,19 @@ class Recording(unittest.TestCase):
                 np.testing.assert_equal(f['timing/'+name+'/frame_number'][:], np.arange(5))
             for key in ['action', 'timestamp', 'timing/write_monotonic', 'base/command']:
                 self.assertEqual(len(f[key]), 5)
+
+    def test_repaired_video_is_kept_and_reported(self):
+        ep = self.record(repairs=dict(cam2=dict(restarts=[1, 1], replaced=[2])))
+        line = 'cam2 第 3 帧图像损坏，已用相邻的一帧代替，共 1 帧'
+        self.assertIsNone(ep.error)
+        self.assertEqual(ep.video_notice, line)
+        self.assertEqual(ep.quality['issues'], [])
+        self.assertIn(line, ep.quality['warnings'])
+        with recorder.h5py.File(ep.path, 'r') as f:
+            self.assertEqual(json.loads(f.attrs['quality_json'])['video_repairs']['cam2']['replaced'], [2])
+        self.assertIsNone(self.record().video_notice)
+        ep = self.record(repairs=dict(cam2=dict(restarts=[0]*4, replaced=[0, 1, 2, 3])))
+        self.assertEqual(ep.quality['issues'], ['cam2 损坏图像超过 3 帧，禁止训练导出'])
 
     def test_review_name_appears_only_after_final_quality_write(self):
         original = recorder.Episode._quality_report

@@ -328,6 +328,9 @@ class LocalRecorder:
                         stopping=episode.stop.is_set(),error=episode.error or self.error,
                         quality_only=bool(getattr(episode, 'quality_only', False)),
                         path=episode.path,report=str(self.report_path) if self.report_path else None)
+            notice = getattr(episode, 'video_notice', None)
+            if isinstance(notice, str):
+                result['video_notice'] = notice[:200]
             if self.samples is not None and getattr(self.samples, 'local_can', False) is True:
                 result.update(local_can=1, sealed_key=episode.sealed_key)
             return result
