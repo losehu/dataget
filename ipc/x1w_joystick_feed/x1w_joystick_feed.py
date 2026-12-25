@@ -182,6 +182,9 @@ def read_only_sdk_config(workdir, domain, guard):
     guard.bind(('127.0.0.1', 0))                  # 占住端口号但不监听：SDK 的 RPC 发不出去
     port = guard.getsockname()[1]
     cfg, channel, rpc = sdk_template()
+    # The private bridge changes HOME. Keep the stock hardware model lookup.
+    if cfg.get('third_config') == '~/.galileo_hardware.yaml' and (HOME/'.galileo_hardware.yaml').is_file():
+        cfg['third_config'] = str(HOME/'.galileo_hardware.yaml')
     cfg.update(server_ip='127.0.0.1', rpc_port=port, ros_domain_id=domain,
                enable_control=False,              # 以下每一项都是"不许动机器人"的一部分
                auto_stand_up_on_start=False, idle_zero_keepalive=False,
@@ -281,7 +284,9 @@ def stream(mode, hz, domain, seconds, idle_timeout, liveness, out=sys.stdout):
                 if state['first'] is None:
                     if mode == 'existing' and now - started > 4 and not saw_publisher:
                         return EXIT_NO_PUBLISHER
-                    if now - started > 18:
+                    # The read-only bridge on SDK 1.0.17 needs about 31 s before
+                    # its first publisher. Never extend the live stream idle timer.
+                    if now - started > (50 if mode == 'private' else 18):
                         # 静默不是"手柄回中"：宁可退出让 ARM 写 NaN，也不编造零。
                         print('no Twist samples on %s; silence is not zero' % TOPIC,
                               file=sys.stderr, flush=True)
@@ -295,10 +300,6 @@ def stream(mode, hz, domain, seconds, idle_timeout, liveness, out=sys.stdout):
                         return EXIT_NO_DATA
             return 0
         finally:
-            if state['count'] > 1 and state['last'] > state['first']:
-                print('%d samples, %.2f Hz from %s' % (state['count'],
-                      (state['count'] - 1) / (state['last'] - state['first']), TOPIC),
-                      file=sys.stderr, flush=True)
             if bridge and bridge.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(bridge.pid, signal.SIGINT)
@@ -310,6 +311,13 @@ def stream(mode, hz, domain, seconds, idle_timeout, liveness, out=sys.stdout):
                     bridge.wait(timeout=2)
             node.destroy_node()
             rclpy.try_shutdown()
+            # SSH may have already closed both output pipes. Release the ROS
+            # bridge before touching stderr, including on a normal UI exit.
+            with contextlib.suppress(OSError, ValueError):
+                if state['count'] > 1 and state['last'] > state['first']:
+                    print('%d samples, %.2f Hz from %s' % (state['count'],
+                          (state['count'] - 1) / (state['last'] - state['first']), TOPIC),
+                          file=sys.stderr, flush=True)
 
 
 def selftest():
@@ -363,6 +371,19 @@ def selftest():
     return 1 if failures else 0
 
 
+def _csv_stream(*args):
+    # The Zenoh runtime may write progress messages to fd 1 directly.
+    # Retain only the CSV writer on the SSH data pipe, restoring fd 1
+    # before auto mode re-execs the private ROS reader.
+    sys.stdout.flush()
+    with os.fdopen(os.dup(1), 'w', buffering=1) as output:
+        os.dup2(2, 1)
+        try:
+            return stream(*args, out=output)
+        finally:
+            os.dup2(output.fileno(), 1)
+
+
 def main():
     parser = argparse.ArgumentParser(description='只读手柄流；不发送任何运动指令')
     parser.add_argument('--hz', type=float, default=50., help='输出频率（0 = 不抽样）')
@@ -391,7 +412,7 @@ def main():
                    else [str(d) for d in random.sample(list(PRIVATE_DOMAINS), len(PRIVATE_DOMAINS))])
         for index, domain in enumerate(domains):
             try:
-                return stream('private', args.hz, domain, args.seconds,
+                return _csv_stream('private', args.hz, domain, args.seconds,
                               args.idle_timeout, liveness)
             except RuntimeError as error:
                 if 'already in use' not in str(error) or index == len(domains) - 1:
@@ -400,7 +421,7 @@ def main():
                 if not liveness.alive():
                     return 0
         return EXIT_NO_PUBLISHER                  # 到不了这里；留着以免将来改坏了掉进 existing
-    code = stream('existing', args.hz, args.domain, args.seconds, args.idle_timeout, liveness)
+    code = _csv_stream('existing', args.hz, args.domain, args.seconds, args.idle_timeout, liveness)
     if code == EXIT_NO_PUBLISHER and args.mode == 'auto' and liveness.alive():
         # 换 RMW 必须换进程：rclpy 的中间件在 init 时就加载了，同进程里改不回来。
         print('no publisher on %s in domain %s; restarting with a read-only SDK instance'

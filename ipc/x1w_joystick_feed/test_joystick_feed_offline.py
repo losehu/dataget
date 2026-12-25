@@ -14,10 +14,15 @@ Twist 消息的字段读取、QoS、private 模式下只读 SDK 的拉起与退�
 """
 import argparse
 import importlib.util
+import json
 import math
 from pathlib import Path
+import socket
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_BASE_FEED = HERE.parent.parent / 'arm' / 'piper_teleop_cat_door' / 'base_feed.py'
@@ -39,6 +44,43 @@ def load(path, name):
     return module
 
 
+# 中间件会绕过 Python 直接往 fd 1 写字。跑两遍：第二遍前 fd 1 必须已经还原。
+NOISY = '''
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location('feed', sys.argv[1])
+feed = importlib.util.module_from_spec(spec); spec.loader.exec_module(feed)
+def stream(number, out):
+    os.write(1, b'zenoh noise\\n'); out.write('%d,0,0,0\\n' % number); return number
+feed.stream = stream
+codes = [feed._csv_stream(1), feed._csv_stream(2)]
+os.write(1, b'restored\\n'); sys.exit(codes != [1, 2])
+'''
+
+
+def check_field_fixes(ipc):
+    ran = subprocess.run([sys.executable, '-B', '-c', NOISY, ipc.__file__], capture_output=True, text=True, timeout=30)
+    check('中间件写到 fd 1 的杂讯不会混进手柄数据，结束后 fd 1 还原',
+          ran.returncode == 0 and ran.stdout == '1,0,0,0\n2,0,0,0\nrestored\n'
+          and ran.stderr.count('zenoh noise') == 2, repr((ran.returncode, ran.stdout, ran.stderr[-300:])))
+
+    def third_config(value, present):
+        with tempfile.TemporaryDirectory() as folder, socket.socket() as guard:
+            home = Path(folder)
+            if present:
+                (home / '.galileo_hardware.yaml').write_text('model: x\n')
+            template = ({'third_config': value, 'enable_control': True}, [{'options': {}}], [{'options': {}}])
+            # 只看写出的内容，不需要 PyYAML
+            with patch.object(ipc, 'HOME', home), patch.object(ipc, 'sdk_template', return_value=template), \
+                    patch.dict(sys.modules, yaml=SimpleNamespace(safe_dump=json.dumps)):
+                cfg = json.loads(ipc.read_only_sdk_config(home, '80', guard).read_text())
+            return cfg['third_config'].replace(folder, 'HOME'), cfg['enable_control']
+    check('只读 SDK 换了 HOME 仍能找到硬件型号文件，且控制保持关闭',
+          third_config('~/.galileo_hardware.yaml', True) == ('HOME/.galileo_hardware.yaml', False))
+    check('没有该文件或厂商另有设置时保持原样',
+          third_config('~/.galileo_hardware.yaml', False)[0] == '~/.galileo_hardware.yaml'
+          and third_config('/etc/other.yaml', True)[0] == '/etc/other.yaml')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base-feed', default=str(DEFAULT_BASE_FEED))
@@ -48,6 +90,7 @@ def main():
         return 2
     ipc = load(HERE / 'x1w_joystick_feed.py', 'x1w_joystick_feed')
     arm = load(args.base_feed, 'base_feed')
+    check_field_fixes(ipc)
 
     folder = Path(tempfile.mkdtemp(prefix='joystick-contract-'))
     feed = arm.Feed({'shm_path': str(folder / 'shm'), 'status_path': str(folder / 'status.json'),
